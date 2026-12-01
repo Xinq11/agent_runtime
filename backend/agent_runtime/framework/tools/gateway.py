@@ -149,17 +149,18 @@ class ToolGateway:
         if ctx.check_cancelled():
             raise asyncio.CancelledError("Run cancelled before tool execution")
         if self.middlewares is not None:
-            return await self.middlewares.run_wrap_tool(
+            result = await self.middlewares.run_wrap_tool(
                 call, ctx, lambda c, x: self._execute_core(c, x, loop_counts)
             )
-        return await self._execute_core(call, ctx, loop_counts)
+        else:
+            result = await self._execute_core(call, ctx, loop_counts)
+        if ctx.check_cancelled():
+            spec = self.registry.get(call.name)
+            if spec and spec.risk_level == RiskLevel.READ:
+                raise asyncio.CancelledError("Read completed after run cancellation")
+        return result
 
-    async def _execute_core(
-        self, call: ToolCall, ctx: ExecutionContext, loop_counts=None
-    ) -> ToolResult:
-        spec = self.registry.get(call.name)
-        if spec is None:
-            return _error(call, "unknown_tool")
+    async def _check_permission(self, call, spec, ctx):
         if not spec.permitted(ctx.auth_scope) or (ctx.depth and ctx.auth_scope.allowed_tools is None):
             return _error(call, "permission_denied")
         if self.access_controller is not None:
@@ -178,6 +179,17 @@ class ToolGateway:
                 return _error(call, "permission_denied", exc.reason)
             except AccessControlError as exc:
                 return _error(call, "acl_error", str(exc))
+        return None
+
+    async def _execute_core(
+        self, call: ToolCall, ctx: ExecutionContext, loop_counts=None
+    ) -> ToolResult:
+        spec = self.registry.get(call.name)
+        if spec is None:
+            return _error(call, "unknown_tool")
+        denied = await self._check_permission(call, spec, ctx)
+        if denied:
+            return denied
         if spec.is_subagent and ctx.depth >= ctx.max_depth:
             return _error(call, "max_depth")
         if type(call.args) is not dict:
@@ -208,8 +220,8 @@ class ToolGateway:
             op_key = compute_op_key(ctx, call)
             review_id = None
             if spec.risk_level == RiskLevel.HIGH_RISK:
-                ticket = self.store.get_or_create_approval(
-                    ctx, op_key, call.name, digest, {"tool_name": call.name, "args": args}
+                ticket = await asyncio.to_thread(
+                    self.store.get_or_create_approval, ctx, op_key, call.name, digest, {"tool_name": call.name, "args": args}
                 )
                 if ticket.consumed_at is not None:
                     review_id = ticket.review_id
@@ -217,22 +229,12 @@ class ToolGateway:
                     review_id = interrupt(asdict(ticket))
                     if review_id != ticket.review_id:
                         return _error(call, "approval_mismatch")
-            acquired, run, error = self.store.authorize_and_claim_run(
-                ctx, op_key, call.name, digest, review_id
+            acquired, run, error = await asyncio.to_thread(
+                self.store.authorize_and_claim_run, ctx, op_key, call.name, digest, review_id,
+                timeout_sec=spec.timeout_sec,
             )
             if not acquired:
-                if run.status == "reconcile" and spec.reconcile_handler is not None:
-                    return await self._reconcile_existing(call, spec, args, ctx, op_key)
-                if error or run.status != "done":
-                    return _error(call, error or run.status)
-                return ToolResult(
-                    call.id,
-                    call.name,
-                    run.preview or "",
-                    truncated=bool(run.result_ref),
-                    ref_id=run.result_ref,
-                    metadata={"cached": True, "op_key": op_key},
-                )
+                return await self._existing_result(call, spec, args, ctx, op_key, run, error)
 
         scope = (
             self.tracer.span(
@@ -251,11 +253,11 @@ class ToolGateway:
             )
             try:
                 value = await asyncio.wait_for(_invoke(spec, args, child), spec.timeout_sec)
-                result = self._format_result(call, spec, ctx, value)
+                result = await asyncio.to_thread(self._format_result, call, spec, ctx, value)
             except asyncio.CancelledError:
                 if op_key:
-                    self.store.finish_tool_run(
-                        op_key, status="reconcile", error_code="cancelled"
+                    await asyncio.to_thread(
+                        self.store.finish_tool_run, op_key, status="reconcile", error_code="cancelled"
                     )
                 raise
             except asyncio.TimeoutError:
@@ -266,16 +268,42 @@ class ToolGateway:
                 span.status = "ok" if result.ok else "error"
                 span.attributes.update({"truncated": result.truncated, "error_code": result.error_code})
             if op_key:
-                self.store.finish_tool_run(
-                    op_key,
+                saved = await asyncio.to_thread(
+                    self.store.finish_tool_run, op_key,
                     status="done" if result.ok else "reconcile",
                     receipt={"call_id": call.id} if result.ok else None,
                     preview=result.content,
                     result_ref=result.ref_id,
                     error_code=result.error_code,
                 )
+                if saved.status in ("done", "failed") and (
+                    saved.status != ("done" if result.ok else "reconcile") or saved.preview != result.content
+                ):
+                    return self._stored_result(call, saved)
                 result.metadata["op_key"] = op_key
             return result
+
+    async def _existing_result(self, call, spec, args, ctx, op_key, run, error):
+        if run is None:
+            return _error(call, "unknown_op_key")
+        if run.status == "reconcile":
+            if spec.reconcile_handler is None:
+                return _error(call, "reconcile", "执行结果待人工核对。")
+            return await self._reconcile_existing(call, spec, args, ctx, op_key)
+        return self._stored_result(call, run, error)
+
+    @staticmethod
+    def _stored_result(call, run, error=None):
+        if run.status != "done":
+            result = _error(call, error or run.error_code or run.status)
+            if run.preview:
+                result.content = run.preview
+            return result
+        metadata = {"cached": True, "op_key": run.op_key}
+        if run.receipt is not None:
+            metadata["receipt"] = run.receipt
+        return ToolResult(call.id, call.name, run.preview or "", truncated=bool(run.result_ref),
+                          ref_id=run.result_ref, metadata=metadata)
 
     async def _reconcile_existing(
         self,
@@ -329,15 +357,16 @@ class ToolGateway:
                 outcome = ReconcileResult(status="done", content=text)
 
             if outcome.status == "done":
-                result = self._format_result(call, spec, ctx, outcome.content)
-                self.store.finish_tool_run(
-                    op_key,
+                result = await asyncio.to_thread(self._format_result, call, spec, ctx, outcome.content)
+                saved = await asyncio.to_thread(
+                    self.store.finish_tool_run, op_key,
                     status="done",
                     receipt=outcome.receipt or {"call_id": call.id, "reconciled": True},
                     preview=result.content,
                     result_ref=result.ref_id,
                     error_code=None,
                 )
+                result = self._stored_result(call, saved)
                 result.metadata.update({"reconciled": True, "op_key": op_key})
                 if span is not None:
                     span.status = "ok"
@@ -356,13 +385,14 @@ class ToolGateway:
             if outcome.status == "failed":
                 code = outcome.error_code or "reconcile_failed"
                 result = _error(call, code, outcome.content)
-                self.store.finish_tool_run(
-                    op_key,
+                saved = await asyncio.to_thread(
+                    self.store.finish_tool_run, op_key,
                     status="failed",
                     receipt=outcome.receipt,
                     preview=result.content,
                     error_code=code,
                 )
+                result = self._stored_result(call, saved)
                 result.metadata.update({"reconciled": True, "op_key": op_key})
                 if span is not None:
                     span.status = "error"
@@ -387,9 +417,15 @@ class ToolGateway:
         spec = self.registry.get(tool_name)
         if spec is None:
             return _error(call, "unknown_tool")
-        if spec.reconcile_handler is None:
-            return _error(call, "reconcile_unsupported", "该工具未注册 reconcile 回调")
-        return await self._reconcile_existing(call, spec, deepcopy(args), ctx, op_key)
+        denied = await self._check_permission(call, spec, ctx)
+        if denied:
+            return denied
+        if not isinstance(args, dict) or not _json_value(args):
+            return _error(call, "invalid_args")
+        record, error = await asyncio.to_thread(
+            self.store.inspect_tool_run, ctx, op_key, tool_name, canonical_hash(args)
+        )
+        return await self._existing_result(call, spec, deepcopy(args), ctx, op_key, record, error)
 
     def _format_result(self, call, spec, ctx, value) -> ToolResult:
         if isinstance(value, ToolResult):
@@ -437,22 +473,20 @@ class ToolGateway:
         pending = []
 
         async def drain_reads():
-            if pending:
-                batch = list(pending)
-                pending.clear()
-                outcomes = await asyncio.gather(
-                    *(self.execute_one(c, ctx, counts) for c in batch),
-                    return_exceptions=True,
-                )
-                first_exc: Optional[BaseException] = None
-                for item in outcomes:
-                    if isinstance(item, BaseException):
-                        if first_exc is None:
-                            first_exc = item
-                    else:
-                        results.append(item)
-                if first_exc is not None:
-                    raise first_exc
+            if not pending:
+                return
+            tasks = [asyncio.create_task(self.execute_one(c, ctx, counts)) for c in pending]
+            pending.clear()
+            try:
+                outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                # A cancelled gather has no return value, but finished siblings still do.
+                for task in tasks:
+                    if task.done() and not task.cancelled() and task.exception() is None:
+                        results.append(task.result())
+            for outcome in outcomes:
+                if isinstance(outcome, BaseException):
+                    raise outcome
 
         for call in calls:
             spec = self.registry.get(call.name)

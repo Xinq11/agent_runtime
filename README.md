@@ -1,6 +1,6 @@
 # Agent Runtime
 
-内部研发团队为不同客户开发 Agent 应用时共用的 Python SDK。
+供内部研发团队二次开发、为不同客户交付 Agent 应用的 Python SDK。团队统一维护运行时，各交付项目在自己的包里接入客户系统和业务规则。
 
 给客户 A 做费用助手，要接 BI 和 OA；给客户 B 做售后助手，要接订单和工单系统。两个项目各自开发工具、提示词、检索策略和页面，都可以沿用同一个 Agent 执行循环、同一套上下文管理，以及已经接好的 PostgreSQL、对象存储和观测服务。
 
@@ -8,7 +8,7 @@
 
 ## 新客户从哪里开始
 
-| 接到的需求 | 客户项目开发 | Runtime 已经提供 |
+| 接到的需求 | 内部研发在交付项目中实现 | Runtime 已经提供 |
 | --- | --- | --- |
 | 查数据、办理业务 | 把 ERP、工单或 OA 接口封装成 Python 工具，定义业务规则 | 工具注册、参数检查、执行超时、审批暂停与恢复、写动作幂等 |
 | 让 Agent 理解业务 | 编写系统提示词，实现 `RagProvider` / `SkillProvider` 对接客户知识库与 SOP（含客户自定义权限） | LangGraph 执行循环、原子上下文裁剪、历史摘要、Skills 两层渐进披露与 RAG 引文协议 |
@@ -30,6 +30,8 @@ app = AgentRuntimeApp(
 )
 result = asyncio.run(app.run_turn("帮我梳理待办清单", scope=AuthScope("u_alice")))
 ```
+
+接入会重试的门户或任务系统时，为每次用户提交生成一个 `request_id`，通过 `run_turn(..., thread_id=..., request_id=...)` 或 HTTP 传入。超时重试复用同一个 ID，SDK 返回原运行的 `run_id`、`status` 和 `replayed=True`。用户主动发起下一轮时使用新 ID。工具写入仍需把 `ctx.op_key` 传给下游系统。
 
 SDK 只保留两个极薄的 Harness 口子，**不管具体存储、检索引擎与文档级权限实现**：
 - **`SkillProvider`**：实现 `list_skills(scope, query)` 与 `get_skill(scope, slug, resource)`；SDK 自动注册 `list_skills` / `get_skill` 工具并完成 Layer-1 目录注入（Prefix Cache 稳定）。

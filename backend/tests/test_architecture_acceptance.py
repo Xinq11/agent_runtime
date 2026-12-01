@@ -185,7 +185,7 @@ class TestArchitectureAcceptance(unittest.TestCase):
                 app.bootstrap_extensions()
                 alice = AuthScope("u_alice", ("employee",))
 
-                # 1. Subagent + HIGH_RISK pause -> approve -> resume (1 write); duplicate approve blocked
+                # 1. Subagent + HIGH_RISK pause -> approve -> resume (1 write); duplicate approve returns receipt
                 p1 = await app.run_turn("RUN_FLOW:ORD-1", thread_id="th_core_1", scope=alice)
                 self.assertIn("__interrupt__", p1)
                 self.assertEqual(writes, [])
@@ -197,11 +197,13 @@ class TestArchitectureAcceptance(unittest.TestCase):
                 )
                 self.assertIn("transferred:ORD-1", done1["final_answer"])
                 self.assertEqual(writes, ["ORD-1"])
-                with self.assertRaises(RunStateError):
+                replay = await app.resume_approval(
+                    thread_id="th_core_1", decision=ApprovalDecision(rid1, True, "u_alice"), scope=alice
+                )
+                self.assertEqual(replay["final_answer"], done1["final_answer"])
+                with self.assertRaises(ValueError):
                     await app.resume_approval(
-                        thread_id="th_core_1",
-                        decision=ApprovalDecision(rid1, True, "u_alice"),
-                        scope=alice,
+                        thread_id="th_core_1", decision=ApprovalDecision(rid1, False, "u_alice"), scope=alice
                     )
                 self.assertEqual(writes, ["ORD-1"])
 

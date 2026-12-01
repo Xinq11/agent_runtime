@@ -103,6 +103,8 @@ class PgBase:
                 "004_message_feedback.sql",
                 "005_workspace_attachments.sql",
                 "006_drop_tenant_id.sql",
+                "007_run_request_idempotency.sql",
+                "008_approval_resume.sql",
             ):
                 mig = sql_dir / fname
                 if mig.exists():

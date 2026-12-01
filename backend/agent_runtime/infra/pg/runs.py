@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Optional, Tuple
 
 from agent_runtime.framework.core.contracts import RunRecord
+from agent_runtime.framework.core.runs import RunAlreadyStarted, RunConflictError
 
 
 class PgRunsMixin:
@@ -13,15 +14,42 @@ class PgRunsMixin:
     _RUN_COLS = """run_id,thread_id,actor_id,trace_id,request_id,status,owner_epoch,
                    extract(epoch from cancel_requested_at)::float8,error_detail"""
 
-    def create_run(self, rec: RunRecord) -> Tuple[bool, Optional[str]]:
+    def _check_request(self, cur, rec: RunRecord, request_hash: str) -> None:
+        # Keep the lookup and INSERT in the same short transaction across workers.
+        cur.execute("SELECT 1 FROM agent_threads WHERE thread_id=%s AND actor_id=%s FOR UPDATE",
+                    (rec.thread_id, rec.actor_id))
+        if not cur.fetchone():
+            raise LookupError("对话不存在")
+        cur.execute(f"""SELECT {self._RUN_COLS},request_hash FROM agent_runs
+                        WHERE thread_id=%s AND request_id=%s LIMIT 2""", (rec.thread_id, rec.request_id))
+        existing = cur.fetchall()
+        if not existing:
+            return
+        old = RunRecord(*existing[0][:-1])
+        if len(existing) != 1 or old.actor_id != rec.actor_id:
+            raise RunConflictError("历史请求标识不唯一，无法安全重试")
+        fingerprint = existing[0][-1]
+        if fingerprint is None:
+            cur.execute("""SELECT encode(sha256(convert_to(content,'UTF8')),'hex')
+                           FROM session_messages WHERE thread_id=%s AND role='user'
+                           AND metadata->>'trace_id'=%s LIMIT 2""", (rec.thread_id, old.trace_id))
+            matches = cur.fetchall()
+            fingerprint = matches[0][0] if len(matches) == 1 else None
+        if fingerprint != request_hash:
+            raise RunConflictError("request_id 已使用，输入不同或历史输入无法核验")
+        raise RunAlreadyStarted(old)
+
+    def create_run(self, rec: RunRecord, *, request_hash: Optional[str] = None) -> Tuple[bool, Optional[str]]:
         import psycopg
 
         try:
             with self.transaction() as cur:
+                if request_hash is not None:
+                    self._check_request(cur, rec, request_hash)
                 cur.execute(
                     """INSERT INTO agent_runs
-                       (run_id,thread_id,actor_id,trace_id,request_id,status,owner_epoch)
-                       VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                       (run_id,thread_id,actor_id,trace_id,request_id,status,owner_epoch,request_hash)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
                     (
                         rec.run_id,
                         rec.thread_id,
@@ -30,6 +58,7 @@ class PgRunsMixin:
                         rec.request_id,
                         rec.status,
                         rec.owner_epoch,
+                        request_hash,
                     ),
                 )
             return True, None
@@ -118,7 +147,7 @@ class PgRunsMixin:
                            owner_epoch=owner_epoch+1,
                            error_detail=COALESCE(error_detail, %s),
                            updated_at=clock_timestamp()
-                       WHERE status='running'
+                       WHERE status='running' AND resume_review_id IS NULL
                          AND thread_id=%s
                          AND updated_at < clock_timestamp() - (%s * interval '1 second')
                        RETURNING run_id""",
@@ -131,7 +160,7 @@ class PgRunsMixin:
                            owner_epoch=owner_epoch+1,
                            error_detail=COALESCE(error_detail, %s),
                            updated_at=clock_timestamp()
-                       WHERE status='running'
+                       WHERE status='running' AND resume_review_id IS NULL
                          AND updated_at < clock_timestamp() - (%s * interval '1 second')
                        RETURNING run_id""",
                     (error_detail, threshold),

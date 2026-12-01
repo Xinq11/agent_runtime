@@ -82,10 +82,11 @@
 {
   "thread_id": "th_optional_client_id",
   "message": "查华东区 Q3 差旅超标数据并画一张柱状图",
-  "request_id": "req_optional_correlation_id"
+  "request_id": "req_client_submission_id"
 }
 ```
-- 响应：`Content-Type: text/event-stream`
+- 首次提交返回 `200 text/event-stream`。在同一会话重试时复用相同的 `request_id` 和正文，返回 `200 application/json` 回执（含 `run_id`、`thread_id`、`trace_id`、当前 `status` 和 `replayed: true`）。`Location` 指向原 Run，实时事件可从该 Run 的 `/events` 读取。缓冲过期后可查询 Run 状态和会话消息。
+- 同一键对应不同正文返回 `409`。首次省略 `thread_id` 时，相同用户和 `request_id` 会定位到同一初始会话。省略 `request_id` 时每次提交独立执行。历史键无法唯一核验时返回 `409`。
 
 #### 标准 SSE v1 事件信封规范
 每一帧 SSE 均包含单调递增的帧序号 `id`（`seq`）与统一 JSON 信封：
@@ -119,8 +120,11 @@ data: {"schema_version":"1.0","run_id":"run_xxx","seq":1,"type":"meta","timestam
 - `GET /api/v1/runs/{run_id}` → 返回 `RunRecord`（`status`: `running | paused | completed | cancelled | failed`）。
 - `GET /api/v1/runs/{run_id}/events?after_seq={n}`（同时支持标准 `Last-Event-ID` 请求头）→ 校验创建者归属后，从内存环形缓冲中重放 `seq > cursor` 的全部遗漏帧；若 Run 仍在执行则无缝续接实时推流直至终态，缓冲已过期时返回 `410`。
 
+参考前端为每次发送生成独立的 `request_id`。网络重试复用原 ID，收到 JSON 回执后按 `run_id` 和最后一帧序号续接。事件缓冲缺失时读取该运行的状态、消息或审批单。
+
 ### 3.4 高危审批同意/拒绝并恢复线程
 - `POST /api/v1/approvals/{review_id}/resume`
+- 恢复执行期间收到中止请求会返回 HTTP 409，响应包含 `status: "cancelled"`、原 `run_id` 和 `thread_id`。Python SDK 对应返回的 `status` 同为 `cancelled`。
 - 请求体：
 ```json
 {
@@ -132,6 +136,7 @@ data: {"schema_version":"1.0","run_id":"run_xxx","seq":1,"type":"meta","timestam
 ```
 - 响应：`{ "ok": true, "run_id": "...", "thread_id": "...", "trace_id": "...", "final_answer": "...", "status": "completed" | "interrupted", "interrupts": [] }`
 - 说明：
+  - 同一审批人重提相同决定，可接续中断的恢复或取回原回执。已有执行者、决定冲突或运行已取消时返回 `409`。服务启动时按已落库的决定和 checkpoint 补做未完成的恢复。
   - 若恢复执行后再次命中新的高危工具，接口将返回 `status: "interrupted"` 及下一批待确认的 `interrupts` 数组，客户端需继续按新的 `review_id` 依次调用本接口或调用 Abort 结束运行。
   - `approver_id` 在 HTTP 接口中始终由服务端已解析的调用方主体（`scope.user_id`）生成，请求体中传入的 `approver_id` 仅保留字段兼容而不作为审计依据；开启 `RbacAccessController` 时按 `approval:decide` 校验审批人角色及是否允许自批。
 

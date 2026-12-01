@@ -42,6 +42,7 @@ export interface ApprovalTicket {
 
 export interface ActivityBlock {
   id: string;
+  toolCallId?: string;
   kind: "subagent" | "tool";
   name: string;
   phase: "started" | "done" | "error";

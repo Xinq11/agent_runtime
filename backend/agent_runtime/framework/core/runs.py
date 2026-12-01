@@ -29,6 +29,19 @@ class RunNotFoundError(LookupError):
     """Raised when a run_id does not exist or does not belong to the caller."""
 
 
+class RunAlreadyStarted(Exception):
+    """An identical submission already owns this request key."""
+
+    def __init__(self, run: RunRecord):
+        super().__init__(run.run_id)
+        self.run = run
+
+    def receipt(self) -> dict:
+        run = self.run
+        return {"run_id": run.run_id, "thread_id": run.thread_id, "trace_id": run.trace_id,
+                "status": run.status, "replayed": True}
+
+
 class RunStateError(RuntimeError):
     """Raised when attempting an invalid state transition (e.g. resuming a cancelled run)."""
 
@@ -98,14 +111,22 @@ class RunService:
         return bool(hb(run_id))
 
     async def _heartbeat_loop(self, run_id: str) -> None:
+        next_heartbeat = time.monotonic() + self._heartbeat_interval_sec
+        interval = min(self._heartbeat_interval_sec, max(0.05, self._db_poll_interval_sec))
         try:
-            while True:
-                await asyncio.sleep(self._heartbeat_interval_sec)
-                if run_id not in self._tasks:
-                    break
+            while run_id in self._tasks:
+                await asyncio.sleep(interval)
                 with suppress(Exception):
-                    still_running = await asyncio.to_thread(self.heartbeat_run, run_id)
-                    if not still_running:
+                    if time.monotonic() >= next_heartbeat:
+                        next_heartbeat = time.monotonic() + self._heartbeat_interval_sec
+                        if await asyncio.to_thread(self.heartbeat_run, run_id):
+                            continue
+                    rec = await asyncio.to_thread(self.store.get_run, run_id)
+                    if rec and rec.status in ("cancelled", "failed"):
+                        task = self._tasks.get(run_id)
+                        if task:
+                            self._cancel_flags[run_id].set()
+                            task.cancel()
                         break
         except asyncio.CancelledError:
             return
@@ -118,6 +139,7 @@ class RunService:
         trace_id: str,
         request_id: str,
         run_id: Optional[str] = None,
+        request_hash: Optional[str] = None,
     ) -> RunRecord:
         rid = run_id or uid("run")
         rec = RunRecord(
@@ -129,25 +151,32 @@ class RunService:
             status="running",
             owner_epoch=1,
         )
-        ok, err = self.store.create_run(rec)
+        try:
+            ok, err = self.store.create_run(rec, request_hash=request_hash)
+        except RunAlreadyStarted as replay:
+            # A retry may be the first contact after the original worker crashed.
+            if replay.run.status == "running" and self.reap_stale_runs(thread_id=thread_id, reason="request_retry"):
+                raise RunAlreadyStarted(self.get_run(scope, replay.run.run_id)) from None
+            raise
         if not ok:
             # Auto-recover crashed zombie `running` run on the same thread before failing with 409
             if self.reap_stale_runs(thread_id=thread_id, reason="conflict_recovery") > 0:
-                ok, err = self.store.create_run(rec)
+                ok, err = self.store.create_run(rec, request_hash=request_hash)
         if not ok:
             raise RunConflictError(err or "当前对话已有正在执行或待审批的任务")
-        self._cancel_flags[rid] = asyncio.Event()
-        self._last_db_check[rid] = time.monotonic()
         return rec
 
     def attach_task(self, run_id: str, task: asyncio.Task) -> None:
         self._tasks[run_id] = task
         self._cancel_flags.setdefault(run_id, asyncio.Event())
+        self._last_db_check.setdefault(run_id, 0.0)
         if hasattr(self.store, "heartbeat_run") and run_id not in self._heartbeats:
             with suppress(RuntimeError):
                 self._heartbeats[run_id] = asyncio.create_task(self._heartbeat_loop(run_id))
 
-    def detach_task(self, run_id: str) -> None:
+    def detach_task(self, run_id: str, owner: Optional[asyncio.Task] = None) -> None:
+        if owner is not None and self._tasks.get(run_id) is not owner:
+            return
         self._tasks.pop(run_id, None)
         hb = self._heartbeats.pop(run_id, None)
         if hb is not None and not hb.done():
@@ -156,18 +185,16 @@ class RunService:
         self._last_db_check.pop(run_id, None)
 
     def is_cancelled(self, run_id: str) -> bool:
-        ev = self._cancel_flags.get(run_id)
-        if ev is not None:
-            if ev.is_set():
-                return True
-            now = time.monotonic()
-            last = self._last_db_check.get(run_id, 0.0)
-            if now - last < self._db_poll_interval_sec:
-                return False
-            self._last_db_check[run_id] = now
+        ev = self._cancel_flags.setdefault(run_id, asyncio.Event())
+        if ev.is_set() or run_id in self._heartbeats:
+            return ev.is_set()
+        now = time.monotonic()
+        if now - self._last_db_check.get(run_id, 0) < self._db_poll_interval_sec:
+            return False
+        self._last_db_check[run_id] = now
         rec = self.store.get_run(run_id)
-        cancelled = bool(rec and (rec.status == "cancelled" or rec.cancel_requested_at is not None))
-        if cancelled and ev is not None:
+        cancelled = bool(rec and (rec.status in ("cancelled", "failed") or rec.cancel_requested_at is not None))
+        if cancelled:
             ev.set()
         return cancelled
 
@@ -212,12 +239,19 @@ class RunService:
             return rec
 
         updated = self.store.mark_run_cancelled(rec.run_id)
-        ev = self._cancel_flags.get(rec.run_id)
-        if ev is not None:
-            ev.set()
+        if updated is None or updated.status != "cancelled":
+            return updated or rec
         task = self._tasks.get(rec.run_id)
         if task is not None and not task.done():
-            task.cancel()
+            # The sync HTTP routes may call this method from an executor thread.
+            def cancel_if_active():
+                if self._tasks.get(rec.run_id) is task and not task.done():
+                    self._cancel_flags[rec.run_id].set()
+                    task.cancel()
+
+            task.get_loop().call_soon_threadsafe(cancel_if_active)
+        elif rec.run_id in self._cancel_flags:
+            self._cancel_flags[rec.run_id].set()
         return updated or rec
 
     def mark_paused(self, run_id: str) -> Optional[RunRecord]:
@@ -238,9 +272,10 @@ class RunService:
         status: str,
         error_detail: Optional[str] = None,
     ) -> Optional[RunRecord]:
-        return self.store.transition_run_status(
+        transition = self.store.transition_run_status(
             run_id,
-            expected=("running", "paused"),
+            expected=("running",),
             new_status=status,
             error_detail=error_detail,
         )
+        return transition

@@ -77,6 +77,10 @@ class ModelNotConfiguredError(ValueError):
     """Raised when no LLM API key is configured for the active provider."""
 
 
+class TruncatedToolRequest(ValueError):
+    """Provider explicitly ended a tool batch at its output limit before publishing text."""
+
+
 def wire_message(m: Message) -> dict:
     value: dict = {"role": m.role, "content": m.content}
     if m.tool_calls:
@@ -215,12 +219,14 @@ class OpenAICompatibleProvider:
                 payload["tool_choice"] = tool_choice
 
         for attempt in range(self.max_retries + 1):
+            ctx.prompt_tokens = None
             if ctx.check_cancelled():
                 raise asyncio.CancelledError("Run cancelled before LLM request")
             start = time.monotonic()
             content, reasoning, fragments = [], [], {}
             dsml_guard = DsmlStreamGuard()
-            first, finished, emitted_any = True, False, False
+            first, emitted_any = True, False
+            finish_reason = None
             try:
                 async with self._http_client() as client:
                     async with client.stream(
@@ -245,6 +251,8 @@ class OpenAICompatibleProvider:
                             usage = packet.get("usage")
                             if usage:
                                 prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
+                                if usage.get("prompt_tokens") is not None:
+                                    ctx.prompt_tokens = prompt_tokens
                                 completion_tokens = int(usage.get("completion_tokens", 0) or 0)
                                 cache_read = int(
                                     usage.get(
@@ -280,8 +288,8 @@ class OpenAICompatibleProvider:
                                     item["id"] += part.get("id") or ""
                                     item["name"] += fn.get("name") or ""
                                     item["args"] += fn.get("arguments") or ""
-                                if choice.get("finish_reason") in ("stop", "tool_calls"):
-                                    finished = True
+                                if choice.get("finish_reason") is not None:
+                                    finish_reason = choice["finish_reason"]
             except httpx.HTTPStatusError as exc:
                 status_code = exc.response.status_code if exc.response is not None else 0
                 if (
@@ -315,7 +323,9 @@ class OpenAICompatibleProvider:
             if dsml_guard.triggered:
                 log.warning("Intercepted leaked DSML markup in model stream for trace=%s", ctx.trace_id)
 
-            if not finished:
+            if finish_reason == "length" and fragments and not content:
+                raise TruncatedToolRequest("incomplete model response: tool calls exceeded output limit")
+            if finish_reason not in ("stop", "tool_calls"):
                 raise ValueError("incomplete model response")
             calls = [ToolCall(c["id"], c["name"], json.loads(c["args"] or "{}")) for _, c in sorted(fragments.items())]
             final_text = "".join(content).rstrip() if dsml_guard.triggered else "".join(content)

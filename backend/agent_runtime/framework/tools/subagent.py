@@ -9,14 +9,13 @@ invariants as the main workflow.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, replace
-import json
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 from agent_runtime.framework.context.memory import ContextBudget, assemble_before_model
-from agent_runtime.framework.core.contracts import ExecutionContext, Message, RiskLevel, estimate_tokens
-from agent_runtime.framework.core.model_step import filter_visible_tools, invoke_model_step
-from agent_runtime.infra.llm.provider import strip_dsml_markup, wire_spec
+from agent_runtime.framework.core.contracts import ExecutionContext, Message, RiskLevel
+from agent_runtime.framework.core.model_step import filter_visible_tools, invoke_model_step, model_step_options
+from agent_runtime.infra.llm.provider import TruncatedToolRequest
 
 _SUBAGENT_FINAL_NOTICE = "\n\n[运行时提示：子任务已达步数上限，请禁止再调用工具，直接汇总已有结论。]"
 
@@ -82,6 +81,7 @@ async def run_readonly_subagent(
         final_answer = ""
         steps_used = 0
 
+        tool_retry_step = None
         for step_idx in range(profile.max_steps):
             if sub_ctx.check_cancelled():
                 raise asyncio.CancelledError("Sub-agent cancelled by user")
@@ -93,29 +93,28 @@ async def run_readonly_subagent(
                 include_subagents=False,
             )
             is_final_step = step_idx >= profile.max_steps - 1
-            wire_overhead = (
-                estimate_tokens(json.dumps([wire_spec(s) for s in visible_specs], ensure_ascii=False))
-                if visible_specs
-                else 0
+            options = model_step_options(
+                model_client, visible_specs, final_notice=_SUBAGENT_FINAL_NOTICE if is_final_step else "",
+                retry=tool_retry_step == step_idx,
             )
             assembled, _ = assemble_before_model(
                 system_prompt=sys_prompt,
                 summary_text="",
                 recent_messages=private_msgs,
                 budget=active_budget,
-                wire_overhead=wire_overhead,
+                wire_overhead=options.wire_overhead(),
             )
-            resp = await invoke_model_step(
-                model=model_client,
-                messages=assembled,
-                tool_specs=visible_specs,
-                ctx=sub_ctx,
-                is_final_step=is_final_step,
-                convergence_notice=_SUBAGENT_FINAL_NOTICE,
-            )
-            cleaned = strip_dsml_markup(resp.content or "")
-            if cleaned != (resp.content or ""):
-                resp = replace(resp, content=cleaned)
+            try:
+                resp = await invoke_model_step(
+                    model=model_client, messages=options.apply_notice(assembled), options=options, ctx=sub_ctx,
+                )
+            except TruncatedToolRequest:
+                if not options.can_retry_truncation(
+                    step=steps_used, max_steps=profile.max_steps, already_retried=tool_retry_step is not None,
+                ):
+                    raise
+                tool_retry_step = steps_used
+                continue
             private_msgs.append(resp)
 
             if not resp.tool_calls or is_final_step:

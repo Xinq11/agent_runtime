@@ -8,14 +8,14 @@ from dataclasses import asdict
 import logging
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from agent_runtime.api.deps import caller_scope, caller_scope_async
 from agent_runtime.api.schemas import AbortRequest, ChatRequest
 from agent_runtime.framework.context.memory import ContextWindowExceeded
 from agent_runtime.framework.core.config import publish_sse, sse_meta, sse_sink
 from agent_runtime.framework.core.contracts import SSEEvent
-from agent_runtime.framework.core.runs import RunConflictError, RunNotFoundError
+from agent_runtime.framework.core.runs import RunAlreadyStarted, RunConflictError, RunNotFoundError
 from agent_runtime.infra.llm.provider import ModelNotConfiguredError
 
 log = logging.getLogger("agent-runtime.chat")
@@ -47,7 +47,7 @@ async def resume_run_events(run_id: str, req: Request, after_seq: int = 0):
     scope = await caller_scope_async(req)
     runtime = req.app.state.runtime
     try:
-        runtime.run_service.get_run(scope, run_id)
+        await asyncio.to_thread(runtime.run_service.get_run, scope, run_id)
     except RunNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
 
@@ -88,7 +88,9 @@ async def abort_chat(req: Request, body: AbortRequest):
     return {"ok": True, "run": asdict(rec)}
 
 
-@router.post("/chat/sse", summary="发起流式对话（返回标准 v1 SSE 信封）")
+@router.post("/chat/sse", summary="发起流式对话，幂等重试返回原 Run 回执",
+             responses={200: {"content": {"text/event-stream": {}, "application/json": {}}},
+                        409: {"description": "同键异参或同一会话已有其他任务"}})
 async def chat_sse(req: Request, body: ChatRequest):
     text = body.message or body.user_text
     if not isinstance(text, str) or not text.strip():
@@ -96,7 +98,7 @@ async def chat_sse(req: Request, body: ChatRequest):
 
     scope = await caller_scope_async(req)
     runtime = req.app.state.runtime
-    store, obs = req.app.state.store, req.app.state.obs
+    obs = req.app.state.obs
     run_service = runtime.run_service
 
     try:
@@ -108,6 +110,8 @@ async def chat_sse(req: Request, body: ChatRequest):
         )
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
+    except RunAlreadyStarted as replay:
+        return JSONResponse(replay.receipt(), headers={"Location": f"/api/v1/runs/{replay.run.run_id}"})
     except RunConflictError as exc:
         raise HTTPException(409, str(exc)) from exc
 
@@ -121,7 +125,8 @@ async def chat_sse(req: Request, body: ChatRequest):
         try:
             model_cfg = getattr(req.app.state.model, "config", None)
             if model_cfg is not None and not getattr(model_cfg, "api_key", ""):
-                run_service.mark_finished(
+                await asyncio.to_thread(
+                    run_service.mark_finished,
                     run_rec.run_id, status="failed", error_detail="ModelNotConfiguredError"
                 )
                 await publish_sse(
@@ -136,7 +141,6 @@ async def chat_sse(req: Request, body: ChatRequest):
                 )
                 return
 
-            await asyncio.to_thread(store.record_turn_start, tid, trace, text)
             await publish_sse(
                 SSEEvent(
                     "meta",
@@ -156,8 +160,12 @@ async def chat_sse(req: Request, body: ChatRequest):
                 thread_id=tid,
                 trace_id=trace,
                 request_id=request_id,
+                user_text=text,
             )
-            if final.get("__interrupt__"):
+            if final.get("status") == "cancelled":
+                obs.log_event("turn_cancelled", trace, tid, run_id=run_rec.run_id)
+                await publish_sse(SSEEvent("cancelled", {"run_id": run_rec.run_id, "thread_id": tid, "trace_id": trace}))
+            elif final.get("__interrupt__"):
                 await publish_sse(
                     SSEEvent(
                         "approval_required",
@@ -182,7 +190,7 @@ async def chat_sse(req: Request, body: ChatRequest):
                     )
                 )
         except asyncio.CancelledError:
-            run_service.mark_finished(run_rec.run_id, status="cancelled")
+            await asyncio.to_thread(run_service.mark_finished, run_rec.run_id, status="cancelled")
             obs.log_event("turn_cancelled", trace, tid, run_id=run_rec.run_id)
             with suppress(Exception):
                 await publish_sse(
@@ -190,8 +198,8 @@ async def chat_sse(req: Request, body: ChatRequest):
                 )
         except Exception as exc:
             log.exception("Turn failed: %s", trace)
-            run_service.mark_finished(
-                run_rec.run_id, status="failed", error_detail=type(exc).__name__
+            await asyncio.to_thread(
+                run_service.mark_finished, run_rec.run_id, status="failed", error_detail=type(exc).__name__
             )
             obs.log_event("turn_error", trace, tid, run_id=run_rec.run_id, error=type(exc).__name__)
             if isinstance(exc, HTTPException):
@@ -202,13 +210,11 @@ async def chat_sse(req: Request, body: ChatRequest):
                 detail = "执行失败，请检查模型配置和服务日志"
             await publish_sse(SSEEvent("error", {"error": detail, "trace_id": trace, "run_id": run_rec.run_id}))
         finally:
-            run_service.detach_task(run_rec.run_id)
             runtime.sse_broker.close(run_rec.run_id)
             sse_meta.reset(token_meta)
             sse_sink.reset(token_sink)
 
-    task = asyncio.create_task(worker())
-    run_service.attach_task(run_rec.run_id, task)
+    asyncio.create_task(worker())
 
     async def stream():
         async for ev in run_stream.subscribe(after_seq=0, is_disconnected=req.is_disconnected):

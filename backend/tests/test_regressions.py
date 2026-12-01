@@ -269,6 +269,8 @@ class TestProductionRegressions(unittest.TestCase):
                             "",
                             tool_calls=[ToolCall("tc_a1", "slow_audit", {"code": "V-100"})],
                         )
+                    if messages[-1].content == "hi":
+                        return Message("assistant", "你好")
                     return Message("assistant", f"收到历史，已完成凭证列表：{writes_executed}")
 
             scope = AuthScope("u_alice", ("employee",))
@@ -295,8 +297,7 @@ class TestProductionRegressions(unittest.TestCase):
 
             # Now abort mid-flight while `slow_audit` is running!
             await app.abort_run(scope=scope, thread_id="th_bug3")
-            turn_task.cancel()
-            res = await turn_task
+            res = await asyncio.wait_for(asyncio.shield(turn_task), timeout=2)
             self.assertEqual(res["status"], "cancelled")
             self.assertEqual(writes_executed, ["V-100"])
 
@@ -309,13 +310,66 @@ class TestProductionRegressions(unittest.TestCase):
                 f"Completed write tool output was lost on abort! saved={saved}",
             )
 
-            # Verify step-2 succeeded cleanly
+            # A fresh request sees a closed turn, its completed work, and then the new user input.
+            result = await app.run_turn("hi", thread_id="th_bug3", scope=scope)
+            self.assertEqual(result["final_answer"], "你好")
+            greeting = seen_model_inputs[2]
+            self.assertIn("可以顺口问一次要不要继续", greeting[0].content)
+            self.assertIn("直接回答新问题", greeting[0].content)
+            self.assertEqual(greeting[-1].content, "hi")
+            self.assertEqual(greeting[-2].role, "system")
+            self.assertIn("用户已中止", greeting[-2].content)
+            self.assertEqual(greeting[-3].role, "tool")
+            _assert_valid_tool_call_pairing(self, greeting)
+            self.assertEqual(writes_executed, ["V-100"])
+
+            # Pre-fix histories still carry trace_id on tool results, even without it on the user.
+            with app.store.transaction() as cur:
+                cur.execute("UPDATE session_messages SET metadata=metadata-'trace_id' WHERE msg_id=%s",
+                            (saved[0].msg_id,))
             res2 = await app.run_turn("刚刚凭证入账了吗？", thread_id="th_bug3", scope=scope)
             self.assertIn("V-100", res2["final_answer"])
-            step3_msgs = [m for m in seen_model_inputs[2] if m.role != "system"]
-            _assert_valid_tool_call_pairing(self, step3_msgs)
+            markers = [m for m in seen_model_inputs[-1] if m.metadata.get("cancelled_request")]
+            self.assertEqual([m.metadata["cancelled_request"] for m in markers], [saved[0].content])
+            self.assertFalse(any(m.role == "system" for m in app.store.list_messages("th_bug3")))
 
         asyncio.run(_run())
+
+    def test_stop_before_first_reply_marks_only_the_stopped_user_turn(self):
+        from agent_runtime.api.chat_stream import abort_chat, chat_sse
+        from agent_runtime.api.schemas import AbortRequest, ChatRequest
+
+        async def run():
+            started = asyncio.Event()
+            inputs = []
+
+            class Model:
+                config = SimpleNamespace(api_key="test", public=lambda: {})
+
+                async def generate(self, *, messages, tool_specs, ctx):
+                    inputs.append(messages)
+                    if not started.is_set():
+                        started.set()
+                        await asyncio.Event().wait()
+                    return Message("assistant", "你好")
+
+            app = AgentRuntimeApp(store=get_test_store(), model=Model())
+            scope = AuthScope("u_alice")
+            state = SimpleNamespace(runtime=app, model=app.model, store=app.store, obs=app.obs)
+            req = SimpleNamespace(app=SimpleNamespace(state=state), headers={"X-User-Id": scope.user_id},
+                                  is_disconnected=lambda: asyncio.sleep(0, result=False))
+            stream = await chat_sse(req, ChatRequest(message="写报告", thread_id="th_early"))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            await abort_chat(req, AbortRequest(thread_id="th_early"))
+            events = [event async for event in stream.body_iterator]
+            self.assertTrue(any("event: cancelled" in event for event in events))
+            await app.run_turn("hi", thread_id="th_early", scope=scope)
+            old, marker, new = inputs[-1][-3:]
+            self.assertTrue(old.metadata["trace_id"])
+            self.assertEqual((old.content, marker.metadata["cancelled_request"], new.content),
+                             ("写报告", "写报告", "hi"))
+
+        asyncio.run(run())
 
     def test_bug3_abort_mid_batch_after_first_write_tool_succeeds_still_persists_write_side_effect(self):
         """Bug 3b: In a single batch `[write_tool, slow_read_tool]`, aborting during `slow_read_tool`
@@ -374,8 +428,7 @@ class TestProductionRegressions(unittest.TestCase):
             self.assertEqual(writes_executed, ["L-900"])
 
             await app.abort_run(scope=scope, thread_id="th_bug3_batch")
-            turn_task.cancel()
-            res = await turn_task
+            res = await asyncio.wait_for(asyncio.shield(turn_task), timeout=2)
             self.assertEqual(res["status"], "cancelled")
 
             saved = app.store.list_messages("th_bug3_batch")

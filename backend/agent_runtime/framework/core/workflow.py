@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import asdict, replace
-import json
 import time
 from typing import Any, Callable, Dict, Optional
 
@@ -13,16 +12,13 @@ from langgraph.graph import END, START, StateGraph
 
 from agent_runtime.framework.context.compaction import SessionCompactor
 from agent_runtime.framework.context.memory import ContextBudget
+from agent_runtime.framework.context.session_request import prepare_session_request
 from agent_runtime.framework.core.config import publish_sse, unpack_message
 from agent_runtime.framework.core.contracts import AuthScope, ExecutionContext, Message, SpanRecord, estimate_tokens
 from agent_runtime.framework.core.middleware import MiddlewareChain
-from agent_runtime.framework.core.model_step import (
-    filter_visible_tools,
-    invoke_model_step,
-    supports_tool_choice,
-)
+from agent_runtime.framework.core.model_step import invoke_model_step
 from agent_runtime.framework.core.security import get_policy_rev
-from agent_runtime.infra.llm.provider import strip_dsml_markup, wire_spec
+from agent_runtime.infra.llm.provider import TruncatedToolRequest, strip_dsml_markup
 
 DEFAULT_SYSTEM_PROMPT = (
     "你是通用智能助手。必要时先调用工具核实事实再作答。"
@@ -103,48 +99,13 @@ def build_agent_graph(
             operation_name="before_model",
             parent_span_id=ctx.parent_span_id,
         ) as bm_sp:
-            specs = await filter_visible_tools(
-                gateway.registry,
-                ctx,
-                access_controller=access_controller,
-                include_subagents=True,
-            )
-
             is_final_step = state["step"] >= max_steps - 1
-            sent_specs = specs if not is_final_step or supports_tool_choice(model) else []
-            wire_overhead = (
-                estimate_tokens(json.dumps([wire_spec(s) for s in sent_specs], ensure_ascii=False))
-                if sent_specs
-                else 0
+            inputs, options, bm_stats, fixed_tokens = await prepare_session_request(
+                ctx, pending, registry=gateway.registry, access_controller=access_controller,
+                model=model, compactor=compactor, mw=mw, system_prompt=system_prompt,
+                final_notice=_FINAL_STEP_CONVERGENCE_NOTICE if is_final_step else "",
+                retry=state.get("tool_retry_step") == state["step"],
             )
-            if is_final_step:
-                wire_overhead += estimate_tokens(_FINAL_STEP_CONVERGENCE_NOTICE) + 4
-            summary, cursor, history = await compactor.load(ctx.thread_id)
-            recent = list(history) + list(pending)
-            latest_user_text = ""
-            last_user_idx = next(
-                (i for i in range(len(recent) - 1, -1, -1) if recent[i].role == "user"),
-                None,
-            )
-            if last_user_idx is not None:
-                raw_user = recent[last_user_idx].content or ""
-                transformed = await mw.run_transform_user_input(raw_user, ctx)
-                if transformed != raw_user:
-                    recent[last_user_idx] = replace(recent[last_user_idx], content=transformed)
-                latest_user_text = (recent[last_user_idx].content or "").strip()
-            extra_contexts = (
-                await mw.run_extra_context(latest_user_text, ctx) if latest_user_text else []
-            )
-            inputs, bm_stats = await compactor.prepare(
-                ctx,
-                system_prompt=system_prompt,
-                wire_overhead=wire_overhead,
-                summary=summary,
-                cursor=cursor,
-                recent=recent,
-                extras=extra_contexts,
-            )
-            await mw.run_on_before_model(inputs, ctx)
             bm_sp.attributes.update(
                 {
                     "input_tokens_est": bm_stats.get("input_tokens_est", 0),
@@ -167,16 +128,23 @@ def build_agent_graph(
             trace_id=ctx.trace_id,
             operation_name=f"model#{step_num}",
             parent_span_id=ctx.parent_span_id,
-            attributes={"mode": mode_name, "model": model_name, "step": step_num},
+            attributes={"mode": mode_name, "model": model_name, "step": step_num,
+                        "input_tokens_est": bm_stats["input_tokens_est"]},
         ) as m_sp:
-            msg = await invoke_model_step(
-                model=model,
-                messages=inputs,
-                tool_specs=specs,
-                ctx=ctx,
-                is_final_step=is_final_step,
-                convergence_notice=_FINAL_STEP_CONVERGENCE_NOTICE,
-            )
+            try:
+                msg = await invoke_model_step(model=model, messages=inputs, options=options, ctx=ctx)
+            except TruncatedToolRequest:
+                _guard_cancel(ctx)
+                if not options.can_retry_truncation(
+                    step=step_num, max_steps=max_steps, already_retried="tool_retry_step" in state,
+                ):
+                    raise
+                m_sp.attributes["retry_reason"] = "truncated_tool_request"
+                return {**state, "step": step_num, "tool_retry_step": step_num}
+            finally:
+                if ctx.prompt_tokens is not None:
+                    m_sp.attributes["input_tokens_actual"] = ctx.prompt_tokens
+                    m_sp.attributes["input_tokens_delta"] = ctx.prompt_tokens - bm_stats["input_tokens_est"]
             _guard_cancel(ctx)
             msg = await mw.run_after_model(msg, ctx)
             cleaned = strip_dsml_markup(msg.content or "")
@@ -209,7 +177,7 @@ def build_agent_graph(
         return {
             **state,
             "step": step_num,
-            "fixed_tokens": estimate_tokens(system_prompt) + 4 + wire_overhead,
+            "fixed_tokens": fixed_tokens,
             "messages": [*state["messages"], asdict(msg)],
         }
 
@@ -318,11 +286,12 @@ def build_agent_graph(
     graph.add_node("tools", tools_node)
     graph.add_node("finish", finish)
     graph.add_edge(START, "model")
-    graph.add_conditional_edges(
-        "model",
-        lambda s: "tools" if s["messages"] and s["messages"][-1].get("tool_calls") else "finish",
-        {"tools": "tools", "finish": "finish"},
-    )
+    def after_generation(state):
+        if state.get("tool_retry_step") == state["step"]:
+            return "model"
+        return "tools" if state["messages"][-1].get("tool_calls") else "finish"
+
+    graph.add_conditional_edges("model", after_generation, {name: name for name in ("model", "tools", "finish")})
     graph.add_edge("tools", "model")
     graph.add_edge("finish", END)
     return graph.compile(checkpointer=checkpointer or InMemorySaver())

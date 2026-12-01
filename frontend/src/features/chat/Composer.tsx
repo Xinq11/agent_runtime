@@ -144,6 +144,8 @@ export const Composer: React.FC<ComposerProps> = ({
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey) {
+              // The IME owns this Enter, including WebKit's composition-ending keyCode 229.
+              if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
               e.preventDefault();
               submit();
             }

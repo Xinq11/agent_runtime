@@ -94,3 +94,36 @@ class TestContextCompaction(unittest.IsolatedAsyncioTestCase):
         self.store.messages[-1].content *= 2
         with self.assertRaisesRegex(ValueError, "分段"):
             await self.prepare(overhead=60)
+
+    async def test_cancelled_request_survives_model_and_fallback_compaction(self):
+        for use_model in (True, False):
+            with self.subTest(use_model=use_model):
+                self.store.summary = ("", 0)
+                meta = {"trace_id": "stopped", "user_aborted_run": True}
+                self.store.messages = [
+                    Message("user", "写 Q3 报告", msg_id=1, metadata=meta),
+                    Message("assistant", "", [ToolCall("q", "lookup", {})], msg_id=2, metadata=meta),
+                    Message("tool", "核验结果 " * 700, tool_call_id="q", msg_id=3, metadata=meta),
+                    Message("user", "hi", msg_id=4),
+                ]
+                model = AsyncMock()
+                model.config = None
+                model.generate.return_value = Message("assistant", "数据已核验。")
+                self.compactor.model = model if use_model else None
+                self.compactor.schedule(self.ctx, fixed_tokens=20)
+                await self.compactor.drain()
+                summary, cursor = self.store.summary
+                self.assertEqual(cursor, 3)
+                self.assertIn('已取消（须明确要求才继续）："写 Q3 报告"', summary)
+                if use_model:
+                    transcript = model.generate.await_args.kwargs["messages"][-1].content
+                    self.assertIn("用户已中止该轮任务", transcript)
+                self.store.messages += [Message("assistant", "x" * 7000, msg_id=5),
+                                        Message("user", "继续写报告", msg_id=6)]
+                self.compactor.schedule(self.ctx, fixed_tokens=20)
+                await self.compactor.drain()
+                self.assertEqual(self.store.summary[1], 5)
+                inputs, _ = await self.prepare()
+                self.assertIn("只有用户明确要求继续，才恢复执行", inputs[0].content)
+                self.assertIn('已取消（须明确要求才继续）："写 Q3 报告"', inputs[1].content)
+                self.assertEqual(inputs[-1].content, "继续写报告")

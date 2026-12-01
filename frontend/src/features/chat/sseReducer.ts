@@ -45,14 +45,19 @@ export function applyStreamEventToItem(
 
   if (event === "tool_status") {
     const name = String(data.tool || "tool");
+    const toolCallId = typeof data.tool_call_id === "string" ? data.tool_call_id || undefined : undefined;
     const phase = data.phase === "started" ? "started" : data.ok === false ? "error" : "done";
     return items.map((it) => {
       if (it.id !== asstId) return it;
       const acts = [...(it.activities || [])];
-      const idx = acts.findIndex((a) => a.kind === "tool" && a.name === name && a.phase === "started");
+      const idx = acts.findIndex((a) =>
+        a.kind === "tool" && a.phase === "started" &&
+        (toolCallId ? a.toolCallId === toolCallId : !a.toolCallId && a.name === name)
+      );
       const block: ActivityBlock = {
         id: shortId("act"),
         kind: "tool",
+        toolCallId,
         name,
         phase,
         args: (data.args as Record<string, unknown>) || undefined,
@@ -63,7 +68,8 @@ export function applyStreamEventToItem(
         preview: data.preview ? String(data.preview) : undefined,
       };
       if (idx >= 0 && phase !== "started") {
-        acts[idx] = { ...acts[idx], ...block, id: acts[idx].id };
+        const started = acts[idx];
+        acts[idx] = { ...started, ...block, id: started.id, args: block.args ?? started.args };
       } else {
         acts.push(block);
       }
@@ -78,6 +84,12 @@ export function applyStreamEventToItem(
   if (event === "token") {
     const chunk = String(data.text || "");
     return items.map((it) => (it.id === asstId ? { ...it, content: it.content + chunk } : it));
+  }
+
+  if (event === "done" && typeof data.answer === "string") {
+    const answer = data.answer;
+    return items.map(it => it.id === asstId && (data.recovered || !it.content)
+      ? { ...it, content: answer } : it);
   }
 
   if (event === "approval_required") {

@@ -41,7 +41,7 @@
 1. **组装上下文（`before_model`）**：读出历史摘要与摘要游标之后的消息，拼接当前轮尚未持久化的临时消息。预算超限时以**原子工具组**（`assistant(tool_calls)` + 对应全部 `tool` 结果）为单位从旧到新连续裁剪；若最新一组自身超窗则截断工具正文而非丢弃配对，避免模型看到孤立的 `tool_call`。[上下文组装](../backend/agent_runtime/framework/context/memory.py)
 2. **执行工具（`tools_node` → `ToolGateway`）**：按 `RiskLevel` 分流（只读工具受限并行，写/高危工具串行），依次执行权限收窄校验、JSON Schema 参数校验、循环熔断、高危审批拦截、幂等抢占与超时控制。返回过大时将原文落 MinIO，仅把预览与 `ref_id` 放回上下文，由 `read_tool_output` 分页续读。[工具网关](../backend/agent_runtime/framework/tools/gateway.py)
 3. **按步记录进度**：每批工具完成后，图节点以 `(thread_id, trace_id, step_key)` 幂等写入本批消息并推进 `persisted_count`。最终答复在 `finish` 落库后即可返回。后台按 `H = 模型窗口 − 固定指令与工具定义 − 动态注入预留 − 提问缓冲 − 输出预留` 计算历史预算。旧摘要与未压缩消息超过 70% × H 时，按完整用户轮次切分，目标保留约 20% × H 的近期原文，仅推进摘要游标。模型调用前若估算超限，先复用在途摘要、移除动态注入、折叠旧工具预览，再按需同步压缩历史；始终保留当前提问，单次提问过长会提示分段。短生命周期的 Python 程序可在退出事件循环前 `await app.compactor.drain()` 等待回写。[执行图](../backend/agent_runtime/framework/core/workflow.py)
-4. **跨轮审批恢复**：`HIGH_RISK` 工具通过 LangGraph `interrupt()` 暂停，前端收到 `approval_required`。提交决定后，服务校验检查点挂起票据与运行状态，记录决定并以 `Command(resume=review_id)` 恢复同一检查点继续执行。[审批入口](../backend/agent_runtime/api/approvals.py) · [运行状态](../backend/agent_runtime/framework/core/runs.py)
+4. **跨轮审批恢复**：`HIGH_RISK` 工具通过 LangGraph `interrupt()` 暂停，前端收到 `approval_required`。提交决定后，服务校验检查点挂起票据与运行状态，在同一 PG 事务内记录决定与待恢复的 `review_id`。同一运行由一个审批执行者推进；服务重启或客户端重试时按 checkpoint 接续，已经完成的审批直接返回持久化回执。[审批入口](../backend/agent_runtime/api/approvals.py) · [运行状态](../backend/agent_runtime/framework/core/runs.py)
 
 ---
 
@@ -65,12 +65,16 @@
 
 ## 4. 断连、取消、重放与故障窗口
 
+SDK、HTTP 和审批恢复共用一段执行生命周期。每次进入执行阶段登记当前任务并启动 PG 心跳，退出时释放两者。同进程取消会直接唤醒等待中的执行任务，其他进程发起的取消由执行节点轮询或心跳发现。HTTP 断线只解除订阅。
+
+每轮提交可携带 `request_id`。PG 在短事务中锁定会话并核对正文指纹；相同请求返回原 Run 回执，不重复追加用户消息。写工具在该 Run 内仍按各自的 `op_key` 防重。
+
 | 情况 | 当前后端行为 | 客户开发 / 运维需要知道什么 |
 | --- | --- | --- |
 | 浏览器关闭、刷新或 SSE 消费过慢 | `RunEventBroker` 按 `run_id` 保留有界事件环形缓冲（默认 512 帧 / TTL 5 分钟），慢消费者自动摘除不再阻塞后台协程 | 后台运行继续收敛并落库，不会锁死会话 409；客户端断线重连可携带 `Last-Event-ID` 调用 `GET /api/v1/runs/{run_id}/events` 断点补帧 |
 | 用户在一批工具执行中途取消 | `tools_node` 捕获 `CancelledError`（不吞 LangGraph 中断异常），同步刷盘本批已完成结果并为未完成调用补 `[cancelled]`；`agent_runs` 不可逆置为 `cancelled`，拒绝迟到的审批恢复 | 已被下游业务系统受理的副作用仍需按业务规则补偿或人工核对 |
 | 审批恢复触发节点重放 | 网关用 `op_key` 抢占；已完成写动作直接复用已存回执，避免重复扣款或重复提单 | 对接真实 OA / 工单时，务必透传 `ctx.op_key` 给下游做幂等防重 |
-| 下游已受理但超时/中途取消（状态不确定） | 网关将 `tool_runs.status` 标记为 `reconcile`；若工具通过 `@tool(reconcile=...)` 注册了对账回调，重放或调用 `gateway.reconcile_tool_run()` 时自动按 `op_key` 查单收敛为 `done`/`failed`，避免重复写入 | 客户连接器按需提供 `reconcile(op_key, args, ctx) -> ReconcileResult` 查单对账回调 |
+| 下游已受理，但超时、取消或进程退出且执行租约已过期 | 网关将 `tool_runs.status` 标记为 `reconcile`；若工具通过 `@tool(reconcile=...)` 注册了对账回调，重放或调用 `gateway.reconcile_tool_run()` 时自动按 `op_key` 查单收敛为 `done`/`failed`，避免重复写入 | 客户连接器按需提供 `reconcile(op_key, args, ctx) -> ReconcileResult` 查单对账回调 |
 | 进程崩溃或异常退出遗留活跃 Run | `RunService` 在任务执行期间定期刷新 `agent_runs.updated_at` 心跳租约；启动时与同会话发生并发冲突时自动回收超期僵尸 `running` Run（标记为 `failed/stale_run_recovered`，**永不误杀 `paused` 待审批 Run**） | 可通过 `AGENT_STALE_RUN_TIMEOUT_SEC`（默认 `120` 秒）调整租约回收阈值 |
 
 ---

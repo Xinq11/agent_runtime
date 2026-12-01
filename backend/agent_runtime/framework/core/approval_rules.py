@@ -25,6 +25,7 @@ def validate_approval_ticket(
     ticket: Optional[ApprovalTicket],
     ctx: ExecutionContext,
     run: ToolRunRecord,
+    *, accepted_resume: bool = False,
 ) -> Optional[str]:
     if not ticket or (
         ticket.actor_id,
@@ -44,7 +45,7 @@ def validate_approval_ticket(
         return "approval_mismatch"
     if ticket.consumed_at is not None:
         return "approval_consumed"
-    if ticket.expires_at <= time.time():
+    if not accepted_resume and ticket.expires_at <= time.time():
         return "approval_expired"
     if ticket.decision != "approved":
         return "approval_" + ticket.decision

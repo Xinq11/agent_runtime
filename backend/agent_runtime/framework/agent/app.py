@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import asdict, replace
+import hashlib
 import importlib
 import os
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from uuid import NAMESPACE_URL, uuid5
 
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
@@ -24,7 +27,7 @@ from agent_runtime.framework.core.protocols import (
     RagProvider,
     SkillProvider,
 )
-from agent_runtime.framework.core.runs import RunNotFoundError, RunService, RunStateError
+from agent_runtime.framework.core.runs import RunAlreadyStarted, RunNotFoundError, RunService, RunStateError
 from agent_runtime.framework.core.sse import RunEventBroker
 from agent_runtime.framework.core.security import (
     AccessController,
@@ -273,26 +276,47 @@ class AgentRuntimeApp:
         trace_id: Optional[str] = None,
     ) -> Tuple[ExecutionContext, RunRecord]:
         """Unified thread-ownership verification + Run creation shared by SDK and HTTP."""
+        if ctx is not None and request_id is not None and request_id != ctx.request_id:
+            raise ValueError("request_id 与 ctx.request_id 不一致")
         if ctx is None:
+            scope = scope or self.default_identity()
+            if not thread_id and request_id:
+                # A retry of the first turn may not yet know the server-assigned thread ID.
+                key = f"agent-runtime:first-turn:{len(scope.user_id)}:{scope.user_id}:{request_id}"
+                thread_id = f"th_{uuid5(NAMESPACE_URL, key).hex}"
             ctx = ExecutionContext(
                 trace_id=trace_id or uid("tr"),
                 thread_id=thread_id or uid("th"),
                 request_id=request_id or uid("req"),
-                auth_scope=scope or self.default_identity(),
+                auth_scope=scope,
             )
         await asyncio.to_thread(
             self.store.create_thread,
             ctx.auth_scope,
             ctx.thread_id,
-            user_text.strip()[:48] or "新对话",
+            "新对话",
         )
-        run = self.run_service.start_run(
+        admission = asyncio.create_task(asyncio.to_thread(
+            self.run_service.start_run,
             scope=ctx.auth_scope,
             thread_id=ctx.thread_id,
             trace_id=ctx.trace_id,
             request_id=ctx.request_id,
             run_id=ctx.run_id or None,
-        )
+            request_hash=hashlib.sha256(user_text.encode("utf-8")).hexdigest(),
+        ))
+        try:
+            run = await asyncio.shield(admission)
+        except asyncio.CancelledError:
+            # The PG transaction may still acquire its row after the HTTP caller leaves.
+            # Only this submission's new reservation can be abandoned; never cancel a replay.
+            try:
+                abandoned = await admission
+            except Exception:
+                pass
+            else:
+                await asyncio.to_thread(self.run_service.mark_finished, abandoned.run_id, status="cancelled")
+            raise
         ctx.run_id = run.run_id
         return ctx, run
 
@@ -305,6 +329,7 @@ class AgentRuntimeApp:
         trace_id: str,
         request_id: str,
         start_ms: Optional[int] = None,
+        user_text: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Single graph execution path shared by both Python SDK and FastAPI SSE."""
         t0 = start_ms if start_ms is not None else int(time.time() * 1000)
@@ -320,21 +345,75 @@ class AgentRuntimeApp:
             "counts": {},
             "start_ms": t0,
         }
-        result = await invoke_phase(
-            self.graph,
-            self.store,
-            state,
-            graph_config(run_id, max_steps=self.max_steps),
-            trace_id,
-            t0,
-        )
-        if result.get("__interrupt__"):
-            result["__interrupt__"] = extract_interrupt_tickets(result["__interrupt__"])
-            self.run_service.mark_paused(run_id)
-        else:
-            self.run_service.mark_finished(run_id, status="completed")
-        result["run_id"] = run_id
-        return result
+        return await self._run_phase(run_id, state, graph_config(run_id, max_steps=self.max_steps),
+                                     trace_id, t0, user_text=user_text)
+
+    async def _run_phase(self, run_id, payload, cfg, trace_id, start_ms, *, user_text=None,
+                         review_id=None, checkpoint_result=None):
+        """Own the task and lease until graph output and its durable status are recorded."""
+        service = self.run_service
+        if run_id:
+            service.attach_task(run_id, asyncio.current_task())
+        cancelled = {"run_id": run_id, "status": "cancelled", "final_answer": ""}
+        try:
+            if run_id:
+                rec = await asyncio.to_thread(service.get_run_by_id, run_id)
+                if rec.status == "cancelled":
+                    return cancelled
+                if rec.status != "running":
+                    raise RunStateError(f"运行当前状态为 {rec.status}")
+            try:
+                if user_text is not None:
+                    await asyncio.to_thread(self.store.record_turn_start, payload["thread_id"], trace_id, user_text)
+                result = checkpoint_result
+                if result is None:
+                    result = await invoke_phase(self.graph, self.store, payload, cfg, trace_id, start_ms)
+            except Exception as exc:
+                if run_id:
+                    rec = await asyncio.to_thread(service.get_run_by_id, run_id)
+                    if rec.status == "cancelled":
+                        return cancelled
+                    if review_id:
+                        # Retain the intent: the saver may already have committed the next checkpoint.
+                        raise
+                    await asyncio.to_thread(service.mark_finished, run_id, status="failed",
+                                            error_detail=type(exc).__name__)
+                raise
+
+            tickets = extract_interrupt_tickets(result.get("__interrupt__", []))
+            if tickets:
+                result["__interrupt__"] = tickets
+            if run_id:
+                status = "paused" if tickets else "completed"
+                if review_id:
+                    receipt = {"run_id": run_id, "trace_id": trace_id, "status": status,
+                               "final_answer": result.get("final_answer", "")}
+                    if tickets:
+                        receipt["__interrupt__"] = tickets
+                    transition = await asyncio.to_thread(
+                        self.store.finish_approval_resume, run_id, review_id, receipt)
+                elif tickets:
+                    transition = await asyncio.to_thread(service.mark_paused, run_id)
+                else:
+                    transition = await asyncio.to_thread(service.mark_finished, run_id, status=status)
+                if transition is None:
+                    if (await asyncio.to_thread(service.get_run_by_id, run_id)).status == "cancelled":
+                        return cancelled
+                    raise RunStateError("运行状态已变更")
+                result.update(run_id=run_id, status=status)
+            return result
+        except asyncio.CancelledError:
+            if run_id and review_id:
+                rec = await asyncio.to_thread(service.get_run_by_id, run_id)
+                if rec.status != "cancelled":
+                    # A disconnected approval caller leaves a durable intent for retry.
+                    raise
+            elif run_id:
+                await asyncio.to_thread(service.mark_finished, run_id, status="cancelled")
+            return cancelled
+        finally:
+            if run_id:
+                service.detach_task(run_id, asyncio.current_task())
 
     async def run_turn(
         self,
@@ -343,31 +422,19 @@ class AgentRuntimeApp:
         ctx: Optional[ExecutionContext] = None,
         thread_id: Optional[str] = None,
         scope: Optional[AuthScope] = None,
+        request_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Execute a single turn via the unified LangGraph engine + durable RunService."""
-        ctx, run = await self.prepare_turn_run(
-            user_text,
-            ctx=ctx,
-            thread_id=thread_id,
-            scope=scope,
-        )
+        """Execute a new turn, or return the original run receipt on a keyed retry."""
         try:
-            await asyncio.to_thread(self.store.record_turn_start, ctx.thread_id, ctx.trace_id, user_text)
-            return await self.execute_run_state(
-                run_id=run.run_id,
-                scope=ctx.auth_scope,
-                thread_id=ctx.thread_id,
-                trace_id=ctx.trace_id,
-                request_id=ctx.request_id,
+            ctx, run = await self.prepare_turn_run(
+                user_text, ctx=ctx, thread_id=thread_id, scope=scope, request_id=request_id,
             )
-        except asyncio.CancelledError:
-            self.run_service.mark_finished(run.run_id, status="cancelled")
-            return {"run_id": run.run_id, "status": "cancelled", "final_answer": ""}
-        except Exception as exc:
-            self.run_service.mark_finished(
-                run.run_id, status="failed", error_detail=type(exc).__name__
-            )
-            raise
+        except RunAlreadyStarted as replay:
+            return replay.receipt()
+        return await self.execute_run_state(
+            run_id=run.run_id, scope=ctx.auth_scope, thread_id=ctx.thread_id,
+            trace_id=ctx.trace_id, request_id=ctx.request_id, user_text=user_text,
+        )
 
     async def abort_run(
         self,
@@ -376,7 +443,8 @@ class AgentRuntimeApp:
         run_id: Optional[str] = None,
         thread_id: Optional[str] = None,
     ):
-        return self.run_service.request_abort(
+        return await asyncio.to_thread(
+            self.run_service.request_abort,
             scope=scope or self.default_identity(),
             run_id=run_id,
             thread_id=thread_id,
@@ -410,54 +478,49 @@ class AgentRuntimeApp:
             ),
         )
 
-        checkpoint_id = ticket.run_id or thread_id
-        cfg = graph_config(checkpoint_id, max_steps=self.max_steps)
-        snapshot = await self.graph.aget_state(cfg)
-        pending_map = {v["review_id"]: v for v in pending_tickets(snapshot)}
-        if decision.review_id not in pending_map:
-            raise RunStateError("审批单未处于暂停状态")
+        decision = replace(decision, approver_id=caller.user_id)
+        return await self._resume_ticket(ticket, decision)
 
-        vals = getattr(snapshot, "values", {}) or {}
-        run_id = ticket.run_id or vals.get("run_id")
-        if run_id:
-            rec = self.run_service.get_run_by_id(run_id)
-            if rec.status != "paused":
-                raise RunStateError("该运行已取消或不再处于暂停状态，无法恢复")
-
-        authoritative_decision = replace(decision, approver_id=caller.user_id)
-        self.store.record_approval_decision(authoritative_decision)
-        if run_id:
-            self.run_service.mark_resumed(run_id)
-
-        trace_id = vals.get("trace_id") or uid("tr")
-        start_ms = int(vals.get("start_ms") or time.time() * 1000)
-        try:
-            result = await invoke_phase(
-                self.graph,
-                self.store,
-                Command(resume=decision.review_id),
-                cfg,
-                trace_id,
-                start_ms,
-            )
-            tickets = extract_interrupt_tickets(result.get("__interrupt__", []))
-            if tickets:
-                result["__interrupt__"] = tickets
-                if run_id:
-                    self.run_service.mark_paused(run_id)
+    async def _resume_ticket(self, ticket, decision):
+        cfg = graph_config(ticket.run_id or ticket.thread_id, max_steps=self.max_steps)
+        async with self.store.approval_executor(ticket.run_id or ticket.thread_id):
+            snapshot = await self.graph.aget_state(cfg)
+            values = getattr(snapshot, "values", {}) or {}
+            pending = pending_tickets(snapshot)
+            matched = any(t["review_id"] == decision.review_id for t in pending)
+            run_id = ticket.run_id or values.get("run_id")
+            if run_id:
+                receipt = await asyncio.to_thread(
+                    self.store.begin_approval_resume, run_id, decision, checkpoint_pending=matched)
+                if receipt is not None:
+                    return receipt
+            elif matched:
+                # Legacy thread-keyed checkpoints created before durable runs.
+                await asyncio.to_thread(self.store.record_approval_decision, decision)
             else:
-                if run_id:
-                    self.run_service.mark_finished(run_id, status="completed")
-            if run_id:
-                result["run_id"] = run_id
-            return result
-        except asyncio.CancelledError:
-            if run_id:
-                self.run_service.mark_finished(run_id, status="cancelled")
-            return {"run_id": run_id, "status": "cancelled", "final_answer": ""}
-        except Exception as exc:
-            if run_id:
-                self.run_service.mark_finished(
-                    run_id, status="failed", error_detail=type(exc).__name__
-                )
-            raise
+                raise RunStateError("审批单未处于暂停状态")
+            if not values or (run_id and values.get("run_id") != run_id):
+                raise RunStateError("找不到匹配的运行检查点")
+
+            payload = Command(resume=decision.review_id) if matched else None
+            result = None
+            if not matched and (pending or not snapshot.next):
+                # Crash after the graph advanced: acknowledge its next interrupt or terminal answer.
+                result = dict(values)
+                if pending:
+                    result["__interrupt__"] = pending
+            return await self._run_phase(run_id, payload, cfg, values["trace_id"], values["start_ms"],
+                                         review_id=decision.review_id, checkpoint_result=result)
+
+    async def recover_approval_resumes(self):
+        """Finish previously authorized intents after API startup; other live executors keep ownership."""
+        for row in await asyncio.to_thread(self.store.pending_approval_resumes):
+            ticket = await asyncio.to_thread(self.store.get_approval_ticket, row["review_id"])
+            if ticket is None:
+                continue
+            decision = ApprovalDecision(ticket.review_id, row["decision"] == "approved", row["approver_id"])
+            try:
+                await self._resume_ticket(ticket, decision)
+            except Exception as exc:
+                self.obs.log_event("approval_recovery_deferred", ticket.run_id, ticket.thread_id,
+                                   review_id=ticket.review_id, error=type(exc).__name__)

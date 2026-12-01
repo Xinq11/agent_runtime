@@ -83,9 +83,13 @@ def create_app(
                     extensions=[e.name for e in configured_extensions],
                 )
                 worker = asyncio.create_task(obs.push())
+                recovery = asyncio.create_task(runtime.recover_approval_resumes())
                 try:
                     yield
                 finally:
+                    recovery.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await recovery
                     await runtime.compactor.drain()
                     with suppress(asyncio.TimeoutError):
                         await asyncio.wait_for(obs.queue.join(), 3)

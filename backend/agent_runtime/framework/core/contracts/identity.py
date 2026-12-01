@@ -117,6 +117,8 @@ class ExecutionContext:
     policy_rev: int = 1
     on_event: Optional[ProgressCallback] = None
     is_cancelled: Optional[Callable[[], bool]] = None
+    # Provider-reported input usage for the current model attempt, when available.
+    prompt_tokens: Optional[int] = None
 
     def check_cancelled(self) -> bool:
         return bool(self.is_cancelled and self.is_cancelled())

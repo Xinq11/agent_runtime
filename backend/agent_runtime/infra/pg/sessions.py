@@ -40,13 +40,13 @@ class PgSessionsMixin:
             cur.execute(
                 """INSERT INTO agent_threads(thread_id,actor_id,title)
                    VALUES (%s,%s,%s)
-                   ON CONFLICT(thread_id) DO UPDATE
-                   SET title = EXCLUDED.title
-                   WHERE agent_threads.actor_id = EXCLUDED.actor_id
-                     AND agent_threads.title = '新对话'
-                     AND EXCLUDED.title <> '新对话'""",
+                   ON CONFLICT DO NOTHING""",
                 (tid, scope.user_id, title),
             )
+            if title != "新对话" and cur.rowcount == 0:
+                cur.execute("""UPDATE agent_threads SET title=%s
+                               WHERE thread_id=%s AND actor_id=%s AND title='新对话'""",
+                            (title, tid, scope.user_id))
         return self.own_thread(scope, tid)
 
     def list_threads(self, scope: AuthScope, limit: int = 80) -> List[Dict[str, Any]]:
@@ -65,10 +65,19 @@ class PgSessionsMixin:
 
     def record_turn_start(self, thread_id: str, trace_id: str, user_text: str) -> None:
         with self.transaction() as cur:
+            cur.execute("""UPDATE agent_threads SET title=%s
+                           WHERE thread_id=%s AND title='新对话'""",
+                        (user_text.strip()[:48] or "新对话", thread_id))
+            # Serialize the first message with abort, even if the executor thread is still running.
+            cur.execute("SELECT status FROM agent_runs WHERE thread_id=%s AND trace_id=%s FOR UPDATE",
+                        (thread_id, trace_id))
+            run = cur.fetchone()
+            if run and run[0] != "running":
+                raise ValueError("该运行已结束")
             cur.execute("INSERT INTO runtime_traces(trace_id,thread_id) VALUES (%s,%s)", (trace_id, thread_id))
             cur.execute(
-                "INSERT INTO session_messages(thread_id,role,content) VALUES (%s,'user',%s)",
-                (thread_id, user_text),
+                "INSERT INTO session_messages(thread_id,role,content,metadata) VALUES (%s,'user',%s,%s::jsonb)",
+                (thread_id, user_text, json.dumps({"trace_id": trace_id})),
             )
 
     def append_message(self, thread_id: str, msg: Message) -> int:
@@ -137,11 +146,22 @@ class PgSessionsMixin:
                 )
 
     def list_messages(self, thread_id: str, after_msg_id: int = 0) -> List[Message]:
+        return self._read_messages(thread_id, after_msg_id, "metadata")
+
+    def list_context_messages(self, thread_id: str, after_msg_id: int = 0) -> List[Message]:
+        """Read messages and their durable cancellation state in one database snapshot."""
+        metadata_sql = """(metadata - 'user_aborted_run') || CASE WHEN metadata->>'trace_id' IN (
+            SELECT trace_id FROM agent_runs WHERE thread_id=%(thread)s
+            AND status='cancelled' AND cancel_requested_at IS NOT NULL
+        ) THEN '{"user_aborted_run":true}'::jsonb ELSE '{}'::jsonb END"""
+        return self._read_messages(thread_id, after_msg_id, metadata_sql)
+
+    def _read_messages(self, thread_id: str, after_msg_id: int, metadata_sql: str) -> List[Message]:
         with self.transaction() as cur:
             cur.execute(
-                """SELECT role,content,tool_calls,tool_call_id,name,msg_id,metadata
-                   FROM session_messages WHERE thread_id=%s AND msg_id>%s ORDER BY msg_id""",
-                (thread_id, after_msg_id),
+                f"""SELECT role,content,tool_calls,tool_call_id,name,msg_id,{metadata_sql}
+                    FROM session_messages WHERE thread_id=%(thread)s AND msg_id>%(after)s ORDER BY msg_id""",
+                {"thread": thread_id, "after": after_msg_id},
             )
             return [
                 Message(role, body, [ToolCall(**c) for c in calls], cid, name, mid, meta)

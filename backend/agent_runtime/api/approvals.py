@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse
 
 from agent_runtime.api.deps import caller_scope_async
 from agent_runtime.api.schemas import ApprovalResumeRequest
@@ -44,7 +45,10 @@ async def resume_approval(review_id: str, req: Request, body: ApprovalResumeRequ
         raise HTTPException(409, str(exc)) from exc
 
     if final.get("status") == "cancelled":
-        raise HTTPException(409, "审批恢复已被取消")
+        return JSONResponse(status_code=409, content={
+            "detail": "审批恢复已被取消", "status": "cancelled",
+            "run_id": final.get("run_id"), "thread_id": ticket.thread_id,
+        })
 
     tickets = final.get("__interrupt__", [])
     return {
