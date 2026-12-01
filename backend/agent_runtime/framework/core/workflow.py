@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import asdict, replace
+from dataclasses import asdict
 import time
 from typing import Any, Callable, Dict, Optional
 
@@ -18,7 +18,7 @@ from agent_runtime.framework.core.contracts import AuthScope, ExecutionContext, 
 from agent_runtime.framework.core.middleware import MiddlewareChain
 from agent_runtime.framework.core.model_step import invoke_model_step
 from agent_runtime.framework.core.security import get_policy_rev
-from agent_runtime.infra.llm.provider import TruncatedToolRequest, strip_dsml_markup
+from agent_runtime.infra.llm.provider import TruncatedToolRequest
 
 DEFAULT_SYSTEM_PROMPT = (
     "你是通用智能助手。必要时先调用工具核实事实再作答。"
@@ -147,9 +147,6 @@ def build_agent_graph(
                     m_sp.attributes["input_tokens_delta"] = ctx.prompt_tokens - bm_stats["input_tokens_est"]
             _guard_cancel(ctx)
             msg = await mw.run_after_model(msg, ctx)
-            cleaned = strip_dsml_markup(msg.content or "")
-            if cleaned != (msg.content or ""):
-                msg = replace(msg, content=cleaned)
             if is_final_step:
                 if msg.tool_calls or not (msg.content or "").strip():
                     fallback = (

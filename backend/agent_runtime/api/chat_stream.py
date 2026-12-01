@@ -122,6 +122,7 @@ async def chat_sse(req: Request, body: ChatRequest):
 
     async def worker():
         token_meta = sse_meta.set(stream_meta)
+        entered_execution = False
         try:
             model_cfg = getattr(req.app.state.model, "config", None)
             if model_cfg is not None and not getattr(model_cfg, "api_key", ""):
@@ -154,6 +155,7 @@ async def chat_sse(req: Request, body: ChatRequest):
             )
             obs.log_event("turn_start", trace, tid, run_id=run_rec.run_id)
 
+            entered_execution = True
             final = await runtime.execute_run_state(
                 run_id=run_rec.run_id,
                 scope=scope,
@@ -190,7 +192,8 @@ async def chat_sse(req: Request, body: ChatRequest):
                     )
                 )
         except asyncio.CancelledError:
-            await asyncio.to_thread(run_service.mark_finished, run_rec.run_id, status="cancelled")
+            if not entered_execution:
+                await asyncio.to_thread(run_service.mark_finished, run_rec.run_id, status="cancelled")
             obs.log_event("turn_cancelled", trace, tid, run_id=run_rec.run_id)
             with suppress(Exception):
                 await publish_sse(
@@ -198,9 +201,10 @@ async def chat_sse(req: Request, body: ChatRequest):
                 )
         except Exception as exc:
             log.exception("Turn failed: %s", trace)
-            await asyncio.to_thread(
-                run_service.mark_finished, run_rec.run_id, status="failed", error_detail=type(exc).__name__
-            )
+            if not entered_execution:
+                await asyncio.to_thread(
+                    run_service.mark_finished, run_rec.run_id, status="failed", error_detail=type(exc).__name__
+                )
             obs.log_event("turn_error", trace, tid, run_id=run_rec.run_id, error=type(exc).__name__)
             if isinstance(exc, HTTPException):
                 detail = exc.detail

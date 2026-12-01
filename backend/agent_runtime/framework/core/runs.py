@@ -243,7 +243,7 @@ class RunService:
             return updated or rec
         task = self._tasks.get(rec.run_id)
         if task is not None and not task.done():
-            # The sync HTTP routes may call this method from an executor thread.
+            # HTTP/SDK callers invoke this from an executor thread via asyncio.to_thread.
             def cancel_if_active():
                 if self._tasks.get(rec.run_id) is task and not task.done():
                     self._cancel_flags[rec.run_id].set()
@@ -256,14 +256,6 @@ class RunService:
 
     def mark_paused(self, run_id: str) -> Optional[RunRecord]:
         return self.store.transition_run_status(run_id, expected=("running",), new_status="paused")
-
-    def mark_resumed(self, run_id: str) -> RunRecord:
-        updated = self.store.transition_run_status(run_id, expected=("paused",), new_status="running")
-        if updated is None:
-            raise RunStateError("该运行已取消或不再处于暂停状态，无法恢复")
-        self._cancel_flags[run_id] = asyncio.Event()
-        self._last_db_check[run_id] = time.monotonic()
-        return updated
 
     def mark_finished(
         self,

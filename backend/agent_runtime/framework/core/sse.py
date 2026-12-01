@@ -60,9 +60,6 @@ class RunEventStream:
                     q.put_nowait(None)
         self._subscribers.clear()
 
-    def snapshot_after(self, after_seq: int = 0) -> list[SSEEvent]:
-        return [ev for ev in self._buffer if ev.seq > after_seq]
-
     async def subscribe(
         self,
         *,
