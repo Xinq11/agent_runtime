@@ -10,7 +10,6 @@ from pydantic import BaseModel, Field
 class ChatRequest(BaseModel):
     thread_id: Optional[str] = Field(default=None, description="会话 ID；不传则由服务端生成")
     message: Optional[str] = Field(default=None, description="用户输入正文")
-    user_text: Optional[str] = Field(default=None, description="message 的兼容别名")
     request_id: Optional[str] = Field(default=None, description="客户端幂等请求 ID")
 
 
@@ -35,7 +34,9 @@ class ModelConfigUpdateRequest(BaseModel):
     api_key: Optional[str] = None
     base_url: Optional[str] = None
     model: Optional[str] = None
-    mode: Optional[str] = Field(default=None, description="当前支持 deepseek（预留多模型扩展）")
+    mode: Optional[str] = Field(
+        default=None, description="模型提供方模式：deepseek | openai | qwen | compatible"
+    )
 
 
 class MessageFeedbackRequest(BaseModel):

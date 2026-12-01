@@ -15,6 +15,7 @@ class ToolOutputBlob:
     preview: str
     total_chars: int
     expires_at: float
+    oss_key: Optional[str] = None
 
 
 @dataclass

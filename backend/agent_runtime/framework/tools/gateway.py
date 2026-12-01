@@ -6,13 +6,14 @@ import asyncio
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import asdict, replace
-import inspect
 import json
 import math
 from typing import Any, List, Optional
 
+from langgraph.errors import GraphInterrupt
 from langgraph.types import interrupt
 
+from agent_runtime.framework.core.config import call_sync_or_async
 from agent_runtime.framework.core.contracts import (
     ExecutionContext,
     ReconcileResult,
@@ -96,22 +97,15 @@ def _preview(text: str, budget: int) -> str:
 
 
 async def _invoke(spec: ToolSpec, args: dict, ctx: ExecutionContext) -> Any:
-    if inspect.iscoroutinefunction(spec.handler):
-        return await spec.handler(args, ctx)
-    value = await asyncio.to_thread(spec.handler, args, ctx)
-    return await value if inspect.isawaitable(value) else value
+    return await call_sync_or_async(spec.handler, args, ctx)
 
 
 async def _invoke_reconcile(
     spec: ToolSpec, op_key: str, args: dict, ctx: ExecutionContext
 ) -> Any:
-    fn = spec.reconcile_handler
-    if fn is None:
+    if spec.reconcile_handler is None:
         return None
-    if inspect.iscoroutinefunction(fn):
-        return await fn(op_key, args, ctx)
-    value = await asyncio.to_thread(fn, op_key, args, ctx)
-    return await value if inspect.isawaitable(value) else value
+    return await call_sync_or_async(spec.reconcile_handler, op_key, args, ctx)
 
 
 def compute_op_key(ctx: ExecutionContext, call: ToolCall) -> str:
@@ -132,6 +126,7 @@ class ToolGateway:
         loop_limit=3,
         middlewares=None,
         access_controller=None,
+        emit_events: bool = False,
     ):
         if max_result_tokens < 1 or loop_limit < 1:
             raise ValueError("tool budgets must be positive")
@@ -142,8 +137,51 @@ class ToolGateway:
         self.loop_limit = loop_limit
         self.middlewares = middlewares
         self.access_controller = access_controller
+        self.emit_events = emit_events
 
     async def execute_one(
+        self, call: ToolCall, ctx: ExecutionContext, loop_counts=None
+    ) -> ToolResult:
+        if not self.emit_events:
+            return await self._run_one(call, ctx, loop_counts)
+
+        fields = {
+            "tool": call.name,
+            "tool_call_id": call.id,
+            "agent": ctx.agent_name,
+            "args": call.args,
+        }
+        await ctx.emit("tool_status", {**fields, "phase": "started", "status": "running"})
+        status = "error"
+        try:
+            result = await self._run_one(call, ctx, loop_counts)
+            status = "ok" if result.ok else result.error_code or "error"
+            fields.update(
+                ok=result.ok,
+                truncated=result.truncated,
+                ref_id=result.ref_id,
+                oss_key=result.metadata.get("oss_key"),
+                preview=result.content[:240],
+            )
+            return result
+        except GraphInterrupt:
+            status = "approval_required"
+            raise
+        except asyncio.CancelledError:
+            status = "cancelled"
+            raise
+        finally:
+            prom_tools = getattr(self.tracer, "tools", None)
+            if prom_tools is not None:
+                prom_tools.labels(call.name if self.registry.get(call.name) else "unknown", status).inc()
+            if self.tracer is not None and hasattr(self.tracer, "log_event"):
+                self.tracer.log_event("tool_status", ctx.trace_id, ctx.thread_id, tool=call.name, status=status)
+            await ctx.emit(
+                "tool_status",
+                {**fields, "phase": "paused" if status == "approval_required" else "done", "status": status},
+            )
+
+    async def _run_one(
         self, call: ToolCall, ctx: ExecutionContext, loop_counts=None
     ) -> ToolResult:
         if ctx.check_cancelled():
@@ -455,7 +493,10 @@ class ToolGateway:
             short_hint = f"\n[truncated ref_id={blob.ref_id} chars=0..{len(preview)}/{blob.total_chars}]"
             if estimate_tokens(preview + short_hint) <= self.max_result_tokens:
                 preview += short_hint
-        return replace(result, content=preview, truncated=True, ref_id=blob.ref_id)
+        meta = dict(result.metadata)
+        if blob.oss_key:
+            meta["oss_key"] = blob.oss_key
+        return replace(result, content=preview, truncated=True, ref_id=blob.ref_id, metadata=meta)
 
     async def execute_batch(
         self,

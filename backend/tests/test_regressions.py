@@ -27,7 +27,8 @@ from agent_runtime import (
     tool,
 )
 from agent_runtime.framework.context.memory import ContextBudget, assemble_before_model
-from agent_runtime.framework.core.config import publish_sse, sse_meta, sse_sink, uid
+from agent_runtime.framework.core.config import publish_sse, sse_meta, uid
+from agent_runtime.framework.core.sse import RunEventStream
 from agent_runtime.infra.pg.postgres import PgOssStore
 
 try:
@@ -66,22 +67,24 @@ class TestProductionRegressions(unittest.TestCase):
         reset_test_db()
 
     def test_bug1_publish_sse_never_blocks_indefinitely_when_consumer_stalls_or_closes(self):
-        """Bug 1a: `publish_sse` must not deadlock forever when consumer stops draining queue."""
+        """Bug 1a: `publish_sse` must not block when a subscriber stops draining its queue."""
 
         async def _run():
-            q: asyncio.Queue = asyncio.Queue(8)
-            tok_sink = sse_sink.set(q)
-            tok_meta = sse_meta.set({"run_id": "run_stall_1", "seq": 0})
+            stream = RunEventStream("run_stall_1", subscriber_queue_size=16)
+            stalled_q: asyncio.Queue = asyncio.Queue(4)
+            stream._subscribers.add(stalled_q)
+            tok_meta = sse_meta.set({"run_id": "run_stall_1", "stream": stream})
             try:
                 async def _burst():
                     for i in range(100):
                         await publish_sse(SSEEvent("token", {"text": f"chunk-{i}"}))
 
-                # Even with nobody reading `q`, publishing 100 events must resolve cleanly within a short bound
-                await asyncio.wait_for(_burst(), timeout=3.0)
+                # Even with nobody reading `stalled_q`, publishing 100 events resolves immediately
+                await asyncio.wait_for(_burst(), timeout=2.0)
+                self.assertEqual(stream.seq, 100)
+                self.assertNotIn(stalled_q, stream._subscribers)
             finally:
                 sse_meta.reset(tok_meta)
-                sse_sink.reset(tok_sink)
 
         asyncio.run(_run())
 
@@ -189,7 +192,6 @@ class TestProductionRegressions(unittest.TestCase):
         budget = ContextBudget(max_window_tokens=2048, reserve_output_tokens=400)
         assembled, stats = assemble_before_model(
             system_prompt="你是严谨助手。",
-            tool_schemas_text="",
             summary_text="",
             recent_messages=msgs,
             budget=budget,
@@ -216,7 +218,6 @@ class TestProductionRegressions(unittest.TestCase):
         budget = ContextBudget(max_window_tokens=1200, reserve_output_tokens=300)
         assembled, _ = assemble_before_model(
             system_prompt="SYS",
-            tool_schemas_text="",
             summary_text="",
             recent_messages=msgs,
             budget=budget,

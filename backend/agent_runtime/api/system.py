@@ -16,10 +16,9 @@ from agent_runtime.api.deps import (
     require_access_async,
 )
 from agent_runtime.api.schemas import ModelConfigUpdateRequest
-from agent_runtime.framework.core.config import DEFAULT_BASE, PROVIDER_DEFAULT_BASE_URLS
+from agent_runtime.framework.core.config import DEFAULT_BASE, PROVIDER_DEFAULT_BASE_URLS, call_sync_or_async
 from agent_runtime.framework.core.contracts import PROTOCOL_VERSION
 from agent_runtime.framework.core.security import AccessControlError, AuthorizationError, ResourceRef, enforce_check
-from agent_runtime.framework.tools.skills import _call_provider
 
 router = APIRouter(tags=["System & Metadata"])
 
@@ -46,7 +45,7 @@ async def app_meta(req: Request):
     scope = await caller_scope_async(req)
     skills = []
     if runtime.skill_provider is not None:
-        items = await _call_provider(runtime.skill_provider.list_skills, scope, "")
+        items = await call_sync_or_async(runtime.skill_provider.list_skills, scope, "")
         skills = [
             {
                 "slug": s.slug,

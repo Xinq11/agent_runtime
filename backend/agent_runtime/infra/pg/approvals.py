@@ -62,13 +62,6 @@ class PgApprovalsMixin:
                 row = cur.fetchone()
             return ApprovalTicket(*row)
 
-    def find_approval_thread(self, review_id: str, scope: AuthScope) -> Optional[str]:
-        rows = self.rows(
-            "SELECT thread_id FROM tool_approvals WHERE review_id=%s AND actor_id=%s",
-            (review_id, scope.user_id),
-        )
-        return rows[0]["thread_id"] if rows else None
-
     def get_approval_ticket(self, review_id: str) -> Optional[ApprovalTicket]:
         """Look up an approval ticket by `review_id` (caller authorization enforced in runtime)."""
         with self.transaction() as cur:

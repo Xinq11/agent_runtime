@@ -1,8 +1,7 @@
-"""PLG observability: low-cardinality Metrics + Loki JSON logs + PG agent_spans."""
+"""PLG observability base: low-cardinality label guard + Loki JSON logs + PG `agent_spans`."""
 
 from __future__ import annotations
 
-from collections import defaultdict
 from contextlib import contextmanager
 import json
 import logging
@@ -16,47 +15,19 @@ from agent_runtime.framework.core.contracts import SpanRecord
 FORBIDDEN_METRIC_LABELS = frozenset({"trace_id", "session_id", "thread_id", "user_id", "request_id"})
 
 
-class MetricsRegistry:
-    """Zero-dependency Prometheus-style registry (exports Prometheus text exposition format)."""
-
-    def __init__(self) -> None:
-        self._counters: Dict[Tuple[str, Tuple[Tuple[str, str], ...]], float] = defaultdict(float)
-        self._observations: Dict[Tuple[str, Tuple[Tuple[str, str], ...]], List[float]] = defaultdict(list)
-
-    @staticmethod
-    def _validate_labels(labels: Dict[str, str]) -> Tuple[Tuple[str, str], ...]:
-        bad = set(labels.keys()) & FORBIDDEN_METRIC_LABELS
-        if bad:
-            raise ValueError(f"High-cardinality Prometheus labels forbidden: {sorted(bad)}")
-        return tuple(sorted((str(k), str(v)) for k, v in labels.items()))
-
-    def inc(self, metric_name: str, amount: float = 1.0, **labels: str) -> None:
-        key = (metric_name, self._validate_labels(labels))
-        self._counters[key] += amount
-
-    def observe(self, metric_name: str, value: float, **labels: str) -> None:
-        key = (metric_name, self._validate_labels(labels))
-        self._observations[key].append(value)
-
-    def render_prometheus_text(self) -> str:
-        lines: List[str] = []
-        for (name, labels), val in sorted(self._counters.items()):
-            lbl = ",".join(f'{k}="{v}"' for k, v in labels)
-            lines.append(f"{name}{{{lbl}}} {val}")
-        for (name, labels), vals in sorted(self._observations.items()):
-            lbl = ",".join(f'{k}="{v}"' for k, v in labels)
-            avg = sum(vals) / len(vals) if vals else 0.0
-            lines.append(f"{name}_avg{{{lbl}}} {avg:.4f}")
-            lines.append(f"{name}_count{{{lbl}}} {len(vals)}")
-        return "\n".join(lines) + ("\n" if lines else "")
+def validate_metric_labels(labels: Dict[str, Any]) -> Tuple[Tuple[str, str], ...]:
+    """Reject high-cardinality Prometheus label keys before emitting metrics."""
+    bad = set(labels.keys()) & FORBIDDEN_METRIC_LABELS
+    if bad:
+        raise ValueError(f"High-cardinality Prometheus labels forbidden: {sorted(bad)}")
+    return tuple(sorted((str(k), str(v)) for k, v in labels.items()))
 
 
 class ObservabilityHub:
-    """Combines Prometheus metrics, Loki structured JSON logs, and `agent_spans` tracing."""
+    """Combines structured JSON logs and `agent_spans` tracing (extended by `Telemetry`)."""
 
     def __init__(self, store: Any, *, emit_stdout_logs: bool = False) -> None:
         self.store = store
-        self.metrics = MetricsRegistry()
         self.loki_events: List[Dict[str, Any]] = []
         self._emit_stdout_logs = emit_stdout_logs
         self._logger = logging.getLogger("agent.loki")
@@ -106,18 +77,3 @@ class ObservabilityHub:
         finally:
             rec.duration_ms = max(1, int((time.monotonic() - t0) * 1000))
             self.store.save_span(rec)
-
-    def format_waterfall(self, trace_id: str) -> str:
-        """Render a compact terminal Trace waterfall (mirrors Grafana Traces panel)."""
-        spans = self.store.list_spans(trace_id)
-        if not spans:
-            return "(no spans recorded)"
-        origin = min(s.start_ms for s in spans)
-        lines = [f"Trace Waterfall [{trace_id}] ({len(spans)} spans):"]
-        for s in spans:
-            offset = max(0, s.start_ms - origin)
-            indent = "  ↳ " if s.parent_span_id else "• "
-            lines.append(
-                f"  {indent}{s.operation_name:<30} +{offset:>4}ms | {s.duration_ms:>4}ms | {s.status} | {s.attributes}"
-            )
-        return "\n".join(lines)

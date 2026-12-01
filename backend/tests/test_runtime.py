@@ -135,24 +135,23 @@ class TestAgentRuntimeSDK(unittest.TestCase):
         asyncio.run(_run())
 
     def test_07_prometheus_high_cardinality_guard_and_prefix_stability(self):
-        store = get_test_store()
-        obs = ObservabilityHub(store)
+        from agent_runtime.infra.plg.hub import validate_metric_labels
+
         with self.assertRaises(ValueError):
-            obs.metrics.inc("agent_bad_metric", trace_id="tr_12345")
+            validate_metric_labels({"trace_id": "tr_12345"})
         with self.assertRaises(ValueError):
-            obs.metrics.inc("agent_bad_metric", user_id="u_999")
+            validate_metric_labels({"user_id": "u_999"})
+        self.assertEqual(validate_metric_labels({"mode": "deepseek"}), (("mode", "deepseek"),))
 
         b = ContextBudget(max_window_tokens=2048, reserve_output_tokens=256)
         m1, _ = assemble_before_model(
             system_prompt="SYS",
-            tool_schemas_text="- bi_query",
             summary_text="",
             recent_messages=[Message(role="user", content="hello")],
             budget=b,
         )
         m2, _ = assemble_before_model(
             system_prompt="SYS",
-            tool_schemas_text="- bi_query",
             summary_text="",
             recent_messages=[
                 Message(role="user", content="hello"),

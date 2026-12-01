@@ -477,6 +477,75 @@ class TestCoreHardening(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_07_async_identity_and_access_controller_work_on_all_routes(self):
+        from agent_runtime.api.schemas import CreateThreadRequest
+        from agent_runtime.api.state import read_output_artifact, runtime_state
+        from agent_runtime.api.threads import create_thread, list_threads
+        from agent_runtime.framework.core.security import AccessDecision
+
+        class AsyncResolver:
+            async def resolve(self, context):
+                await asyncio.sleep(0)
+                return AuthScope("u_async", ("employee",))
+
+        class AsyncController:
+            async def check(self, scope, action, resource):
+                await asyncio.sleep(0)
+                if action == "tool:list" and resource.id == "hidden_tool":
+                    return AccessDecision(allowed=False, reason="hidden")
+                return AccessDecision(allowed=True)
+
+            def policy_rev(self, scope):
+                return 1
+
+        async def _run():
+            store = get_test_store()
+
+            @tool(risk_level=RiskLevel.READ)
+            def hidden_tool(x: str) -> str:
+                """Should be hidden from /state budget by AccessController."""
+                return x
+
+            runtime = AgentRuntimeApp(
+                store=store,
+                tools=[hidden_tool],
+                access_controller=AsyncController(),
+            )
+            fake_req = SimpleNamespace(
+                app=SimpleNamespace(
+                    state=SimpleNamespace(
+                        runtime=runtime,
+                        store=store,
+                        obs=runtime.obs,
+                        identity_resolver=AsyncResolver(),
+                    )
+                ),
+                headers={},
+            )
+
+            created = await create_thread(fake_req, CreateThreadRequest(thread_id="th_async_1", title="Async Test"))
+            self.assertEqual(created["thread_id"], "th_async_1")
+            listed = await list_threads(fake_req)
+            self.assertIsInstance(listed["threads"], list)
+
+            ctx = ExecutionContext(
+                trace_id="tr_async_1",
+                thread_id="th_async_1",
+                request_id="req_async_1",
+                auth_scope=AuthScope("u_async", ("employee",)),
+            )
+            store.record_turn_start("th_async_1", "tr_async_1", "hi")
+            blob = store.save_tool_output(ctx, "read", "abcdef", "abc")
+            self.assertEqual(blob.oss_key, f"outputs/{blob.ref_id}.txt")
+
+            page_resp = await read_output_artifact(blob.ref_id, fake_req, offset=0, limit=3)
+            self.assertIn("abc", page_resp["content"])
+
+            st = await runtime_state(fake_req, thread_id="th_async_1")
+            self.assertIn("context_budget", st)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,4 @@
-"""Conversation thread CRUD & message history routes."""
+"""Conversation thread CRUD, feedback, workspace attachments & message history routes."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from dataclasses import asdict
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response
 
-from agent_runtime.api.deps import caller_scope, caller_scope_async
+from agent_runtime.api.deps import caller_scope_async
 from agent_runtime.api.schemas import CreateThreadRequest, MessageFeedbackRequest
 from agent_runtime.framework.core.config import uid
 from agent_runtime.framework.core.runs import RunNotFoundError
@@ -27,29 +27,36 @@ router = APIRouter(tags=["Conversation & Runs"])
 
 
 @router.get("/threads", summary="列出当前用户的非空历史会话")
-def list_threads(req: Request):
-    return {"threads": req.app.state.store.list_threads(caller_scope(req))}
+async def list_threads(req: Request):
+    scope = await caller_scope_async(req)
+    threads = await asyncio.to_thread(req.app.state.store.list_threads, scope)
+    return {"threads": threads}
 
 
 @router.post("/threads", summary="显式创建会话记录")
-def create_thread(req: Request, body: CreateThreadRequest):
+async def create_thread(req: Request, body: CreateThreadRequest):
+    scope = await caller_scope_async(req)
     tid = body.thread_id or uid("th")
     try:
-        row = req.app.state.store.create_thread(caller_scope(req), tid, str(body.title or "新对话")[:150])
+        row = await asyncio.to_thread(
+            req.app.state.store.create_thread, scope, tid, str(body.title or "新对话")[:150]
+        )
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
     return {k: row[k] for k in ("thread_id", "title", "created_at")}
 
 
 @router.get("/threads/{thread_id}/messages", summary="获取会话完整历史消息")
-def list_messages(thread_id: str, req: Request):
-    scope = caller_scope(req)
+async def list_messages(thread_id: str, req: Request):
+    scope = await caller_scope_async(req)
+    store = req.app.state.store
     try:
-        req.app.state.store.own_thread(scope, thread_id)
+        await asyncio.to_thread(store.own_thread, scope, thread_id)
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
-    rows = [asdict(m) for m in req.app.state.store.list_messages(thread_id)]
-    feedback_rows = req.app.state.store.list_thread_feedback(scope, thread_id)
+    msgs = await asyncio.to_thread(store.list_messages, thread_id)
+    feedback_rows = await asyncio.to_thread(store.list_thread_feedback, scope, thread_id)
+    rows = [asdict(m) for m in msgs]
     feedback_by_trace = {
         str(f["trace_id"]): {
             "feedback_id": f["feedback_id"],
@@ -68,20 +75,21 @@ def list_messages(thread_id: str, req: Request):
 
 
 @router.get("/threads/{thread_id}/feedback", summary="查询当前会话的点赞/点踩反馈记录")
-def list_feedback(thread_id: str, req: Request):
-    scope = caller_scope(req)
+async def list_feedback(thread_id: str, req: Request):
+    scope = await caller_scope_async(req)
     try:
-        items = req.app.state.store.list_thread_feedback(scope, thread_id)
+        items = await asyncio.to_thread(req.app.state.store.list_thread_feedback, scope, thread_id)
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
     return {"thread_id": thread_id, "feedback": items}
 
 
 @router.post("/threads/{thread_id}/feedback", summary="保存或更新助手回复的点赞/点踩反馈")
-def submit_feedback(thread_id: str, body: MessageFeedbackRequest, req: Request):
-    scope = caller_scope(req)
+async def submit_feedback(thread_id: str, body: MessageFeedbackRequest, req: Request):
+    scope = await caller_scope_async(req)
     try:
-        row = req.app.state.store.save_message_feedback(
+        row = await asyncio.to_thread(
+            req.app.state.store.save_message_feedback,
             scope,
             thread_id=thread_id,
             trace_id=body.trace_id.strip(),
@@ -106,21 +114,28 @@ def submit_feedback(thread_id: str, body: MessageFeedbackRequest, req: Request):
 
 
 @router.delete("/threads/{thread_id}/feedback/{trace_id}", summary="取消对某条助手回复的点赞/点踩反馈")
-def cancel_feedback(thread_id: str, trace_id: str, req: Request):
-    scope = caller_scope(req)
+async def cancel_feedback(thread_id: str, trace_id: str, req: Request):
+    scope = await caller_scope_async(req)
     try:
-        deleted = req.app.state.store.delete_message_feedback(scope, thread_id=thread_id, trace_id=trace_id)
+        deleted = await asyncio.to_thread(
+            req.app.state.store.delete_message_feedback,
+            scope,
+            thread_id=thread_id,
+            trace_id=trace_id,
+        )
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
     return {"ok": True, "deleted": deleted, "trace_id": trace_id}
 
 
 @router.delete("/threads/{thread_id}", summary="删除历史会话及其消息、轨迹与工作区记录")
-def delete_thread(thread_id: str, req: Request):
-    scope = caller_scope(req)
+async def delete_thread(thread_id: str, req: Request):
+    scope = await caller_scope_async(req)
     with suppress(RunNotFoundError):
-        req.app.state.runtime.run_service.request_abort(scope=scope, thread_id=thread_id)
-    ok = req.app.state.store.delete_thread(scope, thread_id)
+        await asyncio.to_thread(
+            req.app.state.runtime.run_service.request_abort, scope=scope, thread_id=thread_id
+        )
+    ok = await asyncio.to_thread(req.app.state.store.delete_thread, scope, thread_id)
     if not ok:
         raise HTTPException(404, "对话不存在")
     return {"ok": True, "thread_id": thread_id}
@@ -139,13 +154,14 @@ def _public_workspace_file(rec) -> dict:
 
 
 @router.get("/threads/{thread_id}/files", summary="列出当前会话工作区文件（含上传附件与生成报告）")
-def list_thread_files(thread_id: str, req: Request):
-    scope = caller_scope(req)
+async def list_thread_files(thread_id: str, req: Request):
+    scope = await caller_scope_async(req)
+    store = req.app.state.store
     try:
-        req.app.state.store.own_thread(scope, thread_id)
+        await asyncio.to_thread(store.own_thread, scope, thread_id)
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
-    files = req.app.state.store.list_workspace_files(thread_id)
+    files = await asyncio.to_thread(store.list_workspace_files, thread_id)
     return {"thread_id": thread_id, "files": [_public_workspace_file(f) for f in files]}
 
 
@@ -198,10 +214,11 @@ async def upload_thread_file(thread_id: str, req: Request, file: UploadFile = Fi
 
 
 @router.get("/threads/{thread_id}/files/download", summary="下载当前会话工作区文件（原样安全下载）")
-def download_thread_file(thread_id: str, req: Request, path: str = Query(..., min_length=1)):
-    scope = caller_scope(req)
+async def download_thread_file(thread_id: str, req: Request, path: str = Query(..., min_length=1)):
+    scope = await caller_scope_async(req)
+    store = req.app.state.store
     try:
-        req.app.state.store.own_thread(scope, thread_id)
+        await asyncio.to_thread(store.own_thread, scope, thread_id)
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
 
@@ -212,7 +229,7 @@ def download_thread_file(thread_id: str, req: Request, path: str = Query(..., mi
     if norm_path == ".":
         raise HTTPException(400, "不能下载目录根路径")
 
-    raw_bytes, rec, err = req.app.state.store.read_workspace_bytes(thread_id, norm_path)
+    raw_bytes, rec, err = await asyncio.to_thread(store.read_workspace_bytes, thread_id, norm_path)
     if err or raw_bytes is None or rec is None:
         raise HTTPException(404, "文件不存在")
 

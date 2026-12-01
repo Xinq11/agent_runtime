@@ -2,22 +2,16 @@
 
 from __future__ import annotations
 
-import asyncio
-import inspect
 from typing import Optional, Sequence
 
+from agent_runtime.framework.core.config import call_sync_or_async
 from agent_runtime.framework.core.contracts import ExecutionContext, RiskLevel
 from agent_runtime.framework.core.protocols import AgentMiddleware, RagHit, RagProvider, RagResult
 from agent_runtime.framework.tools.registry import ToolRegistry, ToolSpec
 
 
 async def _call_retrieve(provider: RagProvider, *, scope, query: str, top_k: int, ctx: ExecutionContext) -> RagResult:
-    fn = provider.retrieve
-    if inspect.iscoroutinefunction(fn):
-        res = await fn(scope=scope, query=query, top_k=top_k, ctx=ctx)
-    else:
-        val = await asyncio.to_thread(fn, scope=scope, query=query, top_k=top_k, ctx=ctx)
-        res = await val if inspect.isawaitable(val) else val
+    res = await call_sync_or_async(provider.retrieve, scope=scope, query=query, top_k=top_k, ctx=ctx)
     if isinstance(res, RagResult):
         return res
     raise TypeError(f"RagProvider.retrieve must return RagResult, got {type(res).__name__}")

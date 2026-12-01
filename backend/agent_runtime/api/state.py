@@ -4,27 +4,22 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import asdict
-import json
 
 from fastapi import APIRouter, HTTPException, Request
 
-from agent_runtime.api.deps import caller_scope, caller_scope_async, require_access
+from agent_runtime.api.deps import caller_scope_async, require_access_async
 from agent_runtime.framework.context.memory import ContextBudget, _msg_tokens
 from agent_runtime.framework.core.contracts import ExecutionContext, Message, estimate_tokens
+from agent_runtime.framework.core.model_step import filter_visible_tools, model_step_options
 from agent_runtime.framework.core.security import ResourceRef
-from agent_runtime.infra.llm.provider import wire_spec
 
 router = APIRouter(tags=["Conversation & Runs"])
 
 
-def _compute_context_budget_snapshot(runtime, store, scope, thread_id: str, snapshot: dict) -> dict:
+def _compute_context_budget_snapshot(runtime, store, thread_id: str, snapshot: dict, visible_specs) -> dict:
     budget: ContextBudget = getattr(runtime, "budget", None) or ContextBudget()
     system_prompt = getattr(runtime, "system_prompt", "") or ""
-    registry = getattr(runtime, "registry", None)
-    specs = registry.visible_specs(scope) if registry is not None else []
-    wire_overhead = (
-        estimate_tokens(json.dumps([wire_spec(s) for s in specs], ensure_ascii=False)) if specs else 0
-    )
+    wire_overhead = model_step_options(getattr(runtime, "model", None), visible_specs).wire_overhead()
     fixed_tokens = _msg_tokens(Message("system", system_prompt.strip())) + wire_overhead
     history_budget = budget.history_budget(fixed_tokens)
     trigger_tokens = int(history_budget * budget.compact_trigger_ratio)
@@ -52,7 +47,7 @@ def _compute_context_budget_snapshot(runtime, store, scope, thread_id: str, snap
 @router.get("/state", summary="获取会话 Trace 瀑布图、摘要游标、工作区文件与事件日志快照")
 async def runtime_state(req: Request, thread_id: str = "", trace_id: str = ""):
     scope = await caller_scope_async(req)
-    store, obs = req.app.state.store, req.app.state.obs
+    runtime, store, obs = req.app.state.runtime, req.app.state.store, req.app.state.obs
     try:
         snapshot = await asyncio.to_thread(
             store.get_thread_state_snapshot,
@@ -65,20 +60,36 @@ async def runtime_state(req: Request, thread_id: str = "", trace_id: str = ""):
 
     resolved_tid = snapshot.get("thread_id") or thread_id
     active_run = (
-        await asyncio.to_thread(
-            req.app.state.runtime.run_service.get_active_run_for_thread, scope, resolved_tid
-        )
+        await asyncio.to_thread(runtime.run_service.get_active_run_for_thread, scope, resolved_tid)
         if resolved_tid
         else None
     )
     logs = await obs.trace_logs(snapshot["trace_id"]) if (snapshot.get("trace_id") and hasattr(obs, "trace_logs")) else []
+
+    registry = getattr(runtime, "registry", None)
+    if registry is not None:
+        probe_ctx = ExecutionContext(
+            trace_id=snapshot.get("trace_id") or "state",
+            thread_id=resolved_tid or "state",
+            request_id="state",
+            auth_scope=scope,
+        )
+        visible_specs = await filter_visible_tools(
+            registry,
+            probe_ctx,
+            access_controller=getattr(runtime, "access_controller", None),
+            include_subagents=True,
+        )
+    else:
+        visible_specs = []
+
     context_budget = await asyncio.to_thread(
         _compute_context_budget_snapshot,
-        req.app.state.runtime,
+        runtime,
         store,
-        scope,
         resolved_tid,
         snapshot,
+        visible_specs,
     )
     return {
         **snapshot,
@@ -89,11 +100,13 @@ async def runtime_state(req: Request, thread_id: str = "", trace_id: str = ""):
 
 
 @router.get("/outputs/{ref_id}", summary="分页读取当前用户有权访问的 MinIO OSS 大工具输出工件")
-def read_output_artifact(ref_id: str, req: Request, offset: int = 0, limit: int = 4000):
-    scope = caller_scope(req)
-    require_access(req, scope, "artifact:read", ResourceRef("artifact", id=ref_id, owner_id=scope.user_id))
+async def read_output_artifact(ref_id: str, req: Request, offset: int = 0, limit: int = 4000):
+    scope = await caller_scope_async(req)
+    await require_access_async(req, scope, "artifact:read", ResourceRef("artifact", id=ref_id, owner_id=scope.user_id))
     ctx = ExecutionContext(trace_id="artifact", thread_id="artifact", request_id="artifact", auth_scope=scope)
-    page, err = req.app.state.store.read_tool_output_page(ctx, ref_id, offset=offset, limit=limit)
+    page, err = await asyncio.to_thread(
+        req.app.state.store.read_tool_output_page, ctx, ref_id, offset=offset, limit=limit
+    )
     if err:
         raise HTTPException(404, err)
     return {"ref_id": ref_id, "offset": offset, "content": page}

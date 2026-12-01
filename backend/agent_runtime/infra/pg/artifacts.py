@@ -43,6 +43,7 @@ class PgArtifactsMixin:
             preview,
             len(full_text),
             expires,
+            oss_key=obj,
         )
 
     def read_tool_output_page(self, ctx, ref_id, offset=0, limit=4000) -> Tuple[Optional[str], Optional[str]]:

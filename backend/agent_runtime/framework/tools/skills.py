@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
-import inspect
 import json
 from typing import Any, Optional, Sequence
 
+from agent_runtime.framework.core.config import call_sync_or_async as _call_provider
 from agent_runtime.framework.core.contracts import ExecutionContext, RiskLevel, ToolResult
 from agent_runtime.framework.core.protocols import AgentMiddleware, SkillMeta, SkillProvider
 from agent_runtime.framework.core.security import (
@@ -15,13 +14,6 @@ from agent_runtime.framework.core.security import (
     enforce_check,
 )
 from agent_runtime.framework.tools.registry import ToolRegistry, ToolSpec
-
-
-async def _call_provider(fn, *args, **kwargs):
-    if inspect.iscoroutinefunction(fn):
-        return await fn(*args, **kwargs)
-    val = await asyncio.to_thread(fn, *args, **kwargs)
-    return await val if inspect.isawaitable(val) else val
 
 
 def _serialize_skills(items: Sequence[SkillMeta]) -> str:

@@ -44,7 +44,6 @@ from agent_runtime.framework.core.workflow import (
     pending_tickets,
 )
 from agent_runtime.framework.tools.builtins import register_immutable_builtin_tools
-from agent_runtime.framework.tools.events import EventGateway
 from agent_runtime.framework.tools.gateway import ToolGateway
 from agent_runtime.framework.tools.rag import RagAutoInjectMiddleware, register_rag_tool
 from agent_runtime.framework.tools.registry import ToolRegistry, ToolSpec
@@ -164,8 +163,7 @@ class AgentRuntimeApp:
             self.registry, self.store, access_controller=self.access_controller
         )
 
-        gw_cls = EventGateway if emit_tool_events else ToolGateway
-        self.gateway = gw_cls(
+        self.gateway = ToolGateway(
             store=self.store,
             registry=self.registry,
             tracer=self.obs,
@@ -173,6 +171,7 @@ class AgentRuntimeApp:
             loop_limit=loop_limit,
             middlewares=self.middlewares,
             access_controller=self.access_controller,
+            emit_events=emit_tool_events,
         )
 
         if self.skill_provider is not None:

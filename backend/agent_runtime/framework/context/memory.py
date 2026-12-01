@@ -146,7 +146,6 @@ def _fit_newest_group(group: List[Message], budget_tokens: int) -> List[Message]
 def assemble_before_model(
     *,
     system_prompt: str,
-    tool_schemas_text: str = "",
     summary_text: str,
     recent_messages: List[Message],
     budget: ContextBudget,
@@ -155,8 +154,6 @@ def assemble_before_model(
 ) -> Tuple[List[Message], dict]:
     """Build cache-friendly segments with strictly contiguous atomic tool-group trimming."""
     static_block = system_prompt.strip()
-    if tool_schemas_text:
-        static_block = f"{static_block}\n\n[FROZEN_TOOLS]\n{tool_schemas_text}"
 
     assembled: List[Message] = [Message(role="system", content=static_block)]
     used_tokens = _msg_tokens(assembled[0]) + wire_overhead

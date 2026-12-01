@@ -10,10 +10,10 @@ import logging
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from agent_runtime.api.deps import caller_scope, caller_scope_async
+from agent_runtime.api.deps import caller_scope_async
 from agent_runtime.api.schemas import AbortRequest, ChatRequest
 from agent_runtime.framework.context.memory import ContextWindowExceeded
-from agent_runtime.framework.core.config import publish_sse, sse_meta, sse_sink
+from agent_runtime.framework.core.config import publish_sse, sse_meta
 from agent_runtime.framework.core.contracts import SSEEvent
 from agent_runtime.framework.core.runs import RunAlreadyStarted, RunConflictError, RunNotFoundError
 from agent_runtime.infra.llm.provider import ModelNotConfiguredError
@@ -23,9 +23,10 @@ router = APIRouter(tags=["Conversation & Runs"])
 
 
 @router.get("/runs/{run_id}", summary="查询单次 Run 的持久状态")
-def get_run(run_id: str, req: Request):
+async def get_run(run_id: str, req: Request):
+    scope = await caller_scope_async(req)
     try:
-        rec = req.app.state.runtime.run_service.get_run(caller_scope(req), run_id)
+        rec = await asyncio.to_thread(req.app.state.runtime.run_service.get_run, scope, run_id)
     except RunNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
     return asdict(rec)
@@ -92,7 +93,7 @@ async def abort_chat(req: Request, body: AbortRequest):
              responses={200: {"content": {"text/event-stream": {}, "application/json": {}}},
                         409: {"description": "同键异参或同一会话已有其他任务"}})
 async def chat_sse(req: Request, body: ChatRequest):
-    text = body.message or body.user_text
+    text = body.message
     if not isinstance(text, str) or not text.strip():
         raise HTTPException(422, "message 不能为空")
 
@@ -120,7 +121,6 @@ async def chat_sse(req: Request, body: ChatRequest):
     stream_meta = {"run_id": run_rec.run_id, "stream": run_stream}
 
     async def worker():
-        token_sink = sse_sink.set(None)
         token_meta = sse_meta.set(stream_meta)
         try:
             model_cfg = getattr(req.app.state.model, "config", None)
@@ -212,7 +212,6 @@ async def chat_sse(req: Request, body: ChatRequest):
         finally:
             runtime.sse_broker.close(run_rec.run_id)
             sse_meta.reset(token_meta)
-            sse_sink.reset(token_sink)
 
     asyncio.create_task(worker())
 
