@@ -33,6 +33,35 @@ from agent_runtime.framework.core.security import (
 from agent_runtime.framework.tools.registry import IMMUTABLE_BUILTIN_NAMES, ToolRegistry, ToolSpec
 
 
+_METRIC_STATUS_ALLOWLIST = frozenset(
+    {
+        "ok",
+        "error",
+        "timeout",
+        "cancelled",
+        "approval_required",
+        "permission_denied",
+        "acl_error",
+        "max_depth",
+        "invalid_args",
+        "loop_broken",
+        "approval_mismatch",
+        "approval_expired",
+        "approval_consumed",
+        "approval_rejected",
+        "approval_pending",
+        "op_key_conflict",
+        "run_inactive",
+        "reconcile",
+        "reconcile_failed",
+        "tool_error",
+        "unknown_tool",
+        "unknown_op_key",
+        "running",
+    }
+)
+
+
 def _error(call: ToolCall, code: str, detail: str = "") -> ToolResult:
     return ToolResult(call.id, call.name, f"[{code}] {detail}".rstrip(), ok=False, error_code=code)
 
@@ -165,7 +194,8 @@ class ToolGateway:
         finally:
             prom_tools = getattr(self.tracer, "tools", None)
             if prom_tools is not None:
-                prom_tools.labels(call.name if self.registry.get(call.name) else "unknown", status).inc()
+                metric_status = status if status in _METRIC_STATUS_ALLOWLIST else "custom_error"
+                prom_tools.labels(call.name if self.registry.get(call.name) else "unknown", metric_status).inc()
             if self.tracer is not None and hasattr(self.tracer, "log_event"):
                 self.tracer.log_event("tool_status", ctx.trace_id, ctx.thread_id, tool=call.name, status=status)
             await ctx.emit(

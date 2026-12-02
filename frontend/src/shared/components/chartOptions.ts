@@ -31,12 +31,18 @@ export function buildEChartsOption(spec: ChartSpec): Record<string, unknown> {
 
   if (spec.type === "echarts" && spec.echartsOption) {
     const clean = sanitizeOption(spec.echartsOption) as Record<string, unknown>;
+    const cleanTooltip =
+      clean.tooltip && typeof clean.tooltip === "object" && !Array.isArray(clean.tooltip)
+        ? (clean.tooltip as Record<string, unknown>)
+        : {};
     return {
       color: PALETTE,
       backgroundColor: "transparent",
       textStyle: { color: theme.inkSecondary, fontFamily: "inherit" },
-      tooltip: { trigger: "axis", ...(typeof clean.tooltip === "object" ? clean.tooltip : {}) },
       ...clean,
+      // Always force `renderMode: "richText"` after spreading `clean` so LLM-supplied
+      // `tooltip.formatter` strings can never execute raw HTML / DOM XSS via `innerHTML`.
+      tooltip: { trigger: "axis", ...cleanTooltip, renderMode: "richText" },
       title: undefined,
     };
   }

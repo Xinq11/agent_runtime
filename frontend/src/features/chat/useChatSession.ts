@@ -35,6 +35,14 @@ export function useChatSession() {
   const [activeThreadId, setActiveThreadId] = useState<string>(() => uid("th"));
   const activeThreadIdRef = useRef(activeThreadId);
   activeThreadIdRef.current = activeThreadId;
+  const streamAbortRef = useRef<AbortController | null>(null);
+
+  const cancelClientStream = () => {
+    if (streamAbortRef.current) {
+      streamAbortRef.current.abort();
+      streamAbortRef.current = null;
+    }
+  };
 
   const [isDraftThread, setIsDraftThread] = useState(true);
   const [composerFocusNonce, setComposerFocusNonce] = useState(0);
@@ -53,23 +61,27 @@ export function useChatSession() {
 
   const refreshAll = useCallback(
     async (tid = activeThreadId, trId = selectedTraceId, draft = isDraftThread) => {
-      try {
-        const [cfg, ths, meta] = await Promise.all([
-          fetchModelConfig(),
-          fetchThreads(),
-          fetchAppMeta().catch(() => null),
-        ]);
-        setModelConfig(cfg);
-        setThreads(ths);
-        if (meta) setAppMeta(meta);
-        if (!draft) {
-          setStateSnap(await fetchRuntimeState(tid, trId));
-        } else {
-          setStateSnap(null);
-        }
-      } catch {
-        // Backend may still be booting
+    try {
+      const [cfg, ths, meta] = await Promise.all([
+        fetchModelConfig(),
+        fetchThreads(),
+        fetchAppMeta().catch(() => null),
+      ]);
+      setModelConfig(cfg);
+      setThreads(ths);
+      if (meta) setAppMeta(meta);
+      if (!draft) {
+        const snap = await fetchRuntimeState(tid, trId);
+        setStateSnap(snap);
+        return snap;
+      } else {
+        setStateSnap(null);
+        return null;
       }
+    } catch {
+      // Backend may still be booting
+      return null;
+    }
     },
     [activeThreadId, isDraftThread, selectedTraceId]
   );
@@ -79,6 +91,9 @@ export function useChatSession() {
   }, [refreshAll]);
 
   const selectThread = async (threadId: string) => {
+    if (activeThreadIdRef.current !== threadId) {
+      cancelClientStream();
+    }
     activeThreadIdRef.current = threadId;
     setActiveThreadId(threadId);
     setIsDraftThread(false);
@@ -254,6 +269,7 @@ export function useChatSession() {
 
   const newThread = () => {
     if (!isDraftThread || items.length > 0) {
+      cancelClientStream();
       const nextId = uid("th");
       activeThreadIdRef.current = nextId;
       setActiveThreadId(nextId);
@@ -268,6 +284,9 @@ export function useChatSession() {
   };
 
   const removeThread = async (threadId: string) => {
+    if (activeThreadIdRef.current === threadId) {
+      cancelClientStream();
+    }
     await deleteThread(threadId);
     setThreads((prev) => prev.filter((t) => t.thread_id !== threadId));
     if (activeThreadIdRef.current === threadId) {
@@ -312,6 +331,9 @@ export function useChatSession() {
       { id: asstId, role: "assistant", content: "", activities: [], ts: Date.now() },
     ]);
     setLoading(true);
+    cancelClientStream();
+    const ctrl = new AbortController();
+    streamAbortRef.current = ctrl;
     let turnTraceId: string | null = null;
     let pausedOnApproval = false;
 
@@ -319,6 +341,7 @@ export function useChatSession() {
       await streamChatSSE({
         threadId: targetThreadId,
         message: text,
+        signal: ctrl.signal,
         onEvent: (event, data) => {
           if (activeThreadIdRef.current !== targetThreadId) return;
           if (event === "meta") {
@@ -360,6 +383,9 @@ export function useChatSession() {
   };
 
   const decideApproval = async (itemId: string, ticket: ApprovalTicket, approved: boolean) => {
+    cancelClientStream();
+    const ctrl = new AbortController();
+    streamAbortRef.current = ctrl;
     setItems((prev) =>
       prev.map((it) => (it.id === itemId ? { ...it, approvalStatus: "submitting" } : it))
     );
@@ -374,6 +400,7 @@ export function useChatSession() {
         reviewId: ticket.review_id,
         threadId: ticket.thread_id,
         approved,
+        signal: ctrl.signal,
         onEvent: (event, data) => {
           if (activeThreadIdRef.current !== ticket.thread_id) return;
           if (typeof data.trace_id === "string" && data.trace_id) {
@@ -388,13 +415,21 @@ export function useChatSession() {
           setItems((prev) => applyStreamEventToItem(prev, itemId, event, data));
         },
       });
+      const latestSnap = await refreshAll(ticket.thread_id, resumedTraceId, false);
       if (activeThreadIdRef.current === ticket.thread_id && !nextInterrupted) {
+        const stillPendingOnServer = Boolean(
+          failedEvent &&
+            latestSnap?.active_run?.status === "paused" &&
+            latestSnap.approvals.some(
+              (a) => a.review_id === ticket.review_id && a.decision === "pending"
+            )
+        );
         setItems((prev) =>
           prev.map((it) =>
             it.id === itemId
               ? {
                   ...it,
-                  approvalStatus: failedEvent
+                  approvalStatus: stillPendingOnServer
                     ? "pending"
                     : approved
                     ? "approved"
@@ -404,7 +439,6 @@ export function useChatSession() {
           )
         );
       }
-      await refreshAll(ticket.thread_id, resumedTraceId, false);
     } catch (err) {
       if (activeThreadIdRef.current === ticket.thread_id) {
         setItems((prev) =>

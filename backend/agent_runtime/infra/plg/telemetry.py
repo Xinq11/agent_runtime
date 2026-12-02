@@ -1,12 +1,12 @@
-"""Production PLG telemetry: Prometheus metrics + async Loki log shipper."""
+"""Production PLG telemetry: Prometheus metrics + optional async Loki log shipper."""
 
 from __future__ import annotations
 
 import asyncio
-from collections import deque
 import json
 import os
 import time
+from typing import Optional
 
 import httpx
 from prometheus_client import CollectorRegistry, Counter, Histogram
@@ -15,11 +15,11 @@ from agent_runtime.infra.plg.hub import ObservabilityHub
 
 
 class Telemetry(ObservabilityHub):
-    def __init__(self, store, client: httpx.AsyncClient):
+    def __init__(self, store, client: Optional[httpx.AsyncClient], *, loki_url: Optional[str] = None):
         super().__init__(store)
         self.client = client
+        self.loki_url = (loki_url if loki_url is not None else os.getenv("LOKI_URL", "")).strip().rstrip("/")
         self.queue: asyncio.Queue = asyncio.Queue(maxsize=2048)
-        self.loki_events: deque = deque(maxlen=512)
         self.prom = CollectorRegistry()
         self.ttft = Histogram("agent_ttft_seconds", "Time to first model delta", ["mode"], registry=self.prom)
         self.tokens = Counter("agent_tokens", "Model tokens", ["kind", "mode"], registry=self.prom)
@@ -91,52 +91,56 @@ class Telemetry(ObservabilityHub):
             return "ERROR", "agent.lifecycle", f"Turn failed: {fields.get('error', 'unknown')}"
         return "INFO", "backend.api", str(fields.get("msg") or event)
 
-    def log_event(self, event, trace_id, thread_id, **fields):
+    def log_event(self, event: str, trace_id: str, thread_id: str, **fields):
         lvl, logger_name, default_msg = self._default_log_meta(event, {"thread_id": thread_id, **fields})
-        record = dict(
-            ts_ms=int(time.time() * 1000),
+        record = super().log_event(
+            event,
+            trace_id,
+            thread_id,
             level=str(fields.pop("level", lvl)),
             logger=str(fields.pop("logger", logger_name)),
             msg=str(fields.pop("msg", default_msg)),
-            event=event,
-            trace_id=trace_id,
-            thread_id=thread_id,
             **fields,
         )
-        self.loki_events.append(record)
-        try:
-            self.queue.put_nowait((str(time.time_ns()), json.dumps(record, ensure_ascii=False)))
-        except asyncio.QueueFull:
-            self.dropped.inc()
+        if self.loki_url and self.client is not None:
+            try:
+                self.queue.put_nowait((str(time.time_ns()), json.dumps(record, ensure_ascii=False)))
+            except asyncio.QueueFull:
+                self.dropped.inc()
+        return record
 
     async def trace_logs(self, trace: str | None):
         if not trace:
             return []
         local = [entry for entry in self.loki_events if entry["trace_id"] == trace]
-        try:
-            res = await self.client.get(
-                os.environ["LOKI_URL"].rstrip("/") + "/loki/api/v1/query_range",
-                params={
-                    "query": '{service_name="agent-runtime"} | json | trace_id=' + json.dumps(trace),
-                    "limit": 50,
-                    "direction": "backward",
-                    "since": "168h",
-                },
-                timeout=2,
-            )
-            res.raise_for_status()
-            remote = [
-                json.loads(line)
-                for series in res.json()["data"]["result"]
-                for _, line in series["values"]
-            ]
-        except (httpx.HTTPError, KeyError, ValueError):
-            remote = []
+        remote = []
+        if self.loki_url and self.client is not None:
+            try:
+                res = await self.client.get(
+                    f"{self.loki_url}/loki/api/v1/query_range",
+                    params={
+                        "query": '{service_name="agent-runtime"} | json | trace_id=' + json.dumps(trace),
+                        "limit": 50,
+                        "direction": "backward",
+                        "since": "168h",
+                    },
+                    timeout=2,
+                )
+                res.raise_for_status()
+                remote = [
+                    json.loads(line)
+                    for series in res.json()["data"]["result"]
+                    for _, line in series["values"]
+                ]
+            except (httpx.HTTPError, KeyError, ValueError):
+                remote = []
         merged = {json.dumps(e, sort_keys=True): e for e in [*remote, *local]}
         return sorted(merged.values(), key=lambda e: e["ts_ms"])[-50:]
 
     async def push(self):
-        endpoint = os.environ["LOKI_URL"].rstrip("/") + "/loki/api/v1/push"
+        if not self.loki_url or self.client is None:
+            return
+        endpoint = f"{self.loki_url}/loki/api/v1/push"
         while True:
             batch = [await self.queue.get()]
             while not self.queue.empty() and len(batch) < 100:

@@ -7,7 +7,8 @@ being able to corrupt system prompts or atomic tool-call message pairs.
 
 from __future__ import annotations
 
-from typing import Awaitable, Callable, List, Sequence
+from dataclasses import replace
+from typing import Awaitable, Callable, List, Sequence, Tuple
 
 from agent_runtime.framework.core.contracts import ExecutionContext, Message, ToolCall, ToolResult
 from agent_runtime.framework.core.protocols import AgentMiddleware
@@ -42,6 +43,27 @@ class MiddlewareChain:
             if isinstance(chunk, str) and chunk.strip():
                 blocks.append(chunk.strip())
         return blocks
+
+    async def prepare_turn_messages(
+        self, messages: Sequence[Message], ctx: ExecutionContext
+    ) -> Tuple[List[Message], List[str]]:
+        """Transform latest user message in a shallow copy and collect budgeted `extra_context` blocks."""
+        recent = list(messages)
+        latest_user_text = ""
+        last_user_idx = next(
+            (i for i in range(len(recent) - 1, -1, -1) if recent[i].role == "user"),
+            None,
+        )
+        if last_user_idx is not None:
+            raw_user = recent[last_user_idx].content or ""
+            transformed = await self.run_transform_user_input(raw_user, ctx)
+            if transformed != raw_user:
+                recent[last_user_idx] = replace(recent[last_user_idx], content=transformed)
+            latest_user_text = (recent[last_user_idx].content or "").strip()
+        extra_contexts = (
+            await self.run_extra_context(latest_user_text, ctx) if latest_user_text else []
+        )
+        return recent, extra_contexts
 
     async def run_on_before_model(
         self, messages: Sequence[Message], ctx: ExecutionContext

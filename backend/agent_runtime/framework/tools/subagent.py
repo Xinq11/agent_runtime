@@ -94,8 +94,10 @@ async def run_readonly_subagent(
             },
         )
 
-        goal_text = await mw.run_transform_user_input(goal, sub_ctx) if mw is not None else goal
-        private_msgs: List[Message] = [Message(role="user", content=goal_text)]
+        private_msgs: List[Message] = [Message(role="user", content=goal)]
+        if mw is not None:
+            private_msgs, _ = await mw.prepare_turn_messages(private_msgs, sub_ctx)
+        goal_text = (private_msgs[0].content or "").strip()
         loop_counts: Dict[str, int] = {}
         final_answer = ""
         steps_used = 0
@@ -117,8 +119,8 @@ async def run_readonly_subagent(
                 retry=tool_retry_step == step_idx,
             )
             extra_contexts = (
-                await mw.run_extra_context(goal_text.strip(), sub_ctx)
-                if (mw is not None and goal_text.strip())
+                await mw.run_extra_context(goal_text, sub_ctx)
+                if (mw is not None and goal_text)
                 else []
             )
             assembled, _ = assemble_before_model(

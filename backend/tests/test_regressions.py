@@ -849,6 +849,139 @@ class TestProductionRegressions(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_same_batch_multi_high_risk_approvals_no_read_replay_and_optional_loki(self):
+        """Verify same-step `[read, high_risk_1, high_risk_2]` never replays `read` or shifts `interrupt()` IDs,
+        plus optional `LOKI_URL` safe no-op and Prometheus custom `error_code` cardinality capping.
+        """
+        from agent_runtime import ApprovalDecision, ToolResult
+        from agent_runtime.infra.plg.telemetry import Telemetry
+
+        async def _run():
+            store = get_test_store()
+            scope = AuthScope()
+            read_executions = []
+            payout_executions = []
+
+            @tool(risk_level=RiskLevel.READ)
+            async def expensive_read(region: str) -> str:
+                read_executions.append(region)
+                return f"READ_OK:{region}"
+
+            @tool(risk_level=RiskLevel.HIGH_RISK)
+            async def batch_payout(vendor: str, amount: int) -> str:
+                payout_executions.append((vendor, amount))
+                return f"PAID:{vendor}:{amount}"
+
+            @tool(risk_level=RiskLevel.READ)
+            async def dynamic_code_fail() -> ToolResult:
+                return ToolResult("", "dynamic_code_fail", "boom", ok=False, error_code="ORDER_ERR_987654")
+
+            class MultiHighRiskBatchModel:
+                async def generate(self, *, messages, tool_specs, ctx, **kwargs):
+                    tool_msgs = [m for m in messages if m.role == "tool"]
+                    if not tool_msgs:
+                        return Message(
+                            "assistant",
+                            "先查华东账单并同时发起两笔付款审批",
+                            [
+                                ToolCall("tc_rd", "expensive_read", {"region": "华东"}),
+                                ToolCall("tc_hr1", "batch_payout", {"vendor": "供应商A", "amount": 1000}),
+                                ToolCall("tc_hr2", "batch_payout", {"vendor": "供应商B", "amount": 2000}),
+                            ],
+                        )
+                    return Message(
+                        "assistant",
+                        "结果汇总：" + " | ".join(f"{m.tool_call_id}={m.content}" for m in tool_msgs),
+                    )
+
+            obs = Telemetry(store, None, loki_url="")
+            # Telemetry with empty LOKI_URL must exit push() immediately and serve local trace_logs cleanly
+            await asyncio.wait_for(obs.push(), timeout=1.0)
+            obs.log_event("custom_test_event", "tr_local_only", "th_local")
+            local_logs = await obs.trace_logs("tr_local_only")
+            self.assertEqual(len(local_logs), 1)
+
+            app = AgentRuntimeApp(
+                store=store,
+                model=MultiHighRiskBatchModel(),
+                obs=obs,
+                tools=[expensive_read, batch_payout, dynamic_code_fail],
+            )
+
+            # 1. Initial turn runs `expensive_read` ONCE, then pauses on `tc_hr1`
+            p1 = await app.run_turn("批量付款", thread_id="th_batch_hr", scope=scope)
+            self.assertEqual(read_executions, ["华东"])
+            self.assertEqual(payout_executions, [])
+            self.assertEqual(len(p1["__interrupt__"]), 1)
+            rev1 = p1["__interrupt__"][0]["review_id"]
+            self.assertEqual(p1["__interrupt__"][0]["summary"]["args"]["vendor"], "供应商A")
+
+            # 2. Reject 1st high-risk tool -> pauses on 2nd high-risk tool WITHOUT re-running `expensive_read`!
+            p2 = await app.resume_approval(
+                thread_id="th_batch_hr",
+                decision=ApprovalDecision(review_id=rev1, approved=False, approver_id=scope.user_id),
+                scope=scope,
+            )
+            self.assertEqual(read_executions, ["华东"])
+            self.assertEqual(payout_executions, [])
+            self.assertEqual(len(p2["__interrupt__"]), 1)
+            rev2 = p2["__interrupt__"][0]["review_id"]
+            self.assertEqual(p2["__interrupt__"][0]["summary"]["args"]["vendor"], "供应商B")
+
+            # 3. Approve 2nd high-risk tool -> executes `供应商B` cleanly with ZERO `approval_mismatch`!
+            done = await app.resume_approval(
+                thread_id="th_batch_hr",
+                decision=ApprovalDecision(review_id=rev2, approved=True, approver_id=scope.user_id),
+                scope=scope,
+            )
+            self.assertNotIn("__interrupt__", done)
+            self.assertEqual(read_executions, ["华东"])
+            self.assertEqual(payout_executions, [("供应商B", 2000)])
+            self.assertIn("tc_rd=READ_OK:华东", done["final_answer"])
+            self.assertIn("approval_rejected", done["final_answer"])
+            self.assertIn("tc_hr2=PAID:供应商B:2000", done["final_answer"])
+
+            # Verify root `chat` span status updated to `ok` and `approval_wait` / `approval_resume` spans recorded
+            spans = store.list_spans(done["trace_id"])
+            root_sp = next(s for s in spans if s.operation_name == "chat")
+            self.assertEqual(root_sp.status, "ok")
+            self.assertTrue(any(s.operation_name == "approval_resume" for s in spans))
+
+            # 4. Also verify approving BOTH high-risk tools in one batch works end-to-end
+            read_executions.clear()
+            payout_executions.clear()
+            pa = await app.run_turn("批量付款全批", thread_id="th_batch_hr_both", scope=scope)
+            pa2 = await app.resume_approval(
+                thread_id="th_batch_hr_both",
+                decision=ApprovalDecision(pa["__interrupt__"][0]["review_id"], True, scope.user_id),
+                scope=scope,
+            )
+            done_both = await app.resume_approval(
+                thread_id="th_batch_hr_both",
+                decision=ApprovalDecision(pa2["__interrupt__"][0]["review_id"], True, scope.user_id),
+                scope=scope,
+            )
+            self.assertEqual(read_executions, ["华东"])
+            self.assertEqual(payout_executions, [("供应商A", 1000), ("供应商B", 2000)])
+            self.assertIn("tc_hr1=PAID:供应商A:1000", done_both["final_answer"])
+            self.assertIn("tc_hr2=PAID:供应商B:2000", done_both["final_answer"])
+
+            # 5. Verify Prometheus tool status label caps arbitrary dynamic error codes to `custom_error`
+            ctx_m = ExecutionContext(uid("tr"), "th_batch_hr", scope, uid("req"))
+            r_dyn = await app.gateway.execute_one(ToolCall("tc_dyn", "dynamic_code_fail", {}), ctx_m)
+            self.assertFalse(r_dyn.ok)
+            sample_val = obs.prom.get_sample_value(
+                "agent_tool_calls_total", {"tool": "dynamic_code_fail", "status": "custom_error"}
+            )
+            self.assertEqual(sample_val, 1.0)
+            self.assertIsNone(
+                obs.prom.get_sample_value(
+                    "agent_tool_calls_total", {"tool": "dynamic_code_fail", "status": "ORDER_ERR_987654"}
+                )
+            )
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

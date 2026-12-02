@@ -8,7 +8,7 @@
 
 ## 1. 基础约定与身份认证
 
-- **标准前缀**：`/api/v1`（同时保留 `/api` 兼容别名；Prometheus 抓取端点位于 `/metrics`）。
+- **标准前缀**：`/api/v1`（Prometheus 抓取端点位于 `/metrics`）。
 - **身份隔离 Header**（SDK 不内置角色门槛，不传 Header 时默认归属 `default` 用户；二开客户可通过网关或自定义 `IdentityResolver` 接入自有登录态）：
   | Header | 说明 | 示例 |
   |---|---|---|

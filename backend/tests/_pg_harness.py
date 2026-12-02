@@ -50,10 +50,6 @@ _ALL_KNOWN_TABLES = (
     "runtime_traces",
     "agent_runs",
     "workspace_files",
-    "rag_parents",
-    "rag_chunks",
-    "agent_skills",
-    "agent_skill_versions",
     "oa_approvals",
 )
 

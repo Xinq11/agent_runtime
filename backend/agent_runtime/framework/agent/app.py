@@ -383,7 +383,16 @@ class AgentRuntimeApp:
                     await asyncio.to_thread(self.store.record_turn_start, payload["thread_id"], trace_id, user_text)
                 result = checkpoint_result
                 if result is None:
-                    result = await invoke_phase(self.graph, self.store, payload, cfg, trace_id, start_ms)
+                    result = await invoke_phase(
+                        self.graph,
+                        self.store,
+                        payload,
+                        cfg,
+                        trace_id,
+                        start_ms,
+                        obs=self.obs,
+                        is_resume=bool(review_id),
+                    )
             except Exception as exc:
                 if run_id:
                     rec = await asyncio.to_thread(service.get_run_by_id, run_id)

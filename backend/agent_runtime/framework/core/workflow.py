@@ -13,8 +13,15 @@ from langgraph.graph import END, START, StateGraph
 from agent_runtime.framework.context.compaction import SessionCompactor
 from agent_runtime.framework.context.memory import ContextBudget
 from agent_runtime.framework.context.session_request import prepare_session_request
-from agent_runtime.framework.core.config import open_span_async, unpack_message
-from agent_runtime.framework.core.contracts import AuthScope, ExecutionContext, Message, SpanRecord, estimate_tokens
+from agent_runtime.framework.core.config import open_span_async, uid, unpack_message
+from agent_runtime.framework.core.contracts import (
+    AuthScope,
+    ExecutionContext,
+    Message,
+    RiskLevel,
+    SpanRecord,
+    estimate_tokens,
+)
 from agent_runtime.framework.core.middleware import MiddlewareChain
 from agent_runtime.framework.core.model_step import run_bounded_model_step, tool_result_to_message
 from agent_runtime.framework.core.security import get_policy_rev
@@ -185,23 +192,48 @@ def build_agent_graph(
             cancel_checker=cancel_checker,
             access_controller=access_controller,
         )
-        _guard_cancel(ctx)
         counts = dict(state["counts"])
         last_asst = unpack_message(state["messages"][-1])
         persisted_count = int(state.get("persisted_count", 0))
-        partial_results = []
+        done_by_id: Dict[str, Message] = {
+            m["tool_call_id"]: unpack_message(m) for m in (state.get("step_tool_results") or [])
+        }
+        remaining = [tc for tc in last_asst.tool_calls if tc.id not in done_by_id]
 
+        def _is_high_risk(tc: Any) -> bool:
+            sp = gateway.registry.get(tc.name)
+            return bool(sp and sp.risk_level == RiskLevel.HIGH_RISK)
+
+        # Checkpoint completed non-HIGH_RISK prefixes and isolate each HIGH_RISK call in its own
+        # LangGraph superstep so: (1) resumed interrupts never re-run finished READ/subagent tools,
+        # and (2) multiple HIGH_RISK calls in one batch never suffer interrupt-index shifts.
+        if remaining and _is_high_risk(remaining[0]):
+            current_slice = [remaining[0]]
+        else:
+            current_slice = []
+            for tc in remaining:
+                if _is_high_risk(tc):
+                    break
+                current_slice.append(tc)
+
+        partial_results = []
         try:
-            results = await gateway.execute_batch(
-                last_asst.tool_calls, ctx, counts, completed_sink=partial_results
+            _guard_cancel(ctx)
+            results = (
+                await gateway.execute_batch(
+                    current_slice, ctx, counts, completed_sink=partial_results
+                )
+                if current_slice
+                else []
             )
             _guard_cancel(ctx)
         except asyncio.CancelledError:
-            if partial_results:
-                by_id = {r.tool_call_id: r for r in partial_results}
+            for r in partial_results:
+                done_by_id[r.tool_call_id] = tool_result_to_message(r)
+            if done_by_id:
                 aborted_tool_msgs = [
-                    tool_result_to_message(by_id[tc.id])
-                    if tc.id in by_id
+                    done_by_id[tc.id]
+                    if tc.id in done_by_id
                     else Message(
                         "tool",
                         "[cancelled] 工具执行已中止",
@@ -225,7 +257,20 @@ def build_agent_graph(
                 )
             raise
 
-        tool_msgs_obj = [tool_result_to_message(r) for r in results]
+        for r in results:
+            done_by_id[r.tool_call_id] = tool_result_to_message(r)
+
+        if len(done_by_id) < len(last_asst.tool_calls):
+            step_results = [
+                asdict(done_by_id[tc.id]) for tc in last_asst.tool_calls if tc.id in done_by_id
+            ]
+            return {
+                **state,
+                "counts": counts,
+                "step_tool_results": step_results,
+            }
+
+        tool_msgs_obj = [done_by_id[tc.id] for tc in last_asst.tool_calls]
         new_state_msgs = state["messages"] + [asdict(m) for m in tool_msgs_obj]
         unpersisted_objs = [unpack_message(m) for m in new_state_msgs[persisted_count:]]
         await asyncio.to_thread(
@@ -239,6 +284,7 @@ def build_agent_graph(
             **state,
             "messages": new_state_msgs,
             "counts": counts,
+            "step_tool_results": [],
             "persisted_count": len(new_state_msgs),
         }
 
@@ -283,28 +329,109 @@ def build_agent_graph(
             return "model"
         return "tools" if state["messages"][-1].get("tool_calls") else "finish"
 
+    def after_tools(state):
+        return "tools" if state.get("step_tool_results") else "model"
+
     graph.add_conditional_edges("model", after_generation, {name: name for name in ("model", "tools", "finish")})
-    graph.add_edge("tools", "model")
+    graph.add_conditional_edges("tools", after_tools, {"tools": "tools", "model": "model"})
     graph.add_edge("finish", END)
     return graph.compile(checkpointer=checkpointer or InMemorySaver())
 
 
-async def invoke_phase(graph: Any, store: Any, payload: Any, cfg: dict, trace: str, start_ms: int) -> dict:
-    """Run one graph invocation phase wrapped in a single root `chat` span."""
-    root = SpanRecord(trace, trace + "_root", None, "agent-runtime", "chat", start_ms, 0)
+async def invoke_phase(
+    graph: Any,
+    store: Any,
+    payload: Any,
+    cfg: dict,
+    trace: str,
+    start_ms: int,
+    *,
+    obs: Optional[Any] = None,
+    is_resume: bool = False,
+) -> dict:
+    """Run one graph invocation phase wrapped in unified span instrumentation."""
+    root_id = f"{trace}_root"
+    if not is_resume:
+        async with open_span_async(
+            obs,
+            trace_id=trace,
+            operation_name="chat",
+            span_id=root_id,
+            start_ms=start_ms,
+        ) as root_sp:
+            if root_sp is not None:
+                result = await graph.ainvoke(payload, cfg)
+                root_sp.status = "paused" if result.get("__interrupt__") else "ok"
+                return result
+            # Fallback when `obs` is omitted in lightweight callers
+            root = SpanRecord(trace, root_id, None, "agent-runtime", "chat", start_ms, 0)
+            try:
+                result = await graph.ainvoke(payload, cfg)
+                root.status = "paused" if result.get("__interrupt__") else "ok"
+                return result
+            except asyncio.CancelledError:
+                root.status = "cancelled"
+                raise
+            except BaseException:
+                root.status = "error"
+                raise
+            finally:
+                root.duration_ms = max(1, int(time.time() * 1000) - start_ms)
+                await asyncio.to_thread(store.save_span, root)
+
+    # Approval resume phase: record human-wait interval separately so `gapRow` never counts
+    # human review time as scheduling overhead, and update root span status cleanly.
+    resume_ms = int(time.time() * 1000)
+    prev_root: Optional[SpanRecord] = None
+    if hasattr(store, "list_spans"):
+        existing = await asyncio.to_thread(store.list_spans, trace)
+        prev_root = next((s for s in existing if s.span_id == root_id), None)
+        if prev_root is not None:
+            wait_start = prev_root.start_ms + max(1, prev_root.duration_ms)
+            if resume_ms > wait_start:
+                wait_sp = SpanRecord(
+                    trace,
+                    uid("sp")[:13],
+                    root_id,
+                    "agent-runtime",
+                    "approval_wait",
+                    wait_start,
+                    resume_ms - wait_start,
+                    "ok",
+                )
+                await asyncio.to_thread(store.save_span, wait_sp)
+
+    terminal_status = "error"
     try:
-        result = await graph.ainvoke(payload, cfg)
-        root.status = "paused" if result.get("__interrupt__") else "ok"
-        return result
+        async with open_span_async(
+            obs,
+            trace_id=trace,
+            operation_name="approval_resume",
+            parent_span_id=root_id,
+            start_ms=resume_ms,
+        ) as res_sp:
+            result = await graph.ainvoke(payload, cfg)
+            terminal_status = "paused" if result.get("__interrupt__") else "ok"
+            if res_sp is not None:
+                res_sp.status = terminal_status
+            return result
     except asyncio.CancelledError:
-        root.status = "cancelled"
-        raise
-    except BaseException:
-        root.status = "error"
+        terminal_status = "cancelled"
         raise
     finally:
-        root.duration_ms = max(1, int(time.time() * 1000) - start_ms)
-        await asyncio.to_thread(store.save_span, root)
+        end_ms = int(time.time() * 1000)
+        root_start = prev_root.start_ms if prev_root is not None else start_ms
+        updated_root = SpanRecord(
+            trace,
+            root_id,
+            None,
+            "agent-runtime",
+            "chat",
+            root_start,
+            max(1, end_ms - root_start),
+            terminal_status,
+        )
+        await asyncio.to_thread(store.save_span, updated_root)
 
 
 def graph_config(checkpoint_id: str, *, max_steps: Optional[int] = None) -> dict:

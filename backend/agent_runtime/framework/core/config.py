@@ -44,12 +44,19 @@ async def open_span_async(
     operation_name: str,
     parent_span_id: Optional[str] = None,
     attributes: Optional[Dict[str, Any]] = None,
+    span_id: Optional[str] = None,
+    start_ms: Optional[int] = None,
 ) -> AsyncIterator[Optional[SpanRecord]]:
     """Open `obs.aspan(...)` when available so async nodes never block on PG span writes."""
     if obs is None:
         async with nullcontext() as sp:
             yield sp
         return
+    extra: Dict[str, Any] = {}
+    if span_id is not None:
+        extra["span_id"] = span_id
+    if start_ms is not None:
+        extra["start_ms"] = start_ms
     aspan = getattr(obs, "aspan", None)
     if aspan is not None:
         async with aspan(
@@ -57,6 +64,7 @@ async def open_span_async(
             operation_name=operation_name,
             parent_span_id=parent_span_id,
             attributes=attributes,
+            **extra,
         ) as sp:
             yield sp
         return
@@ -65,6 +73,7 @@ async def open_span_async(
         operation_name=operation_name,
         parent_span_id=parent_span_id,
         attributes=attributes,
+        **extra,
     ) as sp:
         yield sp
 

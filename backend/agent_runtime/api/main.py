@@ -1,4 +1,4 @@
-"""FastAPI application entrypoint mounting `/api/v1/*` (canonical) and `/api/*` (compat).
+"""FastAPI application entrypoint mounting `/api/v1/*` and `/metrics`.
 
 Pure Harness SDK default:
   - `AGENT_EXTENSIONS` defaults to empty (`""`) — zero RAG or Skills tables/routes mounted.
@@ -78,7 +78,7 @@ def create_app(
                     mode=model.config.effective,
                     extensions=[e.name for e in configured_extensions],
                 )
-                worker = asyncio.create_task(obs.push())
+                worker = asyncio.create_task(obs.push()) if obs.loki_url else None
                 recovery = asyncio.create_task(runtime.recover_approval_resumes())
                 try:
                     yield
@@ -88,11 +88,12 @@ def create_app(
                         await recovery
                     await runtime.run_service.shutdown()
                     await runtime.compactor.drain()
-                    with suppress(asyncio.TimeoutError):
-                        await asyncio.wait_for(obs.queue.join(), 3)
-                    worker.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await worker
+                    if worker is not None:
+                        with suppress(asyncio.TimeoutError):
+                            await asyncio.wait_for(obs.queue.join(), 3)
+                        worker.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await worker
         finally:
             await asyncio.to_thread(store.close_pool)
 
@@ -111,7 +112,7 @@ def create_app(
         t0 = time.monotonic()
         response = await call_next(req)
         path = req.url.path
-        skip = ("/api/health", "/api/v1/health", "/metrics")
+        skip = ("/api/v1/health", "/metrics")
         runtime = getattr(app.state, "runtime", None)
         obs = getattr(runtime, "obs", None) if runtime is not None else None
         if path not in skip and obs is not None:
@@ -135,7 +136,6 @@ def create_app(
             v1_router.include_router(ext_router)
 
     app.include_router(v1_router, prefix="/api/v1")
-    app.include_router(v1_router, prefix="/api", include_in_schema=False)
     app.include_router(system.metrics_router)
     return app
 

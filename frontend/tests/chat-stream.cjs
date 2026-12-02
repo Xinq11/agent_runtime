@@ -9,8 +9,9 @@ require.extensions['.ts'] = (mod, file) => {
   });
   mod._compile(outputText, file);
 };
-const {streamChatSSE} = require('../src/shared/api/client.ts');
+const {streamChatSSE, streamApprovalResumeSSE} = require('../src/shared/api/client.ts');
 const {applyStreamEventToItem} = require('../src/features/chat/sseReducer.ts');
+const {buildEChartsOption} = require('../src/shared/components/chartOptions.ts');
 function json(data, status = 200) { return Response.json(data, {status}); }
 function stream(...events) {
   const wire = events.map(([seq,type,payload]) => 'data: '+JSON.stringify({seq,type,run_id:'run-1',payload})+'\r\n\r\n').join('');
@@ -118,4 +119,40 @@ test('high-risk paused phase is preserved until approval resumes and subagent me
   assert.equal(subCards[0].phase, 'done');
   assert.equal(subCards[0].detail, '完成 (128 字)');
   assert.equal(subCards[0].preview, '汇总完毕');
+});
+
+test('error event appends notice without wiping already-streamed tokens and approval SSE reconnects', async () => {
+  let items = [{id: 'a', content: '已完成第一步核查。'}];
+  items = applyStreamEventToItem(items, 'a', 'error', {error: '模型网络中断'});
+  assert.match(items[0].content, /^已完成第一步核查。/);
+  assert.match(items[0].content, /请求出错：模型网络中断/);
+
+  // Approval resume SSE reconnects at after_seq when connection drops mid-stream
+  const calls = [], events = [];
+  const responses = [stream(meta, token), stream(token, done)];
+  global.fetch = async (url, init) => {
+    calls.push([url, init]);
+    return responses.shift();
+  };
+  await streamApprovalResumeSSE({
+    reviewId: 'rev-1', threadId: 'th', approved: true, onEvent: (...ev) => events.push(ev),
+  });
+  assert.match(calls[0][0], /\/approvals\/rev-1\/resume\/sse$/);
+  assert.match(calls[1][0], /\/runs\/run-1\/events\?after_seq=2$/);
+  assert.deepEqual(events.map(e => e[0]), ['meta', 'token', 'done']);
+});
+
+test('custom echarts option forces richText tooltip rendering against HTML injection', () => {
+  global.document = {
+    documentElement: {},
+  };
+  global.getComputedStyle = () => ({getPropertyValue: () => ''});
+  const opt = buildEChartsOption({
+    type: 'echarts',
+    echartsOption: {
+      tooltip: {renderMode: 'html', formatter: '<img src=x onerror=alert(1)>'},
+      series: [{type: 'bar', data: [1, 2]}],
+    },
+  });
+  assert.equal(opt.tooltip.renderMode, 'richText');
 });

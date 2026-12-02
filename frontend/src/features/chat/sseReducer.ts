@@ -147,8 +147,11 @@ export function applyStreamEventToItem(
   }
 
   if (event === "error") {
+    const errMsg = `请求出错：${String(data.error || "unknown")}`;
     return items.map((it) =>
-      it.id === asstId ? { ...it, content: `请求出错：${String(data.error || "unknown")}` } : it
+      it.id === asstId
+        ? { ...it, content: it.content ? `${it.content}\n\n*（${errMsg}）*` : errMsg }
+        : it
     );
   }
 

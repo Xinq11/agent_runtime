@@ -80,7 +80,7 @@ services:
       AGENT_ACCESS_CONTROLLER: ${AGENT_ACCESS_CONTROLLER:-default}
       AGENT_IDENTITY_RESOLVER: ${AGENT_IDENTITY_RESOLVER:-default}
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health',timeout=4)"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/health',timeout=4)"]
       interval: 5s
       timeout: 5s
       retries: 30
