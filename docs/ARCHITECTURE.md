@@ -21,7 +21,7 @@
 **依赖方向与客户隔离原则：**
 - 依赖方向严格单向 `api -> framework <- infra`（由 AST 验收测试守护）：SDK 内核不内置任何 RAG/Skills 存储实现，不依赖 `pgvector`，也不创建 RAG/Skills 表或文档级 SQL ACL 逻辑。
 - [费用示例](../examples/enterprise_expense/) 作为独立 Python 包依赖 SDK。插件通过 `register_tools()` 声明业务工具、通过 `subagents()` 声明 `SubAgentProfile`、通过 `skill_provider()` / `rag_provider()` 接入自有 SOP 与知识检索（含客户自定义权限过滤），并在 `bootstrap_store()` 创建 OA 表。
-- 扩展按需提供 `routers()` 与 `bootstrap_store()`；核心 `deploy/sql/` 只包含执行底座表（并内置幂等迁移 `006_drop_tenant_id.sql`，带冲突预检，安全保留历史审批与 OSS 路径）。
+- 扩展按需提供 `routers()` 与 `bootstrap_store()`；核心 SQL 迁移随 SDK 打包在 `agent_runtime/infra/pg/sql/` 中（独立安装 SDK 即可执行 `bootstrap()`，并兼容无 `CREATEROLE` 权限的云数据库普通账号）。
 
 ### 启动装配 vs 每次执行
 
@@ -102,14 +102,14 @@ SDK、HTTP 和审批恢复共用一段执行生命周期。每次进入执行阶
 
 > 核心安全契约见 [security/](../backend/agent_runtime/framework/core/security/)。SDK 只负责 Harness 层点查鉴权（会话、审批、工具、工件与模型配置）；知识库文档级与 Skill 级数据权限完全下放给客户自己的 `RagProvider` / `SkillProvider` 实现，避免把五花八门的 RBAC/ABAC/部门树/行级 SQL 过滤拖进 SDK 内核。
 
-### 6.1 可拔插双协议与单部署边界
+### 6.1 可拔插双协议与二开权限分工
 
-业务路由、LangGraph 节点与工具网关统一调用两个最小协议，内核已移除 `tenant_id`，每个客户独立部署只需提供可信的 `user_id`：
+SDK 内核不内置任何 RBAC 角色体系或网关签名算法，默认 `AuthScope("default")` 零角色门槛开箱即用；二开客户按需挂载自定义实现：
 
-| 协议 | 职责与最小签名 | 内置实现与环境变量 |
+| 协议 | 职责与最小签名 | 内置默认实现与环境变量 |
 | --- | --- | --- |
-| `IdentityResolver`（认证 AuthN） | `resolve(context) -> AuthScope` | `StaticIdentityResolver`（`default`）、`HeaderIdentityResolver`（`header` / `signed_header`，对 `["v1", user_id, roles]` 做 HMAC 验签，忽略遗留 `X-Tenant-Id`）或自定义 `module:Symbol`（`AGENT_IDENTITY_RESOLVER`） |
-| `AccessController`（授权 AuthZ） | `check(scope, action, resource) -> AccessDecision`<br>`policy_rev(scope) -> int` | `RbacAccessController(admin_roles=None)`（`default`）、`NoopAccessController`（`noop`）、`RbacAccessController(admin_roles=..., platform_admin_roles=...)`（`rbac`，可配 `AGENT_APPROVER_ROLES` / `AGENT_FORBID_SELF_APPROVAL`）或自定义 `module:Symbol`（`AGENT_ACCESS_CONTROLLER`） |
+| `IdentityResolver`（认证 AuthN） | `resolve(context) -> AuthScope` | `HeaderIdentityResolver`（`default` / `header`，读取可选 `X-User-Id` 与透传 `X-User-Roles`，缺省回退 `AuthScope("default")`）或客户自定义 `module:Symbol`（`AGENT_IDENTITY_RESOLVER`） |
+| `AccessController`（授权 AuthZ） | `check(scope, action, resource) -> AccessDecision`<br>`policy_rev(scope) -> int` | `NoopAccessController`（`default` / `noop`，放行工具/模型配置钩子，仅限制会话创建者本人决定审批）或客户自定义 `module:Symbol`（`AGENT_ACCESS_CONTROLLER`） |
 
 **四项永不关闭的内核安全不变量**（即使在 `default` 或 `noop` 模式下也始终生效）：
 1. **创建者硬归属隔离**：`thread_id`、`run_id`、`trace_id`、`ref_id` 与工作区文件统一在核心仓储和 `RunService` 按 `actor_id == scope.user_id` 强制拦截（不匹配一律 `404`）。

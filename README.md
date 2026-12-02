@@ -69,31 +69,31 @@ docker compose -f docker-compose.yml -f examples/enterprise_expense/compose.yml 
 | --- | --- |
 | [backend/agent_runtime/api](backend/agent_runtime/api/) | FastAPI 核心路由、SSE v1 推流、审批恢复与大输出分页接口 |
 | [backend/agent_runtime/framework](backend/agent_runtime/framework/) | 核心契约、上下文预算与裁剪、LangGraph 执行图、Run 状态机、安全契约、工具网关，以及 `SkillProvider` / `RagProvider` 薄适配层 |
-| [backend/agent_runtime/infra](backend/agent_runtime/infra/) | 核心 PostgreSQL 仓储、MinIO 对象存储、OpenAI 兼容 LLM 适配、PLG 观测 |
+| [backend/agent_runtime/infra](backend/agent_runtime/infra/) | 核心 PostgreSQL 仓储（含内置 SQL 迁移 `infra/pg/sql/`）、MinIO 对象存储、OpenAI 兼容 LLM 适配、PLG 观测 |
 | [examples/enterprise_expense](examples/enterprise_expense/) | 独立客户交付包样板，包含业务工具、声明式子 Agent、客户自实现 `ExpenseRagProvider` / `ExpenseSkillProvider`、OA 表定义与独立测试 |
 | [frontend](frontend/) | React + TypeScript 纯对话参考工作台（仅对接核心 HTTP / SSE v1，不含管理后台） |
-| [deploy](deploy/) | PostgreSQL 迁移脚本（`deploy/sql/`）与 Prometheus / Loki / Grafana 运维配置 |
+| [deploy](deploy/) | Prometheus / Loki / Grafana 运维配置 |
 | [docs](docs/) | 后端架构文档、HTTP / SSE v1 接口契约与架构配图 |
 
 常用环境变量（完整模板见 [.env.example](.env.example)）：
 
 | 变量 | 说明 | 默认值 |
 | --- | --- | --- |
-| `DEEPSEEK_API_KEY` | DeepSeek API Key（必填后方可对话；支持页面热配置，仅对当前后端进程生效） | 空（未配置） |
-| `DEEPSEEK_BASE_URL` / `DEEPSEEK_MODEL` | OpenAI 兼容端点与模型名 | `https://api.deepseek.com/v1` / `deepseek-chat` |
+| `DEEPSEEK_API_KEY` | 模型 API Key（支持页面左下角热配置 DeepSeek / OpenAI / Qwen / 兼容网关，仅对当前后端进程生效） | 空（未配置） |
+| `DEEPSEEK_BASE_URL` / `DEEPSEEK_MODEL` | 默认 OpenAI 兼容端点与模型名 | `https://api.deepseek.com/v1` / `deepseek-chat` |
 | `AGENT_EXTENSIONS` | 启动加载的客户插件列表（逗号分隔 `module:Symbol`；纯 SDK 默认空，费用示例为 `enterprise_expense:EnterpriseExpensePlugin`） | 空 |
-| `AGENT_ACCESS_CONTROLLER` | 可拔插权限控制器：`default`（创建者私有会话与审批）\| `noop` \| `rbac` \| `module:Symbol` | `default` |
-| `AGENT_IDENTITY_RESOLVER` | 可拔插身份解析器：`header` \| `default` \| `signed_header`（配合 `AGENT_GATEWAY_HMAC_SECRET`）\| `module:Symbol` | `header` |
+| `AGENT_ACCESS_CONTROLLER` | 可选自定义权限控制器：`default` / `noop`（默认全放行，仅限制创建者本人恢复审批）\| `module:Symbol` | `default` |
+| `AGENT_IDENTITY_RESOLVER` | 可选自定义身份解析器：`default` / `header`（读取可选 `X-User-Id`，默认 `default`）\| `module:Symbol` | `default` |
 | `PG_DSN` / `MINIO_*` | PostgreSQL 连接串与 MinIO 凭证/桶名（Compose 自动注入） | 见 [docker-compose.yml](docker-compose.yml) |
 
-## 安全边界与可拔插 ACL
+## 安全边界与二开鉴权分工
 
-- **单客户独立部署边界**：内核只需要可信的 `user_id`（已移除核心 `tenant_id`）；会话、消息、工作区、工具输出（`ref_id`）、运行记录（`run_id`）、链路轨迹（`trace_id`）及默认审批恢复统一执行创建者归属硬隔离。
-- **职责清晰的权限边界**：SDK 底座只负责 Harness 层点查鉴权（`IdentityResolver` + `AccessController.check()` / `policy_rev()`，控制会话、审批、工具、工件与模型配置）；知识库文档级 / Skill 级权限过滤完全留在客户自己的 `RagProvider` / `SkillProvider` 实现中，不耦合进 SDK，详见 [后端架构 · 安全边界与可拔插 ACL](docs/ARCHITECTURE.md#6-安全边界与可拔插-acl-架构)。
+- **极简会话归属隔离**：SDK 内核不内置任何 RBAC 角色（无 `admin` / `platform_admin` 等预设角色）与网关签名体系，默认使用 `user_id="default"` 开箱即用；传入 `user_id` 时，会话、消息、工作区、工具输出（`ref_id`）、运行记录（`run_id`）、链路轨迹（`trace_id`）及默认审批恢复均按创建者 `user_id` 隔离。
+- **权限完全交由二开客户控制**：客户应用通过前置网关/中间件或实现极薄的 `IdentityResolver` + `AccessController` 协议完成认证与接口/工具/跨人审批授权；知识库文档级与 Skill 级数据权限在客户自己的 `RagProvider` / `SkillProvider` 中根据透传的 `AuthScope` 自行裁决，详见 [后端架构 · 安全边界与可拔插 ACL](docs/ARCHITECTURE.md#6-安全边界与可拔插-acl-架构)。
 
 ## 开发与验证
 
-后端依赖清单见 [requirements.txt](backend/requirements.txt) 与 [pyproject.toml](backend/pyproject.toml)。测试直接运行在真实 **LangGraph + PostgreSQL (pgvector) + MinIO** 上，夹具（[backend/tests/_pg_harness.py](backend/tests/_pg_harness.py)）默认连接独立测试库 `agent_runtime_test` 与测试桶 `agent-artifacts-test`（内置护栏拒绝生产库与系统库，仅允许 `*_test` / `test_*`）。
+后端依赖清单统一由 [pyproject.toml](backend/pyproject.toml) 管理。测试直接运行在真实 **LangGraph + PostgreSQL (pgvector) + MinIO** 上，夹具（[backend/tests/_pg_harness.py](backend/tests/_pg_harness.py)）默认连接独立测试库 `agent_runtime_test` 与测试桶 `agent-artifacts-test`（内置护栏拒绝生产库与系统库，仅允许 `*_test` / `test_*`）。
 
 在后端容器中运行 SDK 回归测试：
 

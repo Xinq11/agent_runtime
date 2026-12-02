@@ -29,7 +29,7 @@ router = APIRouter(tags=["Conversation & Runs"])
 @router.get("/threads", summary="列出当前用户的非空历史会话")
 async def list_threads(req: Request):
     scope = await caller_scope_async(req)
-    threads = await asyncio.to_thread(req.app.state.store.list_threads, scope)
+    threads = await asyncio.to_thread(req.app.state.runtime.store.list_threads, scope)
     return {"threads": threads}
 
 
@@ -39,7 +39,7 @@ async def create_thread(req: Request, body: CreateThreadRequest):
     tid = body.thread_id or uid("th")
     try:
         row = await asyncio.to_thread(
-            req.app.state.store.create_thread, scope, tid, str(body.title or "新对话")[:150]
+            req.app.state.runtime.store.create_thread, scope, tid, str(body.title or "新对话")[:150]
         )
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
@@ -49,7 +49,7 @@ async def create_thread(req: Request, body: CreateThreadRequest):
 @router.get("/threads/{thread_id}/messages", summary="获取会话完整历史消息")
 async def list_messages(thread_id: str, req: Request):
     scope = await caller_scope_async(req)
-    store = req.app.state.store
+    store = req.app.state.runtime.store
     try:
         await asyncio.to_thread(store.own_thread, scope, thread_id)
     except LookupError as exc:
@@ -78,7 +78,7 @@ async def list_messages(thread_id: str, req: Request):
 async def list_feedback(thread_id: str, req: Request):
     scope = await caller_scope_async(req)
     try:
-        items = await asyncio.to_thread(req.app.state.store.list_thread_feedback, scope, thread_id)
+        items = await asyncio.to_thread(req.app.state.runtime.store.list_thread_feedback, scope, thread_id)
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
     return {"thread_id": thread_id, "feedback": items}
@@ -87,9 +87,10 @@ async def list_feedback(thread_id: str, req: Request):
 @router.post("/threads/{thread_id}/feedback", summary="保存或更新助手回复的点赞/点踩反馈")
 async def submit_feedback(thread_id: str, body: MessageFeedbackRequest, req: Request):
     scope = await caller_scope_async(req)
+    runtime = req.app.state.runtime
     try:
         row = await asyncio.to_thread(
-            req.app.state.store.save_message_feedback,
+            runtime.store.save_message_feedback,
             scope,
             thread_id=thread_id,
             trace_id=body.trace_id.strip(),
@@ -100,7 +101,7 @@ async def submit_feedback(thread_id: str, body: MessageFeedbackRequest, req: Req
         )
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
-    obs = getattr(req.app.state, "obs", None)
+    obs = getattr(runtime, "obs", None)
     if obs is not None and hasattr(obs, "log_event"):
         obs.log_event(
             "message_feedback",
@@ -118,7 +119,7 @@ async def cancel_feedback(thread_id: str, trace_id: str, req: Request):
     scope = await caller_scope_async(req)
     try:
         deleted = await asyncio.to_thread(
-            req.app.state.store.delete_message_feedback,
+            req.app.state.runtime.store.delete_message_feedback,
             scope,
             thread_id=thread_id,
             trace_id=trace_id,
@@ -131,11 +132,10 @@ async def cancel_feedback(thread_id: str, trace_id: str, req: Request):
 @router.delete("/threads/{thread_id}", summary="删除历史会话及其消息、轨迹与工作区记录")
 async def delete_thread(thread_id: str, req: Request):
     scope = await caller_scope_async(req)
+    runtime = req.app.state.runtime
     with suppress(RunNotFoundError):
-        await asyncio.to_thread(
-            req.app.state.runtime.run_service.request_abort, scope=scope, thread_id=thread_id
-        )
-    ok = await asyncio.to_thread(req.app.state.store.delete_thread, scope, thread_id)
+        await asyncio.to_thread(runtime.run_service.request_abort, scope=scope, thread_id=thread_id)
+    ok = await asyncio.to_thread(runtime.store.delete_thread, scope, thread_id)
     if not ok:
         raise HTTPException(404, "对话不存在")
     return {"ok": True, "thread_id": thread_id}
@@ -143,7 +143,6 @@ async def delete_thread(thread_id: str, req: Request):
 
 def _public_workspace_file(rec) -> dict:
     return {
-        "path": rec.logical_path,
         "logical_path": rec.logical_path,
         "version": rec.version,
         "size_bytes": rec.size_bytes,
@@ -156,7 +155,7 @@ def _public_workspace_file(rec) -> dict:
 @router.get("/threads/{thread_id}/files", summary="列出当前会话工作区文件（含上传附件与生成报告）")
 async def list_thread_files(thread_id: str, req: Request):
     scope = await caller_scope_async(req)
-    store = req.app.state.store
+    store = req.app.state.runtime.store
     try:
         await asyncio.to_thread(store.own_thread, scope, thread_id)
     except LookupError as exc:
@@ -179,7 +178,8 @@ async def upload_thread_file(thread_id: str, req: Request, file: UploadFile = Fi
         raise HTTPException(exc.status_code, exc.message) from exc
 
     logical_path = normalize_logical_path(f"uploads/{parsed.filename}")
-    store = req.app.state.store
+    runtime = req.app.state.runtime
+    store = runtime.store
     try:
         await asyncio.to_thread(store.create_thread, scope, thread_id, "新对话")
     except LookupError as exc:
@@ -200,7 +200,7 @@ async def upload_thread_file(thread_id: str, req: Request, file: UploadFile = Fi
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
-    obs = getattr(req.app.state, "obs", None)
+    obs = getattr(runtime, "obs", None)
     if obs is not None and hasattr(obs, "log_event"):
         obs.log_event(
             "workspace_file_uploaded",
@@ -216,7 +216,7 @@ async def upload_thread_file(thread_id: str, req: Request, file: UploadFile = Fi
 @router.get("/threads/{thread_id}/files/download", summary="下载当前会话工作区文件（原样安全下载）")
 async def download_thread_file(thread_id: str, req: Request, path: str = Query(..., min_length=1)):
     scope = await caller_scope_async(req)
-    store = req.app.state.store
+    store = req.app.state.runtime.store
     try:
         await asyncio.to_thread(store.own_thread, scope, thread_id)
     except LookupError as exc:

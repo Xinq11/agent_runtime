@@ -222,7 +222,7 @@ export const ContextPanel: React.FC<ContextPanelProps> = ({
           </div>
           <div className="space-y-1.5">
             {state.workspace_files.map((wf) => {
-              const p = wf.logical_path || wf.path || "";
+              const p = wf.logical_path;
               return (
                 <div
                   key={p}

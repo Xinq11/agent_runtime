@@ -13,6 +13,7 @@ from __future__ import annotations
 import inspect
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union, get_args, get_origin, get_type_hints
 
+from agent_runtime.framework.core.config import call_sync_or_async
 from agent_runtime.framework.core.contracts import ExecutionContext, RiskLevel
 from agent_runtime.framework.tools.gateway import ToolSpec
 
@@ -43,7 +44,7 @@ def _python_type_to_json_schema(tp: Any) -> Dict[str, Any]:
 
 def _build_schema_from_callable(
     fn: Callable[..., Any],
-) -> Tuple[Tuple[str, ...], Tuple[str, ...], Dict[str, Any], bool]:
+) -> Tuple[Dict[str, Any], bool]:
     sig = inspect.signature(fn)
     try:
         hints = get_type_hints(fn)
@@ -51,7 +52,6 @@ def _build_schema_from_callable(
         hints = {}
 
     required: List[str] = []
-    allowed: List[str] = []
     properties: Dict[str, Any] = {}
     wants_ctx = False
 
@@ -62,7 +62,6 @@ def _build_schema_from_callable(
         if param_name == "ctx" or ann is ExecutionContext:
             wants_ctx = True
             continue
-        allowed.append(param_name)
         prop_schema = _python_type_to_json_schema(ann if ann is not inspect.Parameter.empty else str)
         if param.default is not inspect.Parameter.empty and param.default is not None:
             prop_schema["default"] = param.default
@@ -76,7 +75,7 @@ def _build_schema_from_callable(
         "required": required,
         "additionalProperties": False,
     }
-    return tuple(required), tuple(allowed), json_schema, wants_ctx
+    return json_schema, wants_ctx
 
 
 def tool(
@@ -92,7 +91,7 @@ def tool(
     """Turn a regular Python function into a `ToolSpec` with automatic JSON Schema."""
 
     def _decorate(func: Callable[..., Any]) -> ToolSpec:
-        req, allowed, schema, wants_ctx = _build_schema_from_callable(func)
+        schema, wants_ctx = _build_schema_from_callable(func)
         tool_name = name or func.__name__
         doc = (description or inspect.getdoc(func) or tool_name).strip().splitlines()[0]
 
@@ -100,16 +99,11 @@ def tool(
             kwargs = dict(args)
             if wants_ctx:
                 kwargs["ctx"] = ctx
-            res = func(**kwargs)
-            if inspect.isawaitable(res):
-                return await res
-            return res
+            return await call_sync_or_async(func, **kwargs)
 
         return ToolSpec(
             name=tool_name,
             description=doc,
-            required_args=req,
-            allowed_args=allowed,
             risk_level=risk_level,
             handler=_adapter,
             timeout_sec=timeout_sec,

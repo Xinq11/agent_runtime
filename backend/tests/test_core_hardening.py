@@ -417,14 +417,14 @@ class TestCoreHardening(unittest.TestCase):
             fake_req = SimpleNamespace(
                 app=SimpleNamespace(
                     state=SimpleNamespace(
-                        model=provider,
                         runtime=SimpleNamespace(
+                            model=provider,
                             access_controller=NoopAccessController(),
-                            default_identity=lambda: AuthScope("u_admin", ("platform_admin",)),
+                            default_identity=lambda: AuthScope("u_admin"),
                         ),
                     )
                 ),
-                headers={"X-User-Id": "u_admin", "X-User-Roles": "platform_admin"},
+                headers={"X-User-Id": "u_admin"},
             )
             pub_qwen = await update_model(
                 fake_req, ModelConfigUpdateRequest(mode="qwen", model="qwen-plus", api_key="sk-qwen")
@@ -515,8 +515,6 @@ class TestCoreHardening(unittest.TestCase):
                 app=SimpleNamespace(
                     state=SimpleNamespace(
                         runtime=runtime,
-                        store=store,
-                        obs=runtime.obs,
                         identity_resolver=AsyncResolver(),
                     )
                 ),
@@ -543,6 +541,20 @@ class TestCoreHardening(unittest.TestCase):
 
             st = await runtime_state(fake_req, thread_id="th_async_1")
             self.assertIn("context_budget", st)
+
+            # Versioned `schema_migrations` makes repeated `bootstrap()` calls safe and fast
+            store.bootstrap()
+            applied_rows = store.rows("SELECT version FROM schema_migrations ORDER BY version")
+            self.assertIn("001_init_pg_schema.sql", [r["version"] for r in applied_rows])
+
+            # `RunService.shutdown()` cancels in-flight tracked tasks cleanly
+            async def _hang():
+                await asyncio.sleep(10)
+
+            t = asyncio.create_task(_hang())
+            runtime.run_service.attach_task("run_shutdown_1", t)
+            await runtime.run_service.shutdown(timeout_sec=1.0)
+            self.assertTrue(t.done())
 
         asyncio.run(_run())
 

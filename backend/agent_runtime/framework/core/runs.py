@@ -85,6 +85,10 @@ class RunService:
     ) -> int:
         """Recover crashed zombie `running` runs whose lease expired (never reaps `paused`)."""
         reaper = getattr(self.store, "reap_stale_runs", None)
+        out_reaper = getattr(self.store, "reap_expired_outputs", None)
+        if out_reaper is not None:
+            with suppress(Exception):
+                out_reaper()
         if reaper is None:
             return 0
         threshold = self._stale_run_timeout_sec if stale_after_sec is None else max(0.0, float(stale_after_sec))
@@ -149,7 +153,6 @@ class RunService:
             trace_id=trace_id,
             request_id=request_id,
             status="running",
-            owner_epoch=1,
         )
         try:
             ok, err = self.store.create_run(rec, request_hash=request_hash)
@@ -271,3 +274,18 @@ class RunService:
             error_detail=error_detail,
         )
         return transition
+
+    async def shutdown(self, *, timeout_sec: float = 2.0) -> None:
+        """Cancel in-flight run tasks and heartbeats on process shutdown."""
+        pending = list(self._tasks.values()) + list(self._heartbeats.values())
+        for ev in self._cancel_flags.values():
+            ev.set()
+        for t in pending:
+            if not t.done():
+                t.cancel()
+        if pending:
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(
+                    asyncio.gather(*pending, return_exceptions=True),
+                    timeout=max(0.1, float(timeout_sec)),
+                )

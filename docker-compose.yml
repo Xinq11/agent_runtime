@@ -9,15 +9,13 @@ services:
     ports: ["127.0.0.1:5432:5432"]
     volumes:
       - pg-data:/var/lib/postgresql/data
-      - ./deploy/sql:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "agent", "-d", "agent_runtime"]
       interval: 3s
       timeout: 3s
       retries: 40
   minio:
-    image: minio/minio:local
-    pull_policy: never
+    image: ${MINIO_IMAGE:-minio/minio:latest}
     command: server /data --console-address ":9001"
     ports: ["127.0.0.1:9000:9000", "127.0.0.1:9001:9001"]
     environment: &minio-env
@@ -25,8 +23,7 @@ services:
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
     volumes: [minio-data:/data]
   minio-init:
-    image: minio/mc:local
-    pull_policy: never
+    image: ${MINIO_MC_IMAGE:-minio/mc:latest}
     depends_on: [minio]
     environment: *minio-env
     entrypoint: ["/bin/sh", "-ec"]
@@ -81,12 +78,7 @@ services:
       DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-chat}
       AGENT_EXTENSIONS: ${AGENT_EXTENSIONS:-}
       AGENT_ACCESS_CONTROLLER: ${AGENT_ACCESS_CONTROLLER:-default}
-      AGENT_IDENTITY_RESOLVER: ${AGENT_IDENTITY_RESOLVER:-header}
-      AGENT_GATEWAY_HMAC_SECRET: ${AGENT_GATEWAY_HMAC_SECRET:-}
-      AGENT_ADMIN_ROLES: ${AGENT_ADMIN_ROLES:-admin}
-      AGENT_PLATFORM_ADMIN_ROLES: ${AGENT_PLATFORM_ADMIN_ROLES:-platform_admin}
-      AGENT_APPROVER_ROLES: ${AGENT_APPROVER_ROLES:-}
-      AGENT_FORBID_SELF_APPROVAL: ${AGENT_FORBID_SELF_APPROVAL:-false}
+      AGENT_IDENTITY_RESOLVER: ${AGENT_IDENTITY_RESOLVER:-default}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health',timeout=4)"]
       interval: 5s

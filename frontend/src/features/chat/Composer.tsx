@@ -48,8 +48,8 @@ export const Composer: React.FC<ComposerProps> = ({
       for (const file of files) {
         const uploaded = await onUploadFile(file);
         setAttachments((prev) => {
-          const path = uploaded.logical_path || uploaded.path || file.name;
-          const filtered = prev.filter((a) => (a.logical_path || a.path) !== path);
+          const path = uploaded.logical_path || file.name;
+          const filtered = prev.filter((a) => a.logical_path !== path);
           return [...filtered, uploaded];
         });
       }
@@ -63,7 +63,7 @@ export const Composer: React.FC<ComposerProps> = ({
   const submit = () => {
     const trimmed = input.trim();
     if ((!trimmed && attachments.length === 0) || loading || uploading) return;
-    const paths = attachments.map((a) => a.logical_path || a.path || "").filter(Boolean);
+    const paths = attachments.map((a) => a.logical_path).filter(Boolean);
     const attachmentNote =
       paths.length > 0 ? `[已上传工作区附件: ${paths.join(", ")}]` : "";
     const finalPrompt = trimmed
@@ -86,7 +86,7 @@ export const Composer: React.FC<ComposerProps> = ({
         {attachments.length > 0 && (
           <div className="flex flex-wrap gap-1.5 px-1.5 pb-2">
             {attachments.map((att) => {
-              const p = att.logical_path || att.path || "";
+              const p = att.logical_path;
               const name = p.split("/").pop() || p;
               return (
                 <span
@@ -107,7 +107,7 @@ export const Composer: React.FC<ComposerProps> = ({
                     type="button"
                     aria-label={`移除附件 ${name}`}
                     onClick={() =>
-                      setAttachments((prev) => prev.filter((x) => (x.logical_path || x.path) !== p))
+                      setAttachments((prev) => prev.filter((x) => x.logical_path !== p))
                     }
                     className="p-0.5 rounded hover:opacity-80"
                     style={{ color: "var(--ink-muted)" }}
@@ -184,7 +184,7 @@ export const Composer: React.FC<ComposerProps> = ({
               </button>
             )}
             <span className="text-[11.5px] font-mono truncate" style={{ color: "var(--ink-muted)" }}>
-              {modelConfig.has_api_key ? modelConfig.model : "未配置 DeepSeek API Key"} ·
+              {modelConfig.has_api_key ? modelConfig.model : "未配置模型 API Key"} ·
               支持表格、图表与文档解析
             </span>
           </div>

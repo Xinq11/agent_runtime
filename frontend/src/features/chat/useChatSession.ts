@@ -9,7 +9,7 @@ import {
   fetchRuntimeState,
   fetchThreadMessages,
   fetchThreads,
-  resumeApproval,
+  streamApprovalResumeSSE,
   streamChatSSE,
   submitMessageFeedback,
   updateModelConfig,
@@ -84,20 +84,28 @@ export function useChatSession() {
     setIsDraftThread(false);
     setLoading(false);
     setSelectedTraceId(null);
-    const msgs = await fetchThreadMessages(threadId);
+    const [msgs, snap] = await Promise.all([
+      fetchThreadMessages(threadId),
+      fetchRuntimeState(threadId, null).catch(() => null),
+    ]);
     if (activeThreadIdRef.current !== threadId) return;
 
-    // Group raw session_messages by user turn so multi-step tool calls render as
-    // ONE unified assistant response with ONE bottom action bar (matching live SSE).
     const rebuilt: ChatTurnItem[] = [];
     let pendingGroup: Array<Record<string, unknown>> = [];
 
     const flushAssistantGroup = (group: Array<Record<string, unknown>>) => {
       if (group.length === 0) return;
-      const toolResultsById = new Map<string, string>();
+      const toolResultsById = new Map<string, { content: string; ok?: boolean }>();
       for (const m of group) {
         if (m.role === "tool" && m.tool_call_id) {
-          toolResultsById.set(String(m.tool_call_id), String(m.content || ""));
+          const meta =
+            m.metadata && typeof m.metadata === "object"
+              ? (m.metadata as Record<string, unknown>)
+              : null;
+          toolResultsById.set(String(m.tool_call_id), {
+            content: String(m.content || ""),
+            ok: typeof meta?.ok === "boolean" ? meta.ok : undefined,
+          });
         }
       }
 
@@ -109,14 +117,17 @@ export function useChatSession() {
           : [];
         for (const tc of calls) {
           const tcId = String(tc.id || uid("tc"));
-          const tcName = String(tc.name || "tool");
-          const rawResult = toolResultsById.get(tcId) || "";
-          const isError =
-            rawResult.includes('"ok": false') || rawResult.startsWith("[cancelled]");
+          const rawName = String(tc.name || "tool");
+          const isSubagent = rawName.startsWith("call_");
+          const normalizedName = isSubagent ? rawName.slice(5) : rawName;
+          const toolEntry = toolResultsById.get(tcId);
+          const rawResult = toolEntry?.content || "";
+          const isError = toolEntry?.ok === false || rawResult.startsWith("[cancelled]");
           activities.push({
             id: `hist_act_${tcId}`,
-            kind: tcName.startsWith("call_") ? "subagent" : "tool",
-            name: tcName,
+            toolCallId: tcId,
+            kind: isSubagent ? "subagent" : "tool",
+            name: normalizedName,
             phase: isError ? "error" : "done",
             args:
               tc.args && typeof tc.args === "object"
@@ -128,19 +139,11 @@ export function useChatSession() {
         }
       }
 
-      const finalMsgs = assistantMsgs.filter((m) => {
-        const calls = Array.isArray(m.tool_calls) ? m.tool_calls : [];
-        return calls.length === 0 && Boolean(String(m.content || "").trim());
-      });
-      const fallbackTexts = assistantMsgs
+      const stepTexts = assistantMsgs
         .map((m) => String(m.content || "").trim())
         .filter(Boolean);
-      const primaryMsg =
-        finalMsgs[finalMsgs.length - 1] || assistantMsgs[assistantMsgs.length - 1];
-      const content =
-        finalMsgs.length > 0
-          ? finalMsgs.map((m) => String(m.content || "").trim()).join("\n\n")
-          : fallbackTexts.join("\n\n");
+      const primaryMsg = assistantMsgs[assistantMsgs.length - 1];
+      const content = stepTexts.join("\n\n");
 
       if (!content && activities.length === 0) return;
 
@@ -196,10 +199,57 @@ export function useChatSession() {
       }
     }
     flushAssistantGroup(pendingGroup);
+
+    // Restore pending high-risk ApprovalCard if the thread is currently paused awaiting approval
+    if (snap && snap.active_run?.status === "paused") {
+      const pausedRunId = snap.active_run.run_id;
+      const pendingTicket = snap.approvals.find(
+        (a) => a.decision === "pending" && (!a.run_id || a.run_id === pausedRunId)
+      );
+      if (pendingTicket) {
+        setActiveRunId(pausedRunId);
+        const lastItem = rebuilt[rebuilt.length - 1];
+        const pausedBlock: ActivityBlock = {
+          id: `paused_${pendingTicket.review_id}`,
+          kind: "tool",
+          name: pendingTicket.tool_name,
+          phase: "paused",
+          args:
+            pendingTicket.summary &&
+            typeof pendingTicket.summary.args === "object" &&
+            pendingTicket.summary.args !== null
+              ? (pendingTicket.summary.args as Record<string, unknown>)
+              : undefined,
+        };
+        if (lastItem && lastItem.role === "assistant") {
+          const acts = [...(lastItem.activities || [])];
+          if (!acts.some((a) => a.name === pendingTicket.tool_name && a.phase === "paused")) {
+            acts.push(pausedBlock);
+          }
+          rebuilt[rebuilt.length - 1] = {
+            ...lastItem,
+            activities: acts,
+            approval: pendingTicket,
+            approvalStatus: "pending",
+            traceId: lastItem.traceId || snap.active_run.trace_id,
+          };
+        } else {
+          rebuilt.push({
+            id: `hist_a_paused_${pendingTicket.review_id}`,
+            role: "assistant",
+            content: "",
+            activities: [pausedBlock],
+            approval: pendingTicket,
+            approvalStatus: "pending",
+            traceId: snap.active_run.trace_id,
+            ts: Date.now() + rebuilt.length,
+          });
+        }
+      }
+    }
+
     setItems(rebuilt);
-    const snap = await fetchRuntimeState(threadId, null);
-    if (activeThreadIdRef.current !== threadId) return;
-    setStateSnap(snap);
+    if (snap) setStateSnap(snap);
   };
 
   const newThread = () => {
@@ -209,6 +259,7 @@ export function useChatSession() {
       setActiveThreadId(nextId);
       setIsDraftThread(true);
       setLoading(false);
+      setActiveRunId(null);
       setItems([]);
       setSelectedTraceId(null);
       setStateSnap(null);
@@ -262,6 +313,7 @@ export function useChatSession() {
     ]);
     setLoading(true);
     let turnTraceId: string | null = null;
+    let pausedOnApproval = false;
 
     try {
       await streamChatSSE({
@@ -276,6 +328,9 @@ export function useChatSession() {
               setSelectedTraceId(data.trace_id);
             }
           }
+          if (event === "approval_required") {
+            pausedOnApproval = true;
+          }
           setItems((prev) => applyStreamEventToItem(prev, asstId, event, data));
         },
       });
@@ -287,7 +342,7 @@ export function useChatSession() {
     } finally {
       if (activeThreadIdRef.current === targetThreadId) {
         setLoading(false);
-        setActiveRunId(null);
+        if (!pausedOnApproval) setActiveRunId(null);
         await refreshAll(targetThreadId, turnTraceId, false);
       } else {
         const ths = await fetchThreads().catch(() => null);
@@ -308,38 +363,74 @@ export function useChatSession() {
     setItems((prev) =>
       prev.map((it) => (it.id === itemId ? { ...it, approvalStatus: "submitting" } : it))
     );
+    setLoading(true);
+    if (ticket.run_id) setActiveRunId(ticket.run_id);
+    let nextInterrupted = false;
+    let failedEvent = false;
+    let resumedTraceId: string | null = selectedTraceId;
+
     try {
-      const res = await resumeApproval({
+      await streamApprovalResumeSSE({
         reviewId: ticket.review_id,
         threadId: ticket.thread_id,
         approved,
+        onEvent: (event, data) => {
+          if (activeThreadIdRef.current !== ticket.thread_id) return;
+          if (typeof data.trace_id === "string" && data.trace_id) {
+            resumedTraceId = data.trace_id;
+            setSelectedTraceId(data.trace_id);
+          }
+          if (event === "approval_required") {
+            nextInterrupted = true;
+          } else if (event === "error") {
+            failedEvent = true;
+          }
+          setItems((prev) => applyStreamEventToItem(prev, itemId, event, data));
+        },
       });
-      setItems((prev) =>
-        prev.map((it) =>
-          it.id === itemId
-            ? { ...it, approvalStatus: approved ? "approved" : "rejected", content: res.final_answer || it.content }
-            : it
-        )
-      );
-      await refreshAll(ticket.thread_id, res.trace_id || selectedTraceId, false);
+      if (activeThreadIdRef.current === ticket.thread_id && !nextInterrupted) {
+        setItems((prev) =>
+          prev.map((it) =>
+            it.id === itemId
+              ? {
+                  ...it,
+                  approvalStatus: failedEvent
+                    ? "pending"
+                    : approved
+                    ? "approved"
+                    : "rejected",
+                }
+              : it
+          )
+        );
+      }
+      await refreshAll(ticket.thread_id, resumedTraceId, false);
     } catch (err) {
-      setItems((prev) =>
-        prev.map((it) =>
-          it.id === itemId
-            ? {
-                ...it,
-                approvalStatus: "pending",
-                content: `审批恢复失败：${err instanceof Error ? err.message : String(err)}`,
-              }
-            : it
-        )
-      );
+      if (activeThreadIdRef.current === ticket.thread_id) {
+        setItems((prev) =>
+          prev.map((it) =>
+            it.id === itemId
+              ? {
+                  ...it,
+                  approvalStatus: "pending",
+                  content: `审批恢复失败：${err instanceof Error ? err.message : String(err)}`,
+                }
+              : it
+          )
+        );
+      }
+    } finally {
+      if (activeThreadIdRef.current === ticket.thread_id) {
+        setLoading(false);
+        if (!nextInterrupted) setActiveRunId(null);
+      }
     }
   };
 
   const saveModelConfig = async (payload: Parameters<typeof updateModelConfig>[0]) => {
     const updated = await updateModelConfig(payload);
     setModelConfig(updated);
+    await refreshAll(activeThreadIdRef.current, selectedTraceId, isDraftThread);
   };
 
   const setFeedback = async (

@@ -9,12 +9,11 @@
 ## 1. 基础约定与身份认证
 
 - **标准前缀**：`/api/v1`（同时保留 `/api` 兼容别名；Prometheus 抓取端点位于 `/metrics`）。
-- **认证与归属隔离 Header**（每个客户独立部署，内核仅需可信 `user_id`；遗留 `X-Tenant-Id` 头将被静默忽略；切勿在未受保护公网直接信任客户端自填头）：
+- **身份隔离 Header**（SDK 不内置角色门槛，不传 Header 时默认归属 `default` 用户；二开客户可通过网关或自定义 `IdentityResolver` 接入自有登录态）：
   | Header | 说明 | 示例 |
   |---|---|---|
-  | `X-User-Id` | 操作人用户 ID（存在此 Header 时按网关头解析身份，否则回退默认身份；所有会话、`run_id`、`trace_id`、`ref_id` 均按此归属鉴权） | `u_alice` |
-  | `X-User-Roles` | 逗号分隔角色列表（配合可拔插 `AccessController` 进行工具/审批鉴权，并透传给客户 `RagProvider` / `SkillProvider`） | `employee,exec` |
-  | `X-Gateway-Signature` | 可选；开启 `AGENT_IDENTITY_RESOLVER=signed_header`（配置 `AGENT_GATEWAY_HMAC_SECRET`）时必传，对 `["v1", user_id, roles]` 验签，缺失或失败返 `401` | `...` |
+  | `X-User-Id` | 可选操作人用户 ID（所有会话、`run_id`、`trace_id`、`ref_id` 均按此归属隔离；缺省为 `default`） | `u_alice` |
+  | `X-User-Roles` | 可选逗号分隔透传标签（SDK 内核不校验角色，仅原样透传给客户自实现的 `RagProvider` / `SkillProvider` / `AccessController`） | `finance,exec` |
 - **标准错误码**：
   - `401`：身份凭证缺失、过期或签名校验失败；
   - `403`：权限不足（如非平台运维修改模型配置、禁止自批或审批角色不符）；
@@ -123,7 +122,8 @@ data: {"schema_version":"1.0","run_id":"run_xxx","seq":1,"type":"meta","timestam
 参考前端为每次发送生成独立的 `request_id`。网络重试复用原 ID，收到 JSON 回执后按 `run_id` 和最后一帧序号续接。事件缓冲缺失时读取该运行的状态、消息或审批单。
 
 ### 3.4 高危审批同意/拒绝并恢复线程
-- `POST /api/v1/approvals/{review_id}/resume`
+- `POST /api/v1/approvals/{review_id}/resume`（同步 JSON 恢复）
+- `POST /api/v1/approvals/{review_id}/resume/sse`（流式 SSE v1 恢复，实时推送恢复执行期间的 `tool_status`、`subagent_status`、`token` 及连续 `approval_required` / `done` 事件）
 - 恢复执行期间收到中止请求会返回 HTTP 409，响应包含 `status: "cancelled"`、原 `run_id` 和 `thread_id`。Python SDK 对应返回的 `status` 同为 `cancelled`。
 - 请求体：
 ```json

@@ -11,7 +11,6 @@ class ToolOutputBlob:
     ref_id: str
     resource_owner: str
     tool_name: str
-    full_text: str
     preview: str
     total_chars: int
     expires_at: float

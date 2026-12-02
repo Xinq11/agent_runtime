@@ -80,25 +80,6 @@ class PgSessionsMixin:
                 (thread_id, user_text, json.dumps({"trace_id": trace_id})),
             )
 
-    def append_message(self, thread_id: str, msg: Message) -> int:
-        with self.transaction() as cur:
-            cur.execute("SELECT 1 FROM agent_threads WHERE thread_id=%s FOR UPDATE", (thread_id,))
-            cur.execute(
-                """INSERT INTO session_messages
-                   (thread_id,role,content,tool_calls,tool_call_id,name,metadata)
-                   VALUES (%s,%s,%s,%s::jsonb,%s,%s,%s::jsonb) RETURNING msg_id""",
-                (
-                    thread_id,
-                    msg.role,
-                    msg.content,
-                    json.dumps([asdict(t) for t in msg.tool_calls]),
-                    msg.tool_call_id,
-                    msg.name,
-                    json.dumps(msg.metadata),
-                ),
-            )
-            return cur.fetchone()[0]
-
     def save_turn_messages(
         self,
         thread_id: str,
@@ -210,6 +191,7 @@ class PgSessionsMixin:
 
     def delete_thread(self, scope: AuthScope, thread_id: str) -> bool:
         """Delete a thread and all dependent messages, traces, spans, runs, approvals, and artifacts."""
+        oss_keys: set[str] = set()
         with self.transaction() as cur:
             cur.execute(
                 "SELECT 1 FROM agent_threads WHERE thread_id=%s AND actor_id=%s FOR UPDATE",
@@ -221,24 +203,29 @@ class PgSessionsMixin:
             cur.execute("SELECT run_id FROM agent_runs WHERE thread_id=%s", (thread_id,))
             checkpoint_keys = [thread_id, *(r[0] for r in cur.fetchall() if r[0])]
 
+            cur.execute("SELECT oss_key FROM tool_outputs WHERE thread_id=%s", (thread_id,))
+            oss_keys.update(r[0] for r in cur.fetchall() if r[0])
+
+            cur.execute(
+                "SELECT oss_key, extracted_oss_key FROM workspace_files WHERE thread_id=%s",
+                (thread_id,),
+            )
+            oss_keys.update(k for row in cur.fetchall() for k in row if k)
+
             cur.execute(
                 "DELETE FROM agent_spans WHERE trace_id IN (SELECT trace_id FROM runtime_traces WHERE thread_id=%s)",
                 (thread_id,),
             )
             cur.execute(
                 """DELETE FROM tool_runs r
-                   WHERE EXISTS (SELECT 1 FROM tool_approvals a WHERE a.op_key=r.op_key AND a.thread_id=%s)
+                   WHERE r.thread_id=%s
+                      OR EXISTS (SELECT 1 FROM tool_approvals a WHERE a.op_key=r.op_key AND a.thread_id=%s)
                       OR EXISTS (SELECT 1 FROM tool_outputs o WHERE o.ref_id=r.result_ref AND o.thread_id=%s)""",
-                (thread_id, thread_id),
+                (thread_id, thread_id, thread_id),
             )
             cur.execute("DELETE FROM tool_outputs WHERE thread_id=%s", (thread_id,))
             cur.execute("DELETE FROM tool_approvals WHERE thread_id=%s", (thread_id,))
             cur.execute("DELETE FROM agent_runs WHERE thread_id=%s", (thread_id,))
-            cur.execute(
-                "SELECT oss_key, extracted_oss_key FROM workspace_files WHERE thread_id=%s",
-                (thread_id,),
-            )
-            ws_keys = {k for row in cur.fetchall() for k in row if k}
             cur.execute("DELETE FROM workspace_files WHERE thread_id=%s", (thread_id,))
             cur.execute("DELETE FROM message_feedback WHERE thread_id=%s", (thread_id,))
             cur.execute("DELETE FROM runtime_traces WHERE thread_id=%s", (thread_id,))
@@ -252,11 +239,12 @@ class PgSessionsMixin:
                 "DELETE FROM agent_threads WHERE thread_id=%s AND actor_id=%s",
                 (thread_id, scope.user_id),
             )
-            oss = getattr(self, "oss", None)
-            if oss is not None and hasattr(oss, "delete_object"):
-                for k in ws_keys:
-                    oss.delete_object(k)
-            return True
+
+        oss = getattr(self, "oss", None)
+        if oss is not None and hasattr(oss, "delete_object"):
+            for k in oss_keys:
+                oss.delete_object(k)
+        return True
 
     def get_thread_state_snapshot(
         self,
@@ -274,9 +262,7 @@ class PgSessionsMixin:
                 raise LookupError("轨迹不存在")
             resolved_tid = trace_tid
         elif resolved_tid:
-            owner = self.rows("SELECT actor_id FROM agent_threads WHERE thread_id=%s", (resolved_tid,))
-            if owner and owner[0]["actor_id"] != scope.user_id:
-                raise LookupError("对话不存在")
+            self.own_thread(scope, resolved_tid)
 
         if not resolved_tid:
             return {
@@ -307,10 +293,12 @@ class PgSessionsMixin:
             args,
         )
         runs = self.rows(
-            """SELECT r.* FROM tool_runs r WHERE actor_id=%s AND EXISTS
-               (SELECT 1 FROM tool_approvals a WHERE a.op_key=r.op_key
-                AND a.thread_id=%s) ORDER BY lease_until DESC LIMIT 50""",
-            args,
+            """SELECT r.* FROM tool_runs r WHERE actor_id=%s
+               AND (r.thread_id=%s OR EXISTS (
+                   SELECT 1 FROM tool_approvals a WHERE a.op_key=r.op_key AND a.thread_id=%s
+               ))
+               ORDER BY lease_until DESC LIMIT 50""",
+            (scope.user_id, resolved_tid, resolved_tid),
         )
         outputs = self.rows(
             """SELECT ref_id,resource_owner,tool_name,total_chars,oss_key,left(preview,200) AS preview

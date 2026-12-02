@@ -21,21 +21,23 @@ class RiskLevel(str, Enum):
 class AuthScope:
     """Caller identity & tool scope carried across execution boundaries.
 
-    Each customer deploys independently; the kernel only requires a trusted `user_id`
-    (plus optional business `roles` and custom `attrs`).
+    The SDK kernel only requires `user_id` (defaulting to `"default"`) for session
+    ownership isolation plus sub-agent tool narrowing (`allowed_tools`, `allow_write`).
+    Business roles and custom attributes (`roles`, `attrs`) are carried opaquely for
+    customer `RagProvider` / `SkillProvider` / `AccessController` / `@tool` implementations.
     `allowed_tools=None` means unrestricted; `allowed_tools=()` means zero tools allowed.
     """
 
-    user_id: str
+    user_id: str = "default"
     roles: Tuple[str, ...] = ()
     allowed_tools: Optional[Tuple[str, ...]] = None
     allow_write: bool = True
-    authenticated: bool = False
     attrs: Tuple[Tuple[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.user_id, str) or not self.user_id.strip():
             raise ValueError("AuthScope.user_id must be a non-empty string")
+        object.__setattr__(self, "user_id", self.user_id.strip())
         object.__setattr__(self, "roles", tuple(self.roles or ()))
         if self.allowed_tools is not None:
             object.__setattr__(self, "allowed_tools", tuple(self.allowed_tools))
@@ -60,7 +62,6 @@ class AuthScope:
             roles=self.roles,
             allowed_tools=intersected,
             allow_write=self.allow_write and allow_write,
-            authenticated=self.authenticated,
             attrs=self.attrs,
         )
 
@@ -109,8 +110,9 @@ class ExecutionContext:
     request_id: str
     run_id: str = ""
     op_key: Optional[str] = None
+    tool_call_id: str = ""
     agent_name: str = "main_agent"
-    model_name: str = "deepseek-chat"
+    model_name: str = ""
     depth: int = 0
     max_depth: int = 1
     parent_span_id: Optional[str] = None
@@ -137,15 +139,16 @@ class ExecutionContext:
     ) -> "ExecutionContext":
         return ExecutionContext(
             trace_id=self.trace_id,
-            thread_id=f"{self.thread_id}:sub:{agent_name}",
+            thread_id=self.thread_id,
             auth_scope=self.auth_scope.narrowed(
                 allowed_tools=allowed_tools,
                 allow_write=False,
             ),
             request_id=self.request_id,
             run_id=self.run_id,
+            tool_call_id=self.tool_call_id,
             agent_name=agent_name,
-            model_name=model_name or self.model_name,
+            model_name=model_name if model_name is not None else self.model_name,
             depth=self.depth + 1,
             max_depth=self.max_depth,
             parent_span_id=parent_span_id,

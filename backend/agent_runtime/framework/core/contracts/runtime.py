@@ -6,6 +6,14 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
 
+class ModelNotConfiguredError(ValueError):
+    """Raised when no LLM API key is configured for the active provider."""
+
+
+class TruncatedToolRequest(ValueError):
+    """Provider explicitly ended a tool batch at its output limit before publishing text."""
+
+
 @dataclass
 class ApprovalTicket:
     review_id: str
@@ -69,7 +77,6 @@ class RunRecord:
     trace_id: str
     request_id: str
     status: str = "running"  # running | paused | completed | cancelled | failed
-    owner_epoch: int = 1
     cancel_requested_at: Optional[float] = None
     error_detail: Optional[str] = None
 

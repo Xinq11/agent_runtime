@@ -4,9 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import importlib
-import inspect
 from typing import Any, Mapping, Optional, Protocol, runtime_checkable
-
+from agent_runtime.framework.core.config import call_sync_or_async
 from agent_runtime.framework.core.contracts import AuthScope
 
 
@@ -64,10 +63,6 @@ class AccessController(Protocol):
     def policy_rev(self, scope: AuthScope) -> int: ...
 
 
-async def _maybe_await(value: Any) -> Any:
-    return await value if inspect.isawaitable(value) else value
-
-
 def import_symbol(spec: str) -> Any:
     """Dynamically load a `module.path:Symbol` implementation."""
     if ":" not in spec:
@@ -80,7 +75,7 @@ def import_symbol(spec: str) -> Any:
 
 async def resolve_identity_async(resolver: IdentityResolver, context: Any) -> AuthScope:
     try:
-        scope = await _maybe_await(resolver.resolve(context))
+        scope = await call_sync_or_async(resolver.resolve, context)
     except AuthenticationError:
         raise
     except Exception as exc:
@@ -98,7 +93,7 @@ async def enforce_check(
 ) -> AccessDecision:
     """Fail-closed point authorization check."""
     try:
-        decision = await _maybe_await(controller.check(scope, action, resource))
+        decision = await call_sync_or_async(controller.check, scope, action, resource)
     except (AuthorizationError, AccessControlError):
         raise
     except Exception as exc:

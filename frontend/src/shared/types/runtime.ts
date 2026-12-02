@@ -1,15 +1,7 @@
-export interface IdentityProfile {
-  userId: string;
-  roles: string[];
-}
-
-export const DEFAULT_IDENTITY: IdentityProfile = {
-  userId: "u_alice",
-  roles: ["employee", "exec"],
-};
+export type ModelMode = "deepseek" | "openai" | "qwen" | "compatible";
 
 export interface ModelConfig {
-  mode: "deepseek";
+  mode: ModelMode;
   model: string;
   base_url: string;
   has_api_key: boolean;
@@ -45,7 +37,7 @@ export interface ActivityBlock {
   toolCallId?: string;
   kind: "subagent" | "tool";
   name: string;
-  phase: "started" | "done" | "error";
+  phase: "started" | "paused" | "done" | "error";
   detail?: string;
   args?: Record<string, unknown>;
   ok?: boolean;
@@ -103,7 +95,6 @@ export interface AppMeta {
 }
 
 export interface WorkspaceFileSummary {
-  path?: string;
   logical_path: string;
   version: number;
   size_bytes: number;
@@ -135,6 +126,12 @@ export interface RuntimeStateSnapshot {
     text: string;
   };
   context_budget?: ContextBudgetSnapshot;
+  active_run?: {
+    run_id: string;
+    thread_id: string;
+    trace_id: string;
+    status: string;
+  } | null;
   approvals: ApprovalTicket[];
   tool_runs: Array<Record<string, unknown>>;
   tool_outputs: Array<{

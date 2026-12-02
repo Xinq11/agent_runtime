@@ -1,16 +1,16 @@
-"""Runtime configuration, async/sync call adapter, and request-scoped SSE context."""
+"""Runtime configuration and async/sync call & span adapters."""
 
 from __future__ import annotations
 
 import asyncio
-from contextvars import ContextVar
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 import inspect
 import os
-from typing import Any
+from typing import Any, AsyncIterator, Dict, Optional
 from uuid import uuid4
 
-from agent_runtime.framework.core.contracts import Message, SSEEvent, ToolCall
+from agent_runtime.framework.core.contracts import Message, SpanRecord, ToolCall
 
 DEFAULT_BASE = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1").rstrip("/")
 DEFAULT_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
@@ -22,8 +22,6 @@ PROVIDER_DEFAULT_BASE_URLS = {
     "qwen": "https://dashscope.aliyuncs.com/compatible-mode/v1",
     "compatible": DEFAULT_BASE,
 }
-
-sse_meta: ContextVar = ContextVar("sse_meta", default=None)
 
 
 def uid(prefix: str) -> str:
@@ -38,11 +36,37 @@ async def call_sync_or_async(fn: Any, *args: Any, **kwargs: Any) -> Any:
     return await val if inspect.isawaitable(val) else val
 
 
-async def publish_sse(event: SSEEvent) -> None:
-    """Publish an SSE event to the active `RunEventStream` if attached to this task."""
-    meta = sse_meta.get()
-    if isinstance(meta, dict) and meta.get("stream") is not None:
-        meta["stream"].publish(event)
+@asynccontextmanager
+async def open_span_async(
+    obs: Any,
+    *,
+    trace_id: str,
+    operation_name: str,
+    parent_span_id: Optional[str] = None,
+    attributes: Optional[Dict[str, Any]] = None,
+) -> AsyncIterator[Optional[SpanRecord]]:
+    """Open `obs.aspan(...)` when available so async nodes never block on PG span writes."""
+    if obs is None:
+        async with nullcontext() as sp:
+            yield sp
+        return
+    aspan = getattr(obs, "aspan", None)
+    if aspan is not None:
+        async with aspan(
+            trace_id=trace_id,
+            operation_name=operation_name,
+            parent_span_id=parent_span_id,
+            attributes=attributes,
+        ) as sp:
+            yield sp
+        return
+    with obs.span(
+        trace_id=trace_id,
+        operation_name=operation_name,
+        parent_span_id=parent_span_id,
+        attributes=attributes,
+    ) as sp:
+        yield sp
 
 
 def unpack_message(data: dict) -> Message:

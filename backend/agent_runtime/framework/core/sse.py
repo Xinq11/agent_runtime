@@ -142,6 +142,14 @@ class RunEventBroker:
         self._prune()
         return self._streams.get(run_id)
 
+    def publish(self, event: SSEEvent) -> None:
+        rid = event.run_id or str(event.data.get("run_id") or "")
+        if not rid:
+            return
+        stream = self._streams.get(rid)
+        if stream is not None:
+            stream.publish(event)
+
     def close(self, run_id: str) -> None:
         stream = self._streams.get(run_id)
         if stream is not None:

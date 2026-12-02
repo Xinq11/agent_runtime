@@ -69,10 +69,6 @@ def create_app(
 
                 app.state.runtime = runtime
                 app.state.identity_resolver = identity_resolver
-                app.state.store = store
-                app.state.obs = obs
-                app.state.model = model
-                app.state.graph = runtime.graph
 
                 obs.log_event(
                     "server_started",
@@ -90,6 +86,7 @@ def create_app(
                     recovery.cancel()
                     with suppress(asyncio.CancelledError):
                         await recovery
+                    await runtime.run_service.shutdown()
                     await runtime.compactor.drain()
                     with suppress(asyncio.TimeoutError):
                         await asyncio.wait_for(obs.queue.join(), 3)
@@ -115,9 +112,11 @@ def create_app(
         response = await call_next(req)
         path = req.url.path
         skip = ("/api/health", "/api/v1/health", "/metrics")
-        if path not in skip and hasattr(app.state, "obs"):
+        runtime = getattr(app.state, "runtime", None)
+        obs = getattr(runtime, "obs", None) if runtime is not None else None
+        if path not in skip and obs is not None:
             dur_ms = max(1, int((time.monotonic() - t0) * 1000))
-            app.state.obs.log_event(
+            obs.log_event(
                 "http_request",
                 "http",
                 req.query_params.get("thread_id", "-"),

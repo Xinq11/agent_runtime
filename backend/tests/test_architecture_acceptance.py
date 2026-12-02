@@ -36,7 +36,6 @@ from agent_runtime import (
     NoopAccessController,
     RagHit,
     RagResult,
-    RbacAccessController,
     RiskLevel,
     SkillMeta,
     SubAgentProfile,
@@ -66,10 +65,6 @@ class _QuietObs(ObservabilityHub):
 def _http_client(runtime: AgentRuntimeApp) -> TestClient:
     app = FastAPI()
     app.state.runtime = runtime
-    app.state.store = runtime.store
-    app.state.obs = runtime.obs
-    app.state.model = runtime.model
-    app.state.graph = runtime.graph
     v1 = APIRouter()
     for sub in (system.router, threads.router, chat_stream.router, approvals.router, state.router):
         v1.include_router(sub)
@@ -264,7 +259,7 @@ class TestArchitectureAcceptance(unittest.TestCase):
                 return Message("assistant", "done")
 
         for mode_name, ac in (
-            ("default", RbacAccessController(admin_roles=None)),
+            ("default", None),
             ("noop", NoopAccessController()),
         ):
             reset_test_db()
@@ -450,6 +445,45 @@ class TestArchitectureAcceptance(unittest.TestCase):
             self.assertEqual(calls, 1)
 
         asyncio.run(_run())
+
+    def test_06_unidirectional_layer_imports_enforced_by_ast(self):
+        """Enforce `api -> framework <- infra` unidirectional dependency rule via AST inspection."""
+        import ast
+
+        pkg_root = Path(__file__).resolve().parent.parent / "agent_runtime"
+        violations: List[str] = []
+
+        def _imported_modules(node: ast.AST) -> List[str]:
+            if isinstance(node, ast.ImportFrom) and node.module:
+                return [node.module]
+            if isinstance(node, ast.Import):
+                return [alias.name for alias in node.names]
+            return []
+
+        for py_file in sorted(pkg_root.rglob("*.py")):
+            rel = py_file.relative_to(pkg_root).as_posix()
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=rel)
+
+            if rel.startswith("framework/"):
+                is_composition_facade = rel == "framework/agent/app.py"
+                for top_node in tree.body:
+                    for mod in _imported_modules(top_node):
+                        if mod.startswith(("agent_runtime.api", "agent_runtime.infra")):
+                            violations.append(f"{rel}:{top_node.lineno} top-level -> {mod}")
+                for node in ast.walk(tree):
+                    for mod in _imported_modules(node):
+                        if mod.startswith("agent_runtime.api"):
+                            violations.append(f"{rel}:{getattr(node, 'lineno', 0)} -> {mod}")
+                        elif mod.startswith("agent_runtime.infra") and not is_composition_facade:
+                            violations.append(f"{rel}:{getattr(node, 'lineno', 0)} -> {mod}")
+
+            elif rel.startswith("infra/"):
+                for node in ast.walk(tree):
+                    for mod in _imported_modules(node):
+                        if mod.startswith("agent_runtime.api"):
+                            violations.append(f"{rel}:{getattr(node, 'lineno', 0)} -> {mod}")
+
+        self.assertEqual(violations, [], f"Layer dependency violations detected: {violations}")
 
 
 if __name__ == "__main__":

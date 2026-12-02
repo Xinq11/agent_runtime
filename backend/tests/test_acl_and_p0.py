@@ -19,7 +19,7 @@ from agent_runtime import (
     ExecutionContext,
     HeaderIdentityResolver,
     Message,
-    RbacAccessController,
+    NoopAccessController,
     RiskLevel,
     ToolCall,
     tool,
@@ -54,10 +54,6 @@ class BrokenAccessController:
 def _make_http_app(runtime: AgentRuntimeApp, *, resolver=None) -> FastAPI:
     app = FastAPI()
     app.state.runtime = runtime
-    app.state.store = runtime.store
-    app.state.obs = runtime.obs
-    app.state.model = runtime.model
-    app.state.graph = runtime.graph
     if resolver is not None:
         app.state.identity_resolver = resolver
     v1 = APIRouter()
@@ -111,36 +107,65 @@ class TestPluggableAclAndP0Fixes(unittest.TestCase):
     def test_p0_http_model_config_and_state_gating(self):
         store = get_test_store()
         obs = _TestTelemetry(store)
-        rbac = RbacAccessController(admin_roles=("admin",))
         model = EchoTestModel()
-        model.config = ModelSettings(api_key="sk-test", mode="deepseek")
-        runtime = AgentRuntimeApp(model=model, store=store, obs=obs, access_controller=rbac)
+        model.config = ModelSettings(api_key="sk-test", mode="deepseek", model="deepseek-chat")
 
-        emp_headers = {"X-User-Id": "u_emp", "X-User-Roles": "employee"}
-        admin_headers = {"X-User-Id": "u_admin", "X-User-Roles": "admin"}
-        plat_headers = {"X-User-Id": "u_plat", "X-User-Roles": "platform_admin"}
-        client = TestClient(_make_http_app(runtime))
-
-        self.assertEqual(
-            client.post("/api/v1/config/model", headers=emp_headers, json={"mode": "deepseek"}).status_code, 403
+        # 1. Default SDK mode: zero role barrier on `/config/model` AND hot-updates ContextBudget
+        default_runtime = AgentRuntimeApp(model=model, store=store, obs=obs)
+        self.assertEqual(default_runtime.budget.max_window_tokens, 65536)
+        default_client = TestClient(_make_http_app(default_runtime))
+        r_qwen = default_client.post(
+            "/api/v1/config/model",
+            json={"mode": "qwen", "model": "qwen-max", "api_key": "sk-qwen"},
         )
+        self.assertEqual(r_qwen.status_code, 200, r_qwen.text)
+        self.assertEqual(default_runtime.budget.max_window_tokens, 32768)
+        self.assertEqual(default_runtime.compactor.budget.max_window_tokens, 32768)
+
+        r_gpt = default_client.post(
+            "/api/v1/config/model",
+            json={"mode": "openai", "model": "gpt-4o", "api_key": "sk-openai"},
+        )
+        self.assertEqual(r_gpt.status_code, 200, r_gpt.text)
+        self.assertEqual(default_runtime.budget.max_window_tokens, 128000)
+
         self.assertEqual(
-            client.post("/api/v1/config/model", headers=admin_headers, json={"mode": "deepseek"}).status_code, 403
+            default_client.post("/api/v1/config/model", json={"mode": "mock"}).status_code,
+            422,
+        )
+
+        # 2. Customer-supplied custom `AccessController` can still gate `system:update_model`
+        class CustomerModelGateController(NoopAccessController):
+            def check(self, scope, action, resource):
+                if action == "system:update_model" and "ops_admin" not in scope.roles:
+                    return AccessDecision(False, "customer_ops_required", code="forbidden")
+                return super().check(scope, action, resource)
+
+        gated_runtime = AgentRuntimeApp(
+            model=model, store=store, obs=obs, access_controller=CustomerModelGateController()
+        )
+        client = TestClient(_make_http_app(gated_runtime))
+        emp_headers = {"X-User-Id": "u_emp", "X-User-Roles": "employee"}
+        ops_headers = {"X-User-Id": "u_ops", "X-User-Roles": "ops_admin"}
+        self.assertEqual(
+            client.post("/api/v1/config/model", headers=emp_headers, json={"mode": "deepseek"}).status_code,
+            403,
         )
         self.assertEqual(
             client.post(
-                "/api/v1/config/model", headers=plat_headers, json={"mode": "deepseek", "model": "deepseek-chat"}
+                "/api/v1/config/model",
+                headers=ops_headers,
+                json={"mode": "deepseek", "model": "deepseek-chat", "api_key": "sk-ds"},
             ).status_code,
             200,
-        )
-        self.assertEqual(
-            client.post("/api/v1/config/model", headers=plat_headers, json={"mode": "mock"}).status_code,
-            422,
         )
 
         r_state = client.get("/api/v1/state", headers=emp_headers)
         self.assertEqual(r_state.status_code, 200)
         self.assertNotIn("knowledge_chunks", r_state.json())
+        self.assertEqual(
+            client.get("/api/v1/state?thread_id=th_missing_404", headers=emp_headers).status_code, 404
+        )
 
         unconfigured = OpenAICompatibleProvider(None, obs, settings=ModelSettings(api_key=""))
         with self.assertRaises(ModelNotConfiguredError):
@@ -148,11 +173,11 @@ class TestPluggableAclAndP0Fixes(unittest.TestCase):
                 unconfigured.generate(
                     messages=[Message("user", "ping")],
                     tool_specs=[],
-                    ctx=ExecutionContext(uid("tr"), uid("th"), AuthScope("u_admin", ("admin",)), uid("req")),
+                    ctx=ExecutionContext(uid("tr"), uid("th"), AuthScope("u_admin"), uid("req")),
                 )
             )
 
-    def test_p0_hmac_gateway_headers_cross_user_approval_and_server_approver_id(self):
+    def test_p0_custom_resolver_cross_user_approval_and_server_approver_id(self):
         store = get_test_store()
         obs = ObservabilityHub(store)
         writes = []
@@ -172,37 +197,48 @@ class TestPluggableAclAndP0Fixes(unittest.TestCase):
                     return Message("assistant", "", [ToolCall("tc_pay", "submit_payout", {"amount": 900})])
                 return Message("assistant", "已发放 900 元")
 
-        rbac = RbacAccessController(
-            admin_roles=("admin",),
-            approver_roles=("manager",),
-            forbid_self_approval=True,
-        )
+        class CustomerGatewayResolver:
+            def resolve(self, context):
+                headers = getattr(context, "headers", context) or {}
+                if headers.get("X-Gateway-Token") != "trusted-token":
+                    raise AuthenticationError("missing_gateway_token")
+                uid_val = str(headers.get("X-User-Id") or "").strip()
+                roles = tuple(r.strip() for r in str(headers.get("X-User-Roles") or "").split(",") if r.strip())
+                return AuthScope(user_id=uid_val, roles=roles)
+
+        class CustomerApprovalPolicy(NoopAccessController):
+            def check(self, scope, action, resource):
+                if action == "approval:decide":
+                    if resource.owner_id == scope.user_id:
+                        return AccessDecision(False, "self_approval_forbidden")
+                    if "manager" not in scope.roles:
+                        return AccessDecision(False, "manager_required")
+                    return AccessDecision(True)
+                return super().check(scope, action, resource)
+
         runtime = AgentRuntimeApp(
             model=OneShotModel(),
             store=store,
             obs=obs,
             tools=[submit_payout],
-            access_controller=rbac,
+            access_controller=CustomerApprovalPolicy(),
         )
-        secret = "unit-test-gateway-secret"
-        resolver = HeaderIdentityResolver(hmac_secret=secret)
-        client = TestClient(_make_http_app(runtime, resolver=resolver))
+        client = TestClient(_make_http_app(runtime, resolver=CustomerGatewayResolver()))
 
         self.assertEqual(
-            client.get(
-                "/api/v1/meta",
-                headers={"X-User-Id": "u_alice", "X-User-Roles": "employee"},
-            ).status_code,
+            client.get("/api/v1/meta", headers={"X-User-Id": "u_alice"}).status_code,
             401,
         )
 
-        emp_scope = AuthScope("u_alice", ("employee",), authenticated=True)
+        emp_scope = AuthScope("u_alice", ("employee",))
         paused = asyncio.run(runtime.run_turn("发放 900 元", thread_id="th_pay", scope=emp_scope))
         review_id = paused["__interrupt__"][0]["review_id"]
 
-        alice_hdr = HeaderIdentityResolver.sign_headers(
-            secret=secret, user_id="u_alice", roles=("employee", "manager")
-        )
+        alice_hdr = {
+            "X-Gateway-Token": "trusted-token",
+            "X-User-Id": "u_alice",
+            "X-User-Roles": "employee,manager",
+        }
         r_self = client.post(
             f"/api/v1/approvals/{review_id}/resume",
             headers=alice_hdr,
@@ -211,9 +247,11 @@ class TestPluggableAclAndP0Fixes(unittest.TestCase):
         self.assertEqual(r_self.status_code, 403)
         self.assertEqual(writes, [])
 
-        boss_hdr = HeaderIdentityResolver.sign_headers(
-            secret=secret, user_id="u_boss", roles=("manager",)
-        )
+        boss_hdr = {
+            "X-Gateway-Token": "trusted-token",
+            "X-User-Id": "u_boss",
+            "X-User-Roles": "manager",
+        }
         r_ok = client.post(
             f"/api/v1/approvals/{review_id}/resume",
             headers=boss_hdr,
@@ -247,15 +285,19 @@ class TestPluggableAclAndP0Fixes(unittest.TestCase):
                         return Message("assistant", "", [ToolCall("tc_w", "wire_transfer", {"amount": 500})])
                     return Message("assistant", "done")
 
-            rbac = RbacAccessController(admin_roles=("admin",))
+            class VersionedController(NoopAccessController):
+                def bump(self) -> None:
+                    self._policy_rev += 1
+
+            ac = VersionedController()
             app = AgentRuntimeApp(
-                model=WireModel(), store=store, obs=obs, tools=[wire_transfer], access_controller=rbac
+                model=WireModel(), store=store, obs=obs, tools=[wire_transfer], access_controller=ac
             )
-            scope = AuthScope("u_alice", ("employee",))
+            scope = AuthScope("u_alice")
             paused = await app.run_turn("转账", thread_id="th_rev", scope=scope)
             review_id = paused["__interrupt__"][0]["review_id"]
 
-            rbac.bump_policy_rev()
+            ac.bump()
             res = await app.resume_approval(
                 thread_id="th_rev",
                 decision=ApprovalDecision(review_id=review_id, approved=True, approver_id="u_alice"),
@@ -287,7 +329,7 @@ class TestPluggableAclAndP0Fixes(unittest.TestCase):
         async def _run():
             store = get_test_store()
             app = AgentRuntimeApp(model=EchoTestModel(), store=store)
-            scope = AuthScope("u_alice", ("employee",))
+            scope = AuthScope("u_alice")
 
             with patch.object(store, "record_turn_start", side_effect=RuntimeError("db_write_blip")):
                 with self.assertRaises(RuntimeError):
@@ -299,23 +341,17 @@ class TestPluggableAclAndP0Fixes(unittest.TestCase):
 
         asyncio.run(_run())
 
-    def test_p0_signature_boundaries_sdk_approver_and_artifact_gate(self):
+    def test_p0_header_validation_sdk_approver_and_artifact_gate(self):
         async def _run():
             store = get_test_store()
-            emp = AuthScope("u_emp", ("employee",))
+            emp = AuthScope("u_emp")
 
-            secret = "strict-hmac-secret"
-            resolver = HeaderIdentityResolver(hmac_secret=secret)
-            hdr1 = HeaderIdentityResolver.sign_headers(
-                secret=secret, user_id="u_alice", roles=("employee",)
-            )
-            tampered = {**hdr1, "X-User-Id": "u_bob"}
+            resolver = HeaderIdentityResolver()
+            self.assertEqual(resolver.resolve({}).user_id, "default")
             with self.assertRaises(AuthenticationError):
-                resolver.resolve(tampered)
+                resolver.resolve({"X-User-Id": "   "})
             with self.assertRaises(AuthenticationError):
-                HeaderIdentityResolver.sign_headers(secret=secret, user_id="u1", roles=("a,b",))
-            with self.assertRaises(AuthenticationError):
-                HeaderIdentityResolver.sign_headers(secret=secret, user_id="u1\n", roles=("employee",))
+                resolver.resolve({"X-User-Id": "u1\n"})
 
             @tool(risk_level=RiskLevel.HIGH_RISK)
             async def approve_me(x: int) -> str:
@@ -331,13 +367,15 @@ class TestPluggableAclAndP0Fixes(unittest.TestCase):
                         return Message("assistant", "", [ToolCall("tc_a1", "approve_me", {"x": 1})])
                     return Message("assistant", "done")
 
-            class DenyArtifactController(RbacAccessController):
+            class CustomArtifactAndManagerController(NoopAccessController):
                 def check(self, scope, action, resource):
                     if action == "artifact:read":
                         return AccessDecision(False, "artifact_blocked")
+                    if action == "approval:decide" and "manager" in scope.roles:
+                        return AccessDecision(True)
                     return super().check(scope, action, resource)
 
-            ac = DenyArtifactController(admin_roles=("admin",), approver_roles=("manager",))
+            ac = CustomArtifactAndManagerController()
             app = AgentRuntimeApp(model=OnceModel(), store=store, tools=[approve_me], access_controller=ac)
             paused = await app.run_turn("approve", thread_id="th_sdk_app", scope=emp)
             rid = paused["__interrupt__"][0]["review_id"]
@@ -516,7 +554,7 @@ class TestPluggableAclAndP0Fixes(unittest.TestCase):
         )
         self.assertEqual(r_docx.status_code, 200, r_docx.text)
         f_docx = r_docx.json()["file"]
-        self.assertEqual(f_docx["path"], "uploads/预算说明 (1).docx")
+        self.assertEqual(f_docx["logical_path"], "uploads/预算说明 (1).docx")
         self.assertGreater(f_docx["extracted_chars"], 10)
 
         xlsx_buf = io.BytesIO()

@@ -7,117 +7,30 @@ from contextlib import asynccontextmanager
 import json
 import logging
 import os
-import re
 import time
 from typing import Any, Optional, Sequence
 
 import httpx
 
 from agent_runtime.framework.core.config import ModelSettings
-from agent_runtime.framework.core.contracts import ExecutionContext, Message, ToolCall
+from agent_runtime.framework.core.contracts import (
+    ExecutionContext,
+    Message,
+    ModelNotConfiguredError,
+    ToolCall,
+    TruncatedToolRequest,
+)
+from agent_runtime.framework.core.model_step import (
+    DsmlStreamGuard,
+    strip_dsml_markup,
+    wire_message,
+    wire_spec,
+)
 
 log = logging.getLogger("agent-runtime.llm")
 
 _RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 _MAX_RETRY_AFTER_SEC = 10.0
-
-_DSML_MARKER_RE = re.compile(r"<\s*[｜|]\s*DSML\s*[｜|]", re.IGNORECASE)
-_DSML_PARTIAL_TAIL_RE = re.compile(
-    r"<(?:\s*(?:[｜|](?:\s*(?:D(?:S(?:M(?:L(?:\s*[｜|]?)?)?)?)?)?)?)?)?$",
-    re.IGNORECASE,
-)
-
-
-def strip_dsml_markup(text: str) -> str:
-    """Strip any leaked DeepSeek internal DSML tool-call markup from assistant text."""
-    if not text:
-        return ""
-    m = _DSML_MARKER_RE.search(text)
-    if not m:
-        return text
-    return text[: m.start()].rstrip()
-
-
-class DsmlStreamGuard:
-    """Zero-latency streaming filter that halts emission if `<｜DSML｜` / `<|DSML|` appears."""
-
-    def __init__(self) -> None:
-        self._buf = ""
-        self.triggered = False
-
-    def feed(self, chunk: str) -> str:
-        if self.triggered or not chunk:
-            return ""
-        self._buf += chunk
-        m = _DSML_MARKER_RE.search(self._buf)
-        if m:
-            safe = self._buf[: m.start()]
-            self._buf = ""
-            self.triggered = True
-            return safe
-        tail = _DSML_PARTIAL_TAIL_RE.search(self._buf)
-        if tail:
-            emit = self._buf[: tail.start()]
-            self._buf = self._buf[tail.start() :]
-            return emit
-        emit = self._buf
-        self._buf = ""
-        return emit
-
-    def flush(self) -> str:
-        if self.triggered or not self._buf:
-            self._buf = ""
-            return ""
-        emit = self._buf
-        self._buf = ""
-        return emit
-
-
-class ModelNotConfiguredError(ValueError):
-    """Raised when no LLM API key is configured for the active provider."""
-
-
-class TruncatedToolRequest(ValueError):
-    """Provider explicitly ended a tool batch at its output limit before publishing text."""
-
-
-def wire_message(m: Message) -> dict:
-    value: dict = {"role": m.role, "content": m.content}
-    if m.tool_calls:
-        value["tool_calls"] = [
-            {
-                "id": c.id,
-                "type": "function",
-                "function": {"name": c.name, "arguments": json.dumps(c.args, ensure_ascii=False)},
-            }
-            for c in m.tool_calls
-        ]
-        if m.metadata.get("reasoning_content"):
-            value["reasoning_content"] = m.metadata["reasoning_content"]
-    if m.role == "tool":
-        value["tool_call_id"] = m.tool_call_id
-    return value
-
-
-def wire_spec(spec: Any) -> dict:
-    """Serialize ToolSpec using its explicit JSON Schema (falling back to allowed_args)."""
-    schema = getattr(spec, "parameters_schema", None)
-    if not schema:
-        fallback_types = {"amount": "number", "offset": "integer", "limit": "integer", "verbose": "boolean"}
-        schema = {
-            "type": "object",
-            "properties": {arg: {"type": fallback_types.get(arg, "string")} for arg in spec.allowed_args},
-            "required": list(spec.required_args),
-            "additionalProperties": False,
-        }
-    return {
-        "type": "function",
-        "function": {
-            "name": spec.name,
-            "description": spec.description,
-            "parameters": schema,
-        },
-    }
 
 
 class OpenAICompatibleProvider:
@@ -207,8 +120,9 @@ class OpenAICompatibleProvider:
             )
 
         mode = cfg.effective
+        effective_model = ctx.model_name or cfg.model
         payload: dict = {
-            "model": cfg.model,
+            "model": effective_model,
             "messages": [wire_message(m) for m in messages],
             "stream": True,
             "stream_options": {"include_usage": True},
@@ -327,7 +241,14 @@ class OpenAICompatibleProvider:
                 raise TruncatedToolRequest("incomplete model response: tool calls exceeded output limit")
             if finish_reason not in ("stop", "tool_calls"):
                 raise ValueError("incomplete model response")
-            calls = [ToolCall(c["id"], c["name"], json.loads(c["args"] or "{}")) for _, c in sorted(fragments.items())]
+            calls = []
+            for _, c in sorted(fragments.items()):
+                raw_args = c["args"] or "{}"
+                try:
+                    parsed_args = json.loads(raw_args)
+                except json.JSONDecodeError as exc:
+                    parsed_args = {"__invalid_json__": raw_args[:500], "__json_error__": exc.msg}
+                calls.append(ToolCall(c["id"], c["name"], parsed_args))
             final_text = "".join(content).rstrip() if dsml_guard.triggered else "".join(content)
             return Message(
                 "assistant",

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from agent_runtime.framework.core.security.identity import (
     HeaderIdentityResolver,
-    StaticIdentityResolver,
     load_identity_resolver,
 )
 from agent_runtime.framework.core.security.models import (
@@ -17,11 +16,11 @@ from agent_runtime.framework.core.security.models import (
     ResourceRef,
     enforce_check,
     get_policy_rev,
+    import_symbol,
     resolve_identity_async,
 )
 from agent_runtime.framework.core.security.rbac import (
     NoopAccessController,
-    RbacAccessController,
     load_access_controller,
 )
 
@@ -34,11 +33,10 @@ __all__ = [
     "HeaderIdentityResolver",
     "IdentityResolver",
     "NoopAccessController",
-    "RbacAccessController",
     "ResourceRef",
-    "StaticIdentityResolver",
     "enforce_check",
     "get_policy_rev",
+    "import_symbol",
     "load_access_controller",
     "load_identity_resolver",
     "resolve_identity_async",

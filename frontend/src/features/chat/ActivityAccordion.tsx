@@ -5,7 +5,7 @@ import { ActivityBlock } from "../../shared/types/runtime";
 export const ActivityAccordion: React.FC<{ block: ActivityBlock }> = ({ block }) => {
   const [open, setOpen] = useState(false);
   const dotColor =
-    block.phase === "started"
+    block.phase === "started" || block.phase === "paused"
       ? "var(--warn)"
       : block.ok === false || block.phase === "error"
       ? "var(--danger)"
@@ -54,7 +54,13 @@ export const ActivityAccordion: React.FC<{ block: ActivityBlock }> = ({ block })
             </span>
           )}
           <span className="font-mono text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
-            {block.phase === "started" ? "running" : block.ok === false ? "failed" : "done"}
+            {block.phase === "started"
+              ? "running"
+              : block.phase === "paused"
+              ? "paused"
+              : block.ok === false || block.phase === "error"
+              ? "failed"
+              : "done"}
           </span>
         </div>
       </button>

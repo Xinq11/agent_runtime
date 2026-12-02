@@ -30,7 +30,7 @@ _EXPENSE_DOCS: Tuple[Dict[str, object], ...] = (
         "section": "住宿标准与超标审批红线",
         "url": "kb://travel_2026",
         "content": "一线城市差旅住宿标准上限 650 元/晚；季度部门累计超标超过 10% 必须发起专项审批。",
-        "roles": frozenset({"employee", "finance", "exec"}),
+        "roles": frozenset(),
         "keywords": ("差旅", "住宿", "报销", "超标", "审批", "650", "制度"),
     },
     {
@@ -91,7 +91,7 @@ class ExpenseSkillProvider:
                     description="差旅超标分析、制度核验、ECharts 图表输出与工作区报告归档 SOP。",
                     tags=("finance", "report", "sop"),
                 ),
-                "roles": frozenset({"employee", "finance", "exec"}),
+                "roles": frozenset(),
                 "body": DEFAULT_EXPENSE_SKILL_MD,
                 "resources": {},
             }

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Optional, Sequence
+from collections import OrderedDict
+from typing import Any, Optional, Sequence, Tuple
 
 from agent_runtime.framework.core.config import call_sync_or_async
 from agent_runtime.framework.core.contracts import ExecutionContext, RiskLevel
+from agent_runtime.framework.core.model_step import can_list_tool
 from agent_runtime.framework.core.protocols import AgentMiddleware, RagHit, RagProvider, RagResult
 from agent_runtime.framework.tools.registry import ToolRegistry, ToolSpec
 
@@ -32,21 +34,48 @@ class RagAutoInjectMiddleware(AgentMiddleware):
 
     name = "rag_auto_inject"
 
-    def __init__(self, provider: RagProvider, *, top_k: int = 3) -> None:
+    def __init__(
+        self,
+        provider: RagProvider,
+        *,
+        access_controller: Optional[Any] = None,
+        top_k: int = 3,
+    ) -> None:
         self._provider = provider
+        self._access_controller = access_controller
         self._top_k = top_k
+        self._turn_cache: "OrderedDict[Tuple[str, Any, str], Optional[str]]" = OrderedDict()
 
     async def extra_context(self, latest_user_text: str, ctx: ExecutionContext) -> Optional[str]:
         query = (latest_user_text or "").strip()
         if not query:
             return None
+
+        allowed = ctx.auth_scope.allowed_tools
+        if allowed is not None and "search_knowledge" not in allowed:
+            return None
+        if not await can_list_tool(self._access_controller, ctx.auth_scope, "search_knowledge"):
+            return None
+
+        cache_key = (ctx.trace_id, ctx.auth_scope, query)
+        if ctx.trace_id and cache_key in self._turn_cache:
+            self._turn_cache.move_to_end(cache_key)
+            return self._turn_cache[cache_key]
+
         res = await _call_retrieve(
             self._provider, scope=ctx.auth_scope, query=query, top_k=self._top_k, ctx=ctx
         )
         if res.status != "ok" or (not res.hits and not res.formatted_context):
+            if ctx.trace_id:
+                self._turn_cache[cache_key] = None
             return None
         grounded = res.formatted_context or format_rag_hits(res.hits)
-        return f"[知识库参考资料 - 仅在引用时标注来源编号]\n{grounded}"
+        rendered = f"[知识库参考资料 - 仅在引用时标注来源编号]\n{grounded}"
+        if ctx.trace_id:
+            self._turn_cache[cache_key] = rendered
+            while len(self._turn_cache) > 64:
+                self._turn_cache.popitem(last=False)
+        return rendered
 
 
 def register_rag_tool(
@@ -76,8 +105,6 @@ def register_rag_tool(
         ToolSpec(
             name="search_knowledge",
             description="检索业务知识库文档并返回带编号出处的参考依据。",
-            required_args=("query",),
-            allowed_args=("query",),
             risk_level=RiskLevel.READ,
             handler=_search_knowledge,
             parameters_schema={

@@ -1,7 +1,8 @@
 import {
   AppMeta,
-  DEFAULT_IDENTITY,
+  ApprovalTicket,
   ModelConfig,
+  ModelMode,
   RuntimeStateSnapshot,
   ThreadSummary,
   WorkspaceFileSummary,
@@ -10,10 +11,7 @@ import {
 const API_BASE = "/api/v1";
 
 function identityHeaders(): Record<string, string> {
-  return {
-    "X-User-Id": DEFAULT_IDENTITY.userId,
-    "X-User-Roles": DEFAULT_IDENTITY.roles.join(","),
-  };
+  return {};
 }
 
 function defaultHeaders(): Record<string, string> {
@@ -24,7 +22,7 @@ function defaultHeaders(): Record<string, string> {
 }
 
 export async function fetchModelConfig(): Promise<ModelConfig> {
-  const res = await fetch(`${API_BASE}/config/model`);
+  const res = await fetch(`${API_BASE}/config/model`, { headers: identityHeaders() });
   if (!res.ok) throw new Error("无法获取模型配置");
   return res.json();
 }
@@ -39,16 +37,23 @@ export async function updateModelConfig(payload: {
   api_key?: string;
   base_url?: string;
   model?: string;
-  mode?: "deepseek";
+  mode?: ModelMode;
 }): Promise<ModelConfig> {
   const res = await fetch(`${API_BASE}/config/model`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: defaultHeaders(),
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    const text = await res.text();
-    throw new Error(text || "更新模型配置失败");
+    let msg = "更新模型配置失败";
+    try {
+      const data = await res.json();
+      if (data?.detail) msg = String(data.detail);
+    } catch {
+      const text = await res.text().catch(() => "");
+      if (text) msg = text;
+    }
+    throw new Error(msg);
   }
   return res.json();
 }
@@ -212,16 +217,20 @@ export async function resumeApproval(payload: {
   reviewId: string;
   threadId: string;
   approved: boolean;
-  approverId?: string;
   reason?: string;
-}): Promise<{ status: string; final_answer: string; trace_id?: string }> {
+}): Promise<{
+  status: string;
+  final_answer: string;
+  trace_id?: string;
+  run_id?: string;
+  interrupts?: ApprovalTicket[];
+}> {
   const res = await fetch(`${API_BASE}/approvals/${encodeURIComponent(payload.reviewId)}/resume`, {
     method: "POST",
     headers: defaultHeaders(),
     body: JSON.stringify({
       thread_id: payload.threadId,
       approved: payload.approved,
-      approver_id: payload.approverId || "mgr_bob",
       reason: payload.reason || (payload.approved ? "人工审核通过" : "人工审核拒绝"),
     }),
   });
@@ -271,6 +280,29 @@ async function readFrames(res: Response, emit: StreamListener) {
     await reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
+}
+
+export async function streamApprovalResumeSSE(params: {
+  reviewId: string;
+  threadId: string;
+  approved: boolean;
+  reason?: string;
+  onEvent: StreamListener;
+}): Promise<void> {
+  const res = await fetch(
+    `${API_BASE}/approvals/${encodeURIComponent(params.reviewId)}/resume/sse`,
+    {
+      method: "POST",
+      headers: defaultHeaders(),
+      body: JSON.stringify({
+        thread_id: params.threadId,
+        approved: params.approved,
+        reason: params.reason || (params.approved ? "人工审核通过" : "人工审核拒绝"),
+      }),
+    }
+  );
+  await requireOk(res);
+  await readFrames(res, params.onEvent);
 }
 
 async function recoverFromHistory(runId: string, threadId: string, emit: StreamListener) {

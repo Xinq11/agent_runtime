@@ -30,8 +30,28 @@ class ToolSpec:
             raise ValueError("tool name and callable handler are required")
         if self.reconcile_handler is not None and not callable(self.reconcile_handler):
             raise ValueError("reconcile_handler must be callable when provided")
-        if not self.allowed_args:
-            object.__setattr__(self, "allowed_args", tuple(self.required_args))
+        schema = self.parameters_schema
+        if isinstance(schema, dict):
+            props = schema.get("properties")
+            prop_names = tuple(props.keys()) if isinstance(props, dict) else ()
+            schema_req = tuple(schema.get("required") or ())
+            if not self.required_args and schema_req:
+                object.__setattr__(self, "required_args", schema_req)
+            if not self.allowed_args:
+                object.__setattr__(self, "allowed_args", prop_names or tuple(self.required_args))
+        else:
+            if not self.allowed_args:
+                object.__setattr__(self, "allowed_args", tuple(self.required_args))
+            object.__setattr__(
+                self,
+                "parameters_schema",
+                {
+                    "type": "object",
+                    "properties": {arg: {"type": "string"} for arg in self.allowed_args},
+                    "required": list(self.required_args),
+                    "additionalProperties": False,
+                },
+            )
         if not set(self.required_args).issubset(self.allowed_args):
             raise ValueError("required_args must be a subset of allowed_args")
         object.__setattr__(self, "risk_level", RiskLevel(self.risk_level))

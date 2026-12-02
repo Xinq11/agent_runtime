@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from importlib.resources import files
 import json
 import os
-from pathlib import Path
 from typing import Any, List, Optional
 
 from psycopg import sql
@@ -89,30 +89,35 @@ class PgBase:
             return [SpanRecord(*row) for row in cursor.fetchall()]
 
     def bootstrap(self) -> None:
-        candidates = (
-            Path(__file__).resolve().parents[4] / "deploy" / "sql",
-            Path("/app/deploy/sql"),
-            Path("/app/sql"),
-        )
-        sql_dir = next((p for p in candidates if p.exists()), candidates[0])
+        sql_pkg = files("agent_runtime.infra.pg").joinpath("sql")
         with self.transaction() as cur:
-            for fname in (
-                "001_init_pg_schema.sql",
-                "002_oss_and_kb.sql",
-                "003_runs_artifacts_skills.sql",
-                "004_message_feedback.sql",
-                "005_workspace_attachments.sql",
-                "006_drop_tenant_id.sql",
-                "007_run_request_idempotency.sql",
-                "008_approval_resume.sql",
-            ):
-                mig = sql_dir / fname
-                if mig.exists():
-                    cur.execute(mig.read_text(), prepare=False)
+            cur.execute(
+                """CREATE TABLE IF NOT EXISTS schema_migrations (
+                       version text PRIMARY KEY,
+                       applied_at timestamptz NOT NULL DEFAULT now()
+                   )"""
+            )
+            cur.execute("SELECT version FROM schema_migrations")
+            applied = {row[0] for row in cur.fetchall()}
+            for fname in ("001_init_pg_schema.sql",):
+                if fname in applied:
+                    continue
+                mig = sql_pkg.joinpath(fname)
+                if not mig.is_file():
+                    raise FileNotFoundError(f"Missing packaged SQL migration: {fname}")
+                cur.execute(mig.read_text(encoding="utf-8"), prepare=False)
+                cur.execute(
+                    "INSERT INTO schema_migrations(version) VALUES (%s) ON CONFLICT DO NOTHING",
+                    (fname,),
+                )
             grafana_pw = os.getenv("GRAFANA_PG_PASSWORD", "").strip()
             if grafana_pw:
-                cur.execute("SELECT 1 FROM pg_roles WHERE rolname='grafana_reader'")
-                if cur.fetchone():
+                cur.execute(
+                    """SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='grafana_reader')
+                              AND EXISTS(SELECT 1 FROM pg_roles WHERE rolname=current_user
+                                         AND (rolsuper OR rolcreaterole))"""
+                )
+                if cur.fetchone()[0]:
                     cur.execute(
                         sql.SQL("ALTER ROLE grafana_reader PASSWORD {}").format(
                             sql.Literal(grafana_pw)

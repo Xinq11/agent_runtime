@@ -74,15 +74,6 @@ _SHARED_STORE: Optional[PgOssStore] = None
 _ORIGINAL_PG_DBNAME: Optional[str] = None
 
 
-def _sql_dir() -> Path:
-    candidates = (
-        Path(__file__).resolve().parents[2] / "deploy" / "sql",
-        Path("/app/deploy/sql"),
-        Path("/app/sql"),
-    )
-    return next((p for p in candidates if p.exists()), candidates[0])
-
-
 def get_test_store() -> PgOssStore:
     """Create/migrate isolated `agent_runtime_test` DB & bucket once, returning a pooled `PgOssStore`."""
     global _SHARED_STORE, _ORIGINAL_PG_DBNAME

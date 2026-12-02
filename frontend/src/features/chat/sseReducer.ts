@@ -21,42 +21,73 @@ export function applyStreamEventToItem(
 
   if (event === "subagent_status") {
     const role = String(data.role || "subagent");
+    const toolCallId =
+      typeof data.tool_call_id === "string" ? data.tool_call_id || undefined : undefined;
     const phase = data.phase === "done" ? "done" : "started";
+    const detail =
+      phase === "started"
+        ? String(data.goal || "独立窗口调研中")
+        : `完成 (${data.chars ?? 0} 字)`;
     return items.map((it) => {
       if (it.id !== asstId) return it;
       const acts = [...(it.activities || [])];
-      const idx = acts.findIndex((a) => a.kind === "subagent" && a.name === role);
-      const nextBlock: ActivityBlock = {
-        id: `sub_${role}`,
-        kind: "subagent",
-        name: role,
-        phase,
-        ok: true,
-        detail:
-          phase === "started"
-            ? String(data.goal || "独立窗口调研中")
-            : `完成 (${data.chars ?? 0} 字)`,
-      };
-      if (idx >= 0) acts[idx] = { ...acts[idx], ...nextBlock };
-      else acts.push(nextBlock);
+      const idx = acts.findIndex((a) =>
+        toolCallId
+          ? a.toolCallId === toolCallId
+          : a.kind === "subagent" && a.name === role && a.phase === "started"
+      );
+      if (idx >= 0) {
+        acts[idx] = {
+          ...acts[idx],
+          kind: "subagent",
+          name: role,
+          detail,
+          ...(phase === "done" ? { phase: "done", ok: true } : {}),
+        };
+      } else {
+        acts.push({
+          id: toolCallId ? `sub_${toolCallId}` : shortId("sub"),
+          toolCallId,
+          kind: "subagent",
+          name: role,
+          phase,
+          ok: true,
+          detail,
+        });
+      }
       return { ...it, activities: acts };
     });
   }
 
   if (event === "tool_status") {
-    const name = String(data.tool || "tool");
-    const toolCallId = typeof data.tool_call_id === "string" ? data.tool_call_id || undefined : undefined;
-    const phase = data.phase === "started" ? "started" : data.ok === false ? "error" : "done";
+    const rawName = String(data.tool || "tool");
+    const isSubagent = Boolean(data.is_subagent) || rawName.startsWith("call_");
+    const name = isSubagent && rawName.startsWith("call_") ? rawName.slice(5) : rawName;
+    const kind: ActivityBlock["kind"] = isSubagent ? "subagent" : "tool";
+    const toolCallId =
+      typeof data.tool_call_id === "string" ? data.tool_call_id || undefined : undefined;
+    const phase: ActivityBlock["phase"] =
+      data.phase === "started"
+        ? "started"
+        : data.phase === "paused"
+        ? "paused"
+        : data.ok === false
+        ? "error"
+        : "done";
     return items.map((it) => {
       if (it.id !== asstId) return it;
       const acts = [...(it.activities || [])];
       const idx = acts.findIndex((a) =>
-        a.kind === "tool" && a.phase === "started" &&
-        (toolCallId ? a.toolCallId === toolCallId : !a.toolCallId && a.name === name)
+        toolCallId
+          ? a.toolCallId === toolCallId
+          : !a.toolCallId &&
+            a.kind === kind &&
+            a.name === name &&
+            (a.phase === "started" || a.phase === "paused")
       );
       const block: ActivityBlock = {
         id: shortId("act"),
-        kind: "tool",
+        kind,
         toolCallId,
         name,
         phase,
@@ -67,9 +98,15 @@ export function applyStreamEventToItem(
         ossKey: data.oss_key ? String(data.oss_key) : undefined,
         preview: data.preview ? String(data.preview) : undefined,
       };
-      if (idx >= 0 && phase !== "started") {
-        const started = acts[idx];
-        acts[idx] = { ...started, ...block, id: started.id, args: block.args ?? started.args };
+      if (idx >= 0 && (phase !== "started" || Boolean(toolCallId))) {
+        const prev = acts[idx];
+        acts[idx] = {
+          ...prev,
+          ...block,
+          id: prev.id,
+          detail: block.detail ?? prev.detail,
+          args: block.args ?? prev.args,
+        };
       } else {
         acts.push(block);
       }
@@ -88,8 +125,9 @@ export function applyStreamEventToItem(
 
   if (event === "done" && typeof data.answer === "string") {
     const answer = data.answer;
-    return items.map(it => it.id === asstId && (data.recovered || !it.content)
-      ? { ...it, content: answer } : it);
+    return items.map((it) =>
+      it.id === asstId && (data.recovered || !it.content) ? { ...it, content: answer } : it
+    );
   }
 
   if (event === "approval_required") {

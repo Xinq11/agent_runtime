@@ -7,7 +7,6 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from .providers import DEFAULT_EXPENSE_SKILL_MD, ExpenseRagProvider, ExpenseSkillProvider
 from .tools import create_expense_tools
-from agent_runtime.framework.core.contracts import AuthScope
 from agent_runtime.framework.core.protocols import AgentPlugin, AppMetadata, QuickPromptSpec
 from agent_runtime.framework.tools.subagent import SubAgentProfile
 
@@ -29,9 +28,6 @@ class EnterpriseExpensePlugin(AgentPlugin):
         self.approval_writes = approval_writes if approval_writes is not None else []
         self._rag_provider = ExpenseRagProvider()
         self._skill_provider = ExpenseSkillProvider()
-
-    def default_identity(self) -> AuthScope:
-        return AuthScope(user_id="u_alice", roles=("employee", "exec"))
 
     def metadata(self) -> AppMetadata:
         return AppMetadata(

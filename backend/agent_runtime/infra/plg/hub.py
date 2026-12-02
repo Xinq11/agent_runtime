@@ -1,34 +1,58 @@
-"""PLG observability base: low-cardinality label guard + Loki JSON logs + PG `agent_spans`."""
+"""PLG observability base: bounded Loki JSON logs + sync/async PG `agent_spans`."""
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+import asyncio
+from collections import deque
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 import json
 import logging
 import time
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, AsyncIterator, Deque, Dict, Iterator, Optional
 import uuid
 
 from agent_runtime.framework.core.contracts import SpanRecord
 
-# Strict low-cardinality Prometheus label guard (never allow trace_id/user_id/session_id)
-FORBIDDEN_METRIC_LABELS = frozenset({"trace_id", "session_id", "thread_id", "user_id", "request_id"})
 
-
-def validate_metric_labels(labels: Dict[str, Any]) -> Tuple[Tuple[str, str], ...]:
-    """Reject high-cardinality Prometheus label keys before emitting metrics."""
-    bad = set(labels.keys()) & FORBIDDEN_METRIC_LABELS
-    if bad:
-        raise ValueError(f"High-cardinality Prometheus labels forbidden: {sorted(bad)}")
-    return tuple(sorted((str(k), str(v)) for k, v in labels.items()))
+@asynccontextmanager
+async def open_span_async(
+    obs: Any,
+    *,
+    trace_id: str,
+    operation_name: str,
+    parent_span_id: Optional[str] = None,
+    attributes: Optional[Dict[str, Any]] = None,
+) -> AsyncIterator[Optional[SpanRecord]]:
+    """Use `obs.aspan(...)` when available so async execution never blocks on PG `save_span`."""
+    if obs is None:
+        async with nullcontext() as sp:
+            yield sp
+        return
+    aspan = getattr(obs, "aspan", None)
+    if aspan is not None:
+        async with aspan(
+            trace_id=trace_id,
+            operation_name=operation_name,
+            parent_span_id=parent_span_id,
+            attributes=attributes,
+        ) as sp:
+            yield sp
+        return
+    with obs.span(
+        trace_id=trace_id,
+        operation_name=operation_name,
+        parent_span_id=parent_span_id,
+        attributes=attributes,
+    ) as sp:
+        yield sp
 
 
 class ObservabilityHub:
-    """Combines structured JSON logs and `agent_spans` tracing (extended by `Telemetry`)."""
+    """Combines bounded structured JSON logs and `agent_spans` tracing (extended by `Telemetry`)."""
 
-    def __init__(self, store: Any, *, emit_stdout_logs: bool = False) -> None:
+    def __init__(self, store: Any, *, emit_stdout_logs: bool = False, max_events: int = 512) -> None:
         self.store = store
-        self.loki_events: List[Dict[str, Any]] = []
+        self.loki_events: Deque[Dict[str, Any]] = deque(maxlen=max(32, int(max_events)))
         self._emit_stdout_logs = emit_stdout_logs
         self._logger = logging.getLogger("agent.loki")
 
@@ -44,8 +68,7 @@ class ObservabilityHub:
         if self._emit_stdout_logs:
             self._logger.info(json.dumps(record, ensure_ascii=False))
 
-    @contextmanager
-    def span(
+    def _new_span(
         self,
         *,
         trace_id: str,
@@ -53,7 +76,7 @@ class ObservabilityHub:
         service_name: str = "agent-runtime",
         parent_span_id: Optional[str] = None,
         attributes: Optional[Dict[str, Any]] = None,
-    ) -> Iterator[SpanRecord]:
+    ):
         span_id = f"sp_{uuid.uuid4().hex[:10]}"
         start_ms = int(time.time() * 1000)
         t0 = time.monotonic()
@@ -68,6 +91,25 @@ class ObservabilityHub:
             status="ok",
             attributes=dict(attributes or {}),
         )
+        return rec, t0
+
+    @contextmanager
+    def span(
+        self,
+        *,
+        trace_id: str,
+        operation_name: str,
+        service_name: str = "agent-runtime",
+        parent_span_id: Optional[str] = None,
+        attributes: Optional[Dict[str, Any]] = None,
+    ) -> Iterator[SpanRecord]:
+        rec, t0 = self._new_span(
+            trace_id=trace_id,
+            operation_name=operation_name,
+            service_name=service_name,
+            parent_span_id=parent_span_id,
+            attributes=attributes,
+        )
         try:
             yield rec
         except Exception as exc:
@@ -77,3 +119,30 @@ class ObservabilityHub:
         finally:
             rec.duration_ms = max(1, int((time.monotonic() - t0) * 1000))
             self.store.save_span(rec)
+
+    @asynccontextmanager
+    async def aspan(
+        self,
+        *,
+        trace_id: str,
+        operation_name: str,
+        service_name: str = "agent-runtime",
+        parent_span_id: Optional[str] = None,
+        attributes: Optional[Dict[str, Any]] = None,
+    ) -> AsyncIterator[SpanRecord]:
+        rec, t0 = self._new_span(
+            trace_id=trace_id,
+            operation_name=operation_name,
+            service_name=service_name,
+            parent_span_id=parent_span_id,
+            attributes=attributes,
+        )
+        try:
+            yield rec
+        except Exception as exc:
+            rec.status = "error"
+            rec.attributes["error"] = type(exc).__name__
+            raise
+        finally:
+            rec.duration_ms = max(1, int((time.monotonic() - t0) * 1000))
+            await asyncio.to_thread(self.store.save_span, rec)

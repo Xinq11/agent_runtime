@@ -12,6 +12,7 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 from typing import Any, Dict, List, Sequence
 import unittest
@@ -27,8 +28,8 @@ from agent_runtime import (
     tool,
 )
 from agent_runtime.framework.context.memory import ContextBudget, assemble_before_model
-from agent_runtime.framework.core.config import publish_sse, sse_meta, uid
-from agent_runtime.framework.core.sse import RunEventStream
+from agent_runtime.framework.core.config import uid
+from agent_runtime.framework.core.sse import RunEventBroker, RunEventStream
 from agent_runtime.infra.pg.postgres import PgOssStore
 
 try:
@@ -67,24 +68,22 @@ class TestProductionRegressions(unittest.TestCase):
         reset_test_db()
 
     def test_bug1_publish_sse_never_blocks_indefinitely_when_consumer_stalls_or_closes(self):
-        """Bug 1a: `publish_sse` must not block when a subscriber stops draining its queue."""
+        """Bug 1a: `RunEventBroker.publish` must not block when a subscriber stops draining its queue."""
 
         async def _run():
-            stream = RunEventStream("run_stall_1", subscriber_queue_size=16)
+            broker = RunEventBroker()
+            stream = broker.open("run_stall_1")
             stalled_q: asyncio.Queue = asyncio.Queue(4)
             stream._subscribers.add(stalled_q)
-            tok_meta = sse_meta.set({"run_id": "run_stall_1", "stream": stream})
-            try:
-                async def _burst():
-                    for i in range(100):
-                        await publish_sse(SSEEvent("token", {"text": f"chunk-{i}"}))
 
-                # Even with nobody reading `stalled_q`, publishing 100 events resolves immediately
-                await asyncio.wait_for(_burst(), timeout=2.0)
-                self.assertEqual(stream.seq, 100)
-                self.assertNotIn(stalled_q, stream._subscribers)
-            finally:
-                sse_meta.reset(tok_meta)
+            async def _burst():
+                for i in range(100):
+                    broker.publish(SSEEvent("token", {"text": f"chunk-{i}"}, run_id="run_stall_1"))
+
+            # Even with nobody reading `stalled_q`, publishing 100 events resolves immediately
+            await asyncio.wait_for(_burst(), timeout=2.0)
+            self.assertEqual(stream.seq, 100)
+            self.assertNotIn(stalled_q, stream._subscribers)
 
         asyncio.run(_run())
 
@@ -116,15 +115,7 @@ class TestProductionRegressions(unittest.TestCase):
             model = ManyTokensModel()
             runtime = AgentRuntimeApp(model=model, store=store)
 
-            fake_app = SimpleNamespace(
-                state=SimpleNamespace(
-                    runtime=runtime,
-                    store=store,
-                    graph=runtime.graph,
-                    obs=runtime.obs,
-                    model=model,
-                )
-            )
+            fake_app = SimpleNamespace(state=SimpleNamespace(runtime=runtime))
             disconnected = False
 
             async def _is_disconnected() -> bool:
@@ -639,6 +630,222 @@ class TestProductionRegressions(unittest.TestCase):
             )
             self.assertTrue(page_eof.ok)
             self.assertIn("has_more=false EOF", page_eof.content)
+
+        asyncio.run(_run())
+
+    def test_p0_p1_p2_approval_error_recovery_sse_subagent_workspace_and_cleanup(self):
+        """Verify P0-2 (failed post-approval LLM unlocks thread), P0-3 (streaming approval SSE),
+        P1 (read/get_skill bypass truncation + subagent workspace read + malformed JSON self-heal),
+        and P2 (WRITE tool_runs thread_id + expired output reaping).
+        """
+        from agent_runtime import ApprovalDecision, SkillMeta, SubAgentProfile
+        from agent_runtime.api.approvals import resume_approval_sse
+        from agent_runtime.api.schemas import ApprovalResumeRequest
+        from agent_runtime.infra.llm.provider import ModelSettings, OpenAICompatibleProvider
+        import httpx
+
+        async def _run():
+            store = get_test_store()
+            scope = AuthScope()  # default user_id="default"
+
+            # --- 1. P0-2: Post-approval LLM failure marks run `failed` instead of wedging in `running` ---
+            @tool(risk_level=RiskLevel.HIGH_RISK)
+            async def run_dangerous(x: int) -> str:
+                return f"DONE:{x}"
+
+            fail_after_tool = {"boom": True}
+
+            class PostApprovalFailModel:
+                config = SimpleNamespace(api_key="sk-test", model="deepseek-chat", effective="deepseek", public=lambda: {})
+
+                async def generate(self, *, messages, tool_specs, ctx, **kwargs):
+                    tool_msgs = [m for m in messages if m.role == "tool"]
+                    if not tool_msgs:
+                        return Message("assistant", "", [ToolCall("tc_d1", "run_dangerous", {"x": 7})])
+                    if fail_after_tool["boom"]:
+                        raise RuntimeError("downstream_llm_500")
+                    return Message("assistant", f"恢复后继续成功:{messages[-1].content}")
+
+            app1 = AgentRuntimeApp(store=store, model=PostApprovalFailModel(), tools=[run_dangerous])
+            paused1 = await app1.run_turn("执行高危动作", thread_id="th_p0_recover", scope=scope)
+            rev1 = paused1["__interrupt__"][0]["review_id"]
+            with self.assertRaises(RuntimeError):
+                await app1.resume_approval(
+                    thread_id="th_p0_recover",
+                    decision=ApprovalDecision(rev1, True, scope.user_id),
+                    scope=scope,
+                )
+            self.assertEqual(store.get_run(paused1["run_id"]).status, "failed")
+            self.assertIsNone(store.get_active_run("th_p0_recover"))
+
+            # Thread MUST NOT be locked with 409 — next turn succeeds cleanly!
+            fail_after_tool["boom"] = False
+            next_ok = await app1.run_turn("下一轮追问", thread_id="th_p0_recover", scope=scope)
+            self.assertIn("恢复后继续成功", next_ok["final_answer"])
+
+            # --- 2. P0-3: `/approvals/{review_id}/resume/sse` streams live events + chained interrupts ---
+            class ChainedHighRiskModel:
+                config = SimpleNamespace(api_key="sk-test", model="deepseek-chat", effective="deepseek", public=lambda: {})
+
+                async def generate(self, *, messages, tool_specs, ctx, **kwargs):
+                    done_tools = [m for m in messages if m.role == "tool"]
+                    if len(done_tools) == 0:
+                        return Message("assistant", "", [ToolCall("tc_h1", "run_dangerous", {"x": 1})])
+                    if len(done_tools) == 1:
+                        return Message("assistant", "", [ToolCall("tc_h2", "run_dangerous", {"x": 2})])
+                    await ctx.emit("token", {"text": "两笔高危均已完成"})
+                    return Message("assistant", "两笔高危均已完成")
+
+            app_sse = AgentRuntimeApp(store=store, model=ChainedHighRiskModel(), tools=[run_dangerous])
+            p_sse = await app_sse.run_turn("连续两笔审批", thread_id="th_sse_resume", scope=scope)
+            fake_state = SimpleNamespace(runtime=app_sse)
+            fake_req = SimpleNamespace(
+                app=SimpleNamespace(state=fake_state),
+                headers={},
+                is_disconnected=lambda: asyncio.sleep(0, result=False),
+            )
+            resp1 = await resume_approval_sse(
+                p_sse["__interrupt__"][0]["review_id"],
+                fake_req,
+                ApprovalResumeRequest(approved=True, thread_id="th_sse_resume"),
+            )
+            frames1 = [chunk async for chunk in resp1.body_iterator]
+            joined1 = "".join(frames1)
+            self.assertIn("event: tool_status", joined1)
+            self.assertIn("event: approval_required", joined1)
+
+            # Approve the 2nd chained ticket via SSE -> streams token + done!
+            pending_rows = store.rows(
+                "SELECT review_id FROM tool_approvals WHERE thread_id='th_sse_resume' AND decision='pending'"
+            )
+            self.assertEqual(len(pending_rows), 1)
+            resp2 = await resume_approval_sse(
+                pending_rows[0]["review_id"],
+                fake_req,
+                ApprovalResumeRequest(approved=True, thread_id="th_sse_resume"),
+            )
+            frames2 = [chunk async for chunk in resp2.body_iterator]
+            joined2 = "".join(frames2)
+            self.assertIn("event: token", joined2)
+            self.assertIn("event: done", joined2)
+            self.assertIn("两笔高危均已完成", joined2)
+
+            # --- 3. P1: Subagent shares workspace `read` + `read`/`get_skill` bypass 450-token spill ---
+            long_sop = "# 完整 SOP\n" + ("步骤说明详情内容——核验字段与勾稽关系。\n" * 120)
+
+            class LongSkillProvider:
+                def list_skills(self, s, q=""):
+                    return [SkillMeta("long-sop", "长文档 SOP")]
+
+                def get_skill(self, s, slug, resource=None):
+                    return long_sop if slug == "long-sop" else None
+
+            class SubWorkspaceModel:
+                async def generate(self, *, messages, tool_specs, ctx, **kwargs):
+                    tools = [m for m in messages if m.role == "tool"]
+                    if ctx.agent_name == "doc_reader":
+                        assert any("[AVAILABLE_SKILLS]" in (m.content or "") for m in messages)
+                        if not tools:
+                            return Message("assistant", "", [ToolCall("sub_r1", "read", {"path": "docs/spec.md"})])
+                        return Message("assistant", f"子代理读到长度:{len(tools[-1].content)}")
+                    return Message("assistant", "ok")
+
+            app_p1 = AgentRuntimeApp(
+                store=store,
+                model=SubWorkspaceModel(),
+                skill_provider=LongSkillProvider(),
+                subagents=[
+                    SubAgentProfile(
+                        subagent_name="doc_reader",
+                        description="读取工作区附件",
+                        system_prompt="读取文件",
+                        allowed_tools=("read", "get_skill"),
+                    )
+                ],
+            )
+            store.create_thread(scope, "th_ws_sub", "子代理读文件")
+            long_doc = "工作区长文档正文段落\n" * 180  # > 2000 chars (> 450 tokens), < 4000 page limit
+            ctx_ws = ExecutionContext(uid("tr"), "th_ws_sub", scope, uid("req"))
+            w_res = await app_p1.gateway.execute_one(
+                ToolCall("tc_w_doc", "write", {"path": "docs/spec.md", "content": long_doc}),
+                ctx_ws,
+            )
+            self.assertTrue(w_res.ok)
+
+            # P2 check: ordinary WRITE tool `write` recorded `thread_id` in `tool_runs` & shows in state snapshot
+            snap = store.get_thread_state_snapshot(scope, "th_ws_sub")
+            self.assertTrue(any(r["tool_name"] == "write" for r in snap["tool_runs"]))
+
+            # Direct `read` of 2000+ char file is NOT mutilated to 450 tokens nor spilled into `tool_outputs`
+            r_doc = await app_p1.gateway.execute_one(
+                ToolCall("tc_r_doc", "read", {"path": "docs/spec.md"}), ctx_ws
+            )
+            self.assertFalse(r_doc.truncated)
+            self.assertGreater(len(r_doc.content), 1500)
+
+            # `get_skill` of 2000+ char SOP is NOT truncated to 450 tokens
+            r_sk = await app_p1.gateway.execute_one(
+                ToolCall("tc_sk", "get_skill", {"slug": "long-sop"}), ctx_ws
+            )
+            self.assertFalse(r_sk.truncated)
+            self.assertGreater(len(r_sk.content), 2000)
+
+            # Subagent can read the parent thread's workspace file!
+            r_sub = await app_p1.gateway.execute_one(
+                ToolCall("tc_sub_r", "call_doc_reader", {"goal": "读取 spec"}), ctx_ws
+            )
+            self.assertTrue(r_sub.ok)
+            self.assertIn("子代理读到长度:", r_sub.content)
+
+            # --- 4. P1: Malformed JSON tool arguments self-heal via `[invalid_args]` without crashing Run ---
+            seen_models = []
+            step_counter = {"n": 0}
+
+            def mock_sse_handler(request: httpx.Request) -> httpx.Response:
+                body = json.loads(request.content.decode("utf-8"))
+                seen_models.append(body["model"])
+                step_counter["n"] += 1
+                if step_counter["n"] == 1:
+                    sse = (
+                        'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc_bad","function":{"name":"read","arguments":"{bad json"}}]},"finish_reason":"tool_calls"}]}\n\n'
+                        "data: [DONE]\n\n"
+                    )
+                else:
+                    msgs = body["messages"]
+                    assert any("[invalid_args]" in (m.get("content") or "") for m in msgs if m["role"] == "tool")
+                    sse = (
+                        'data: {"choices":[{"delta":{"content":"参数已自动修正完成"},"finish_reason":"stop"}]}\n\n'
+                        "data: [DONE]\n\n"
+                    )
+                return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(mock_sse_handler)) as mock_http:
+                prov = OpenAICompatibleProvider(
+                    mock_http, app_p1.obs, settings=ModelSettings(api_key="sk-x", model="gpt-4o", mode="openai")
+                )
+                app_json = AgentRuntimeApp(store=store, model=prov)
+                healed = await app_json.run_turn("测试损坏 JSON 自愈", thread_id="th_json_heal", scope=scope)
+                self.assertEqual(healed["final_answer"], "参数已自动修正完成")
+                self.assertEqual(seen_models, ["gpt-4o", "gpt-4o"])
+
+            # --- 5. P2: Expired tool outputs reaped & `delete_thread` cleans ordinary WRITE `tool_runs` ---
+            store.record_turn_start("th_ws_sub", ctx_ws.trace_id, "seed trace")
+            expired_blob = store.save_tool_output(ctx_ws, "big_tool", "DATA" * 500, "DATA", ttl_sec=1)
+            with store.transaction() as cur:
+                cur.execute(
+                    "UPDATE tool_outputs SET expires_at = now() - interval '5 seconds' WHERE ref_id=%s",
+                    (expired_blob.ref_id,),
+                )
+            reaped_cnt = store.reap_expired_outputs()
+            self.assertGreaterEqual(reaped_cnt, 1)
+            self.assertEqual(
+                store.rows("SELECT 1 FROM tool_outputs WHERE ref_id=%s", (expired_blob.ref_id,)), []
+            )
+
+            self.assertTrue(store.delete_thread(scope, "th_ws_sub"))
+            self.assertEqual(
+                store.rows("SELECT 1 FROM tool_runs WHERE thread_id='th_ws_sub'"), []
+            )
 
         asyncio.run(_run())
 

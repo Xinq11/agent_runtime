@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from dataclasses import asdict, replace
 import hashlib
-import importlib
 import os
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -17,8 +16,14 @@ from langgraph.types import Command
 
 from agent_runtime.framework.context.compaction import SessionCompactor
 from agent_runtime.framework.context.memory import ContextBudget
-from agent_runtime.framework.core.config import uid
-from agent_runtime.framework.core.contracts import ApprovalDecision, AuthScope, ExecutionContext, RunRecord
+from agent_runtime.framework.core.config import ModelSettings, call_sync_or_async, uid
+from agent_runtime.framework.core.contracts import (
+    ApprovalDecision,
+    AuthScope,
+    ExecutionContext,
+    RunRecord,
+    SSEEvent,
+)
 from agent_runtime.framework.core.middleware import MiddlewareChain
 from agent_runtime.framework.core.protocols import (
     AgentMiddleware,
@@ -31,9 +36,10 @@ from agent_runtime.framework.core.runs import RunAlreadyStarted, RunNotFoundErro
 from agent_runtime.framework.core.sse import RunEventBroker
 from agent_runtime.framework.core.security import (
     AccessController,
-    RbacAccessController,
+    NoopAccessController,
     ResourceRef,
     enforce_check,
+    import_symbol,
 )
 from agent_runtime.framework.core.workflow import (
     DEFAULT_SYSTEM_PROMPT,
@@ -53,12 +59,7 @@ from agent_runtime.framework.tools.subagent import SubAgentProfile, register_sub
 
 def load_extension(spec: str) -> AgentPlugin:
     """Dynamically load a customer plugin by `module.path:Symbol`."""
-    if ":" not in spec:
-        raise ValueError(f"Invalid extension spec '{spec}'; expected 'module.path:Symbol'")
-    mod_name, attr_name = spec.split(":", 1)
-    mod = importlib.import_module(mod_name)
-    obj = getattr(mod, attr_name)
-    return obj() if callable(obj) else obj
+    return import_symbol(spec)
 
 
 class AgentRuntimeApp:
@@ -110,10 +111,11 @@ class AgentRuntimeApp:
         self.model = model
         self.checkpointer = checkpointer if checkpointer is not None else InMemorySaver()
         self.access_controller: AccessController = (
-            access_controller if access_controller is not None else RbacAccessController(admin_roles=None)
+            access_controller if access_controller is not None else NoopAccessController()
         )
         self.run_service = RunService(self.store, obs=self.obs)
         self.sse_broker = RunEventBroker()
+        self._custom_budget = budget is not None
         if budget is not None:
             self.budget = budget
         else:
@@ -153,7 +155,13 @@ class AgentRuntimeApp:
                 )
             )
         if self.rag_provider is not None and rag_mode in ("auto_inject", "both"):
-            self.middlewares.add(RagAutoInjectMiddleware(self.rag_provider, top_k=rag_top_k))
+            self.middlewares.add(
+                RagAutoInjectMiddleware(
+                    self.rag_provider,
+                    access_controller=self.access_controller,
+                    top_k=rag_top_k,
+                )
+            )
         for ext in self.extensions:
             for mw in ext.middlewares():
                 self.middlewares.add(mw)
@@ -204,17 +212,18 @@ class AgentRuntimeApp:
         self._metadata = metas[0] if metas else AppMetadata()
 
         identities = [i for ext in self.extensions if (i := ext.default_identity()) is not None]
-        self._default_identity = (
-            identities[-1]
-            if identities
-            else AuthScope(user_id="local_user", roles=("user",))
-        )
+        self._default_identity = identities[-1] if identities else AuthScope("default")
 
         if system_prompt is not None:
             self.system_prompt = system_prompt
         else:
             parts = [ext.system_prompt.strip() for ext in self.extensions if ext.system_prompt.strip()]
             self.system_prompt = "\n\n".join(parts) if parts else DEFAULT_SYSTEM_PROMPT
+
+        async def _dispatch_event(event: SSEEvent) -> None:
+            self.sse_broker.publish(event)
+            if on_event is not None:
+                await call_sync_or_async(on_event, event)
 
         self.compactor = SessionCompactor(self.store, self.model, self.budget, obs=self.obs)
         self.graph = build_agent_graph(
@@ -228,7 +237,7 @@ class AgentRuntimeApp:
             budget=self.budget,
             compactor=self.compactor,
             max_steps=self.max_steps,
-            on_event=on_event,
+            on_event=_dispatch_event,
             cancel_checker=self.run_service.is_cancelled,
             access_controller=self.access_controller,
         )
@@ -263,6 +272,14 @@ class AgentRuntimeApp:
 
     def default_identity(self) -> AuthScope:
         return self._default_identity
+
+    def update_model_config(self, cfg: ModelSettings) -> ModelSettings:
+        """Hot-update active model config and synchronize auto-resolved ContextBudget."""
+        self.model.config = cfg
+        if not self._custom_budget and cfg.model:
+            self.budget = ContextBudget.for_model(cfg.model)
+            self.compactor.budget = self.budget
+        return cfg
 
     async def prepare_turn_run(
         self,
@@ -373,7 +390,23 @@ class AgentRuntimeApp:
                     if rec.status == "cancelled":
                         return cancelled
                     if review_id:
-                        # Retain the intent: the saver may already have committed the next checkpoint.
+                        abort_err = getattr(self.store, "abort_approval_resume_on_error", None)
+                        if abort_err is not None:
+                            still_pending = False
+                            try:
+                                snap = await self.graph.aget_state(cfg)
+                                still_pending = any(
+                                    t.get("review_id") == review_id for t in pending_tickets(snap)
+                                )
+                            except Exception:
+                                pass
+                            await asyncio.to_thread(
+                                abort_err,
+                                run_id,
+                                review_id,
+                                still_pending=still_pending,
+                                error_detail=type(exc).__name__,
+                            )
                         raise
                     await asyncio.to_thread(service.mark_finished, run_id, status="failed",
                                             error_detail=type(exc).__name__)

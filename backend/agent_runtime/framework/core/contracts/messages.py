@@ -53,3 +53,21 @@ def estimate_tokens(text: str) -> int:
     ascii_chars = sum(1 for ch in text if ord(ch) < 128)
     non_ascii = len(text) - ascii_chars
     return max(1, (ascii_chars // 4) + int(non_ascii * 1.5))
+
+
+def truncate_to_tokens(text: str, budget_tokens: int, *, suffix: str = "") -> str:
+    """Binary-search prefix truncation bounded by `estimate_tokens`."""
+    if budget_tokens <= 0 or not text:
+        return ""
+    if estimate_tokens(text) <= budget_tokens:
+        return text
+    if suffix and estimate_tokens(suffix) > budget_tokens:
+        suffix = ""
+    low, high = 0, min(len(text), 4 * budget_tokens + 3)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if estimate_tokens(text[:mid] + suffix) <= budget_tokens:
+            low = mid
+        else:
+            high = mid - 1
+    return text[:low] + suffix

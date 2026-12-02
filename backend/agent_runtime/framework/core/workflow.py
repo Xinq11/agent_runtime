@@ -13,12 +13,11 @@ from langgraph.graph import END, START, StateGraph
 from agent_runtime.framework.context.compaction import SessionCompactor
 from agent_runtime.framework.context.memory import ContextBudget
 from agent_runtime.framework.context.session_request import prepare_session_request
-from agent_runtime.framework.core.config import publish_sse, unpack_message
+from agent_runtime.framework.core.config import open_span_async, unpack_message
 from agent_runtime.framework.core.contracts import AuthScope, ExecutionContext, Message, SpanRecord, estimate_tokens
 from agent_runtime.framework.core.middleware import MiddlewareChain
-from agent_runtime.framework.core.model_step import invoke_model_step
+from agent_runtime.framework.core.model_step import run_bounded_model_step, tool_result_to_message
 from agent_runtime.framework.core.security import get_policy_rev
-from agent_runtime.infra.llm.provider import TruncatedToolRequest
 
 DEFAULT_SYSTEM_PROMPT = (
     "你是通用智能助手。必要时先调用工具核实事实再作答。"
@@ -40,7 +39,8 @@ def run_context(
     access_controller: Optional[Any] = None,
 ) -> ExecutionContext:
     rid = str(state.get("run_id") or "")
-    scope = AuthScope(**state["scope"])
+    raw_scope = state["scope"]
+    scope = AuthScope(**{k: v for k, v in raw_scope.items() if k in AuthScope.__dataclass_fields__})
     policy_rev = (
         get_policy_rev(access_controller, scope)
         if access_controller is not None
@@ -53,7 +53,7 @@ def run_context(
         run_id=rid,
         auth_scope=scope,
         policy_rev=policy_rev,
-        on_event=on_event or publish_sse,
+        on_event=on_event,
         parent_span_id=state["trace_id"] + "_root",
         is_cancelled=(lambda: cancel_checker(rid)) if (cancel_checker and rid) else None,
     )
@@ -94,7 +94,8 @@ def build_agent_graph(
         persisted_count = int(state.get("persisted_count", 0))
         pending = [unpack_message(m) for m in state["messages"][persisted_count:]]
 
-        with obs.span(
+        async with open_span_async(
+            obs,
             trace_id=ctx.trace_id,
             operation_name="before_model",
             parent_span_id=ctx.parent_span_id,
@@ -106,17 +107,18 @@ def build_agent_graph(
                 final_notice=_FINAL_STEP_CONVERGENCE_NOTICE if is_final_step else "",
                 retry=state.get("tool_retry_step") == state["step"],
             )
-            bm_sp.attributes.update(
-                {
-                    "input_tokens_est": bm_stats.get("input_tokens_est", 0),
-                    "kept_messages": bm_stats.get("kept_messages", 0),
-                    "dropped_messages": bm_stats.get("dropped_messages", 0),
-                    "extra_context_blocks": bm_stats.get("extra_context_blocks", 0),
-                    "extra_context_truncated": bm_stats.get("extra_context_truncated", False),
-                    "summary_cursor": bm_stats["summary_cursor"],
-                    "emergency": bm_stats["emergency"],
-                }
-            )
+            if bm_sp is not None:
+                bm_sp.attributes.update(
+                    {
+                        "input_tokens_est": bm_stats.get("input_tokens_est", 0),
+                        "kept_messages": bm_stats.get("kept_messages", 0),
+                        "dropped_messages": bm_stats.get("dropped_messages", 0),
+                        "extra_context_blocks": bm_stats.get("extra_context_blocks", 0),
+                        "extra_context_truncated": bm_stats.get("extra_context_truncated", False),
+                        "summary_cursor": bm_stats["summary_cursor"],
+                        "emergency": bm_stats["emergency"],
+                    }
+                )
 
         _guard_cancel(ctx)
         step_num = state["step"] + 1
@@ -124,7 +126,8 @@ def build_agent_graph(
         mode_name = getattr(model_cfg, "effective", "deepseek") if model_cfg else "deepseek"
         model_name = getattr(model_cfg, "model", "deepseek-chat") if model_cfg else "deepseek-chat"
 
-        with obs.span(
+        async with open_span_async(
+            obs,
             trace_id=ctx.trace_id,
             operation_name=f"model#{step_num}",
             parent_span_id=ctx.parent_span_id,
@@ -132,36 +135,33 @@ def build_agent_graph(
                         "input_tokens_est": bm_stats["input_tokens_est"]},
         ) as m_sp:
             try:
-                msg = await invoke_model_step(model=model, messages=inputs, options=options, ctx=ctx)
-            except TruncatedToolRequest:
-                _guard_cancel(ctx)
-                if not options.can_retry_truncation(
-                    step=step_num, max_steps=max_steps, already_retried="tool_retry_step" in state,
-                ):
-                    raise
-                m_sp.attributes["retry_reason"] = "truncated_tool_request"
-                return {**state, "step": step_num, "tool_retry_step": step_num}
+                msg = await run_bounded_model_step(
+                    model=model,
+                    messages=inputs,
+                    options=options,
+                    ctx=ctx,
+                    step=step_num,
+                    max_steps=max_steps,
+                    already_retried="tool_retry_step" in state,
+                    mw=mw,
+                    final_fallback="已达到本轮工具调用步数上限，请基于已有内容继续或缩小查询范围。",
+                )
             finally:
-                if ctx.prompt_tokens is not None:
+                if ctx.prompt_tokens is not None and m_sp is not None:
                     m_sp.attributes["input_tokens_actual"] = ctx.prompt_tokens
                     m_sp.attributes["input_tokens_delta"] = ctx.prompt_tokens - bm_stats["input_tokens_est"]
-            _guard_cancel(ctx)
-            msg = await mw.run_after_model(msg, ctx)
-            if is_final_step:
-                if msg.tool_calls or not (msg.content or "").strip():
-                    fallback = (
-                        msg.content.strip()
-                        if (msg.content or "").strip()
-                        else "已达到本轮工具调用步数上限，请基于已有内容继续或缩小查询范围。"
-                    )
-                    msg = Message("assistant", fallback)
-            m_sp.attributes.update(
-                {
-                    "tool_calls": [c.name for c in msg.tool_calls],
-                    "reply_chars": len(msg.content or ""),
-                    "final_step_guard": is_final_step,
-                }
-            )
+            if msg is None:
+                if m_sp is not None:
+                    m_sp.attributes["retry_reason"] = "truncated_tool_request"
+                return {**state, "step": step_num, "tool_retry_step": step_num}
+            if m_sp is not None:
+                m_sp.attributes.update(
+                    {
+                        "tool_calls": [c.name for c in msg.tool_calls],
+                        "reply_chars": len(msg.content or ""),
+                        "final_step_guard": is_final_step,
+                    }
+                )
 
         obs.log_event(
             "llm_done",
@@ -191,15 +191,6 @@ def build_agent_graph(
         persisted_count = int(state.get("persisted_count", 0))
         partial_results = []
 
-        def _to_tool_msg(r: Any) -> Message:
-            return Message(
-                "tool",
-                r.content,
-                tool_call_id=r.tool_call_id,
-                name=r.tool_name,
-                metadata={"ok": r.ok, "ref_id": r.ref_id, "truncated": r.truncated},
-            )
-
         try:
             results = await gateway.execute_batch(
                 last_asst.tool_calls, ctx, counts, completed_sink=partial_results
@@ -209,7 +200,7 @@ def build_agent_graph(
             if partial_results:
                 by_id = {r.tool_call_id: r for r in partial_results}
                 aborted_tool_msgs = [
-                    _to_tool_msg(by_id[tc.id])
+                    tool_result_to_message(by_id[tc.id])
                     if tc.id in by_id
                     else Message(
                         "tool",
@@ -223,15 +214,18 @@ def build_agent_graph(
                 unpersisted_objs = [
                     unpack_message(m) for m in state["messages"][persisted_count:]
                 ] + aborted_tool_msgs
-                store.save_turn_messages(
-                    ctx.thread_id,
-                    ctx.trace_id,
-                    unpersisted_objs,
-                    step_key=f"tools:{state['step']}:aborted",
+                await asyncio.shield(
+                    asyncio.to_thread(
+                        store.save_turn_messages,
+                        ctx.thread_id,
+                        ctx.trace_id,
+                        unpersisted_objs,
+                        step_key=f"tools:{state['step']}:aborted",
+                    )
                 )
             raise
 
-        tool_msgs_obj = [_to_tool_msg(r) for r in results]
+        tool_msgs_obj = [tool_result_to_message(r) for r in results]
         new_state_msgs = state["messages"] + [asdict(m) for m in tool_msgs_obj]
         unpersisted_objs = [unpack_message(m) for m in new_state_msgs[persisted_count:]]
         await asyncio.to_thread(
@@ -256,7 +250,8 @@ def build_agent_graph(
             access_controller=access_controller,
         )
         _guard_cancel(ctx)
-        with obs.span(
+        async with open_span_async(
+            obs,
             trace_id=ctx.trace_id,
             operation_name="after_agent",
             parent_span_id=ctx.parent_span_id,

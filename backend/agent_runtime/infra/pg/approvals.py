@@ -123,14 +123,14 @@ class PgApprovalsMixin:
             if run[0] != "paused" or not checkpoint_pending:
                 raise RunStateError("该运行已取消或审批单未处于暂停状态")
             cur.execute("""UPDATE agent_runs SET status='running', resume_review_id=%s,
-                           owner_epoch=owner_epoch+1, updated_at=clock_timestamp() WHERE run_id=%s""",
+                           updated_at=clock_timestamp() WHERE run_id=%s""",
                         (decision.review_id, run_id))
             return None
 
     def finish_approval_resume(self, run_id, review_id, receipt):
         with self.transaction() as cur:
             cur.execute(f"""UPDATE agent_runs SET status=%s, resume_review_id=NULL,
-                          owner_epoch=owner_epoch+1, updated_at=clock_timestamp()
+                          updated_at=clock_timestamp()
                           WHERE run_id=%s AND status='running' AND resume_review_id=%s
                           RETURNING {self._RUN_COLS}""", (receipt["status"], run_id, review_id))
             row = cur.fetchone()
@@ -139,6 +139,26 @@ class PgApprovalsMixin:
             cur.execute("UPDATE tool_approvals SET resume_receipt=%s::jsonb WHERE review_id=%s",
                         (json.dumps(receipt, ensure_ascii=False), review_id))
             return RunRecord(*row)
+
+    def abort_approval_resume_on_error(
+        self, run_id: str, review_id: str, *, still_pending: bool, error_detail: str
+    ) -> None:
+        """Release a failed in-flight approval resume so the thread never wedges in `running`."""
+        with self.transaction() as cur:
+            if still_pending:
+                cur.execute(
+                    """UPDATE agent_runs SET status='paused', resume_review_id=NULL,
+                              updated_at=clock_timestamp()
+                       WHERE run_id=%s AND status='running' AND resume_review_id=%s""",
+                    (run_id, review_id),
+                )
+            else:
+                cur.execute(
+                    """UPDATE agent_runs SET status='failed', resume_review_id=NULL,
+                              error_detail=COALESCE(%s, error_detail), updated_at=clock_timestamp()
+                       WHERE run_id=%s AND status='running' AND resume_review_id=%s""",
+                    (error_detail, run_id, review_id),
+                )
 
     def pending_approval_resumes(self):
         return self.rows("""SELECT r.run_id,a.review_id,a.thread_id,a.decision,a.approver_id
@@ -208,9 +228,10 @@ class PgApprovalsMixin:
                 if not cur.fetchone():
                     return False, replace(run, status="failed"), "approval_expired"
             cur.execute(
-                """INSERT INTO tool_runs (op_key,actor_id,tool_name,args_hash,status,lease_until)
-                   VALUES (%s,%s,%s,%s,'running',to_timestamp(%s))""",
-                (op_key, run.actor_id, tool_name, args_hash, run.lease_until),
+                """INSERT INTO tool_runs (op_key,actor_id,thread_id,tool_name,args_hash,status,lease_until)
+                   VALUES (%s,%s,(SELECT thread_id FROM agent_threads WHERE thread_id=%s),
+                           %s,%s,'running',to_timestamp(%s))""",
+                (op_key, run.actor_id, ctx.thread_id, tool_name, args_hash, run.lease_until),
             )
             return True, run, None
 

@@ -196,8 +196,8 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
                   }}
                 >
                   {modelConfig.has_api_key
-                    ? `DeepSeek · ${modelConfig.model}`
-                    : "未配置 DeepSeek API Key · 请点击左下角设置"}
+                    ? `${modelConfig.mode} · ${modelConfig.model}`
+                    : "未配置模型 API Key · 请点击左下角设置"}
                 </div>
                 <h2 className="text-[24px] font-semibold tracking-tight leading-snug mb-2">
                   {appMeta?.welcome_title || "今天想处理哪项任务？"}

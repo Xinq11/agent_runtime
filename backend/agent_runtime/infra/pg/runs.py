@@ -11,7 +11,7 @@ from agent_runtime.framework.core.runs import RunAlreadyStarted, RunConflictErro
 class PgRunsMixin:
     """Short-transaction durable run state machine replacing long-lived advisory locks."""
 
-    _RUN_COLS = """run_id,thread_id,actor_id,trace_id,request_id,status,owner_epoch,
+    _RUN_COLS = """run_id,thread_id,actor_id,trace_id,request_id,status,
                    extract(epoch from cancel_requested_at)::float8,error_detail"""
 
     def _check_request(self, cur, rec: RunRecord, request_hash: str) -> None:
@@ -48,8 +48,8 @@ class PgRunsMixin:
                     self._check_request(cur, rec, request_hash)
                 cur.execute(
                     """INSERT INTO agent_runs
-                       (run_id,thread_id,actor_id,trace_id,request_id,status,owner_epoch,request_hash)
-                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+                       (run_id,thread_id,actor_id,trace_id,request_id,status,request_hash)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s)""",
                     (
                         rec.run_id,
                         rec.thread_id,
@@ -57,7 +57,6 @@ class PgRunsMixin:
                         rec.trace_id,
                         rec.request_id,
                         rec.status,
-                        rec.owner_epoch,
                         request_hash,
                     ),
                 )
@@ -86,7 +85,7 @@ class PgRunsMixin:
             cur.execute(
                 f"""UPDATE agent_runs
                     SET status='cancelled', cancel_requested_at=COALESCE(cancel_requested_at, now()),
-                        owner_epoch=owner_epoch+1, updated_at=now()
+                        updated_at=now()
                     WHERE run_id=%s AND status IN ('running','paused')
                     RETURNING {self._RUN_COLS}""",
                 (run_id,),
@@ -109,7 +108,7 @@ class PgRunsMixin:
         with self.transaction() as cur:
             cur.execute(
                 f"""UPDATE agent_runs
-                    SET status=%s, owner_epoch=owner_epoch+1,
+                    SET status=%s,
                         error_detail=COALESCE(%s, error_detail), updated_at=now()
                     WHERE run_id=%s AND status = ANY(%s)
                     RETURNING {self._RUN_COLS}""",
@@ -144,7 +143,6 @@ class PgRunsMixin:
                 cur.execute(
                     """UPDATE agent_runs
                        SET status='failed',
-                           owner_epoch=owner_epoch+1,
                            error_detail=COALESCE(error_detail, %s),
                            updated_at=clock_timestamp()
                        WHERE status='running' AND resume_review_id IS NULL
@@ -157,7 +155,6 @@ class PgRunsMixin:
                 cur.execute(
                     """UPDATE agent_runs
                        SET status='failed',
-                           owner_epoch=owner_epoch+1,
                            error_detail=COALESCE(error_detail, %s),
                            updated_at=clock_timestamp()
                        WHERE status='running' AND resume_review_id IS NULL

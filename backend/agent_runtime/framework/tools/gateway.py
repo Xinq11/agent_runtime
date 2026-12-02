@@ -13,7 +13,7 @@ from typing import Any, List, Optional
 from langgraph.errors import GraphInterrupt
 from langgraph.types import interrupt
 
-from agent_runtime.framework.core.config import call_sync_or_async
+from agent_runtime.framework.core.config import call_sync_or_async, open_span_async
 from agent_runtime.framework.core.contracts import (
     ExecutionContext,
     ReconcileResult,
@@ -22,6 +22,7 @@ from agent_runtime.framework.core.contracts import (
     ToolResult,
     canonical_hash,
     estimate_tokens,
+    truncate_to_tokens,
 )
 from agent_runtime.framework.core.security import (
     AccessControlError,
@@ -85,17 +86,6 @@ def _validate_schema_types(args: dict, schema: Optional[dict], required_args: tu
     return None
 
 
-def _preview(text: str, budget: int) -> str:
-    low, high = 0, min(len(text), 4 * budget + 3)
-    while low < high:
-        mid = (low + high + 1) // 2
-        if estimate_tokens(text[:mid]) <= budget:
-            low = mid
-        else:
-            high = mid - 1
-    return text[:low]
-
-
 async def _invoke(spec: ToolSpec, args: dict, ctx: ExecutionContext) -> Any:
     return await call_sync_or_async(spec.handler, args, ctx)
 
@@ -145,10 +135,12 @@ class ToolGateway:
         if not self.emit_events:
             return await self._run_one(call, ctx, loop_counts)
 
+        spec = self.registry.get(call.name)
         fields = {
             "tool": call.name,
             "tool_call_id": call.id,
             "agent": ctx.agent_name,
+            "is_subagent": bool(spec and spec.is_subagent),
             "args": call.args,
         }
         await ctx.emit("tool_status", {**fields, "phase": "started", "status": "running"})
@@ -232,6 +224,12 @@ class ToolGateway:
             return _error(call, "max_depth")
         if type(call.args) is not dict:
             return _error(call, "invalid_args", "expected an object")
+        if "__invalid_json__" in call.args:
+            return _error(
+                call,
+                "invalid_args",
+                f"malformed JSON tool arguments: {call.args.get('__json_error__', 'invalid JSON')}",
+            )
         missing = set(spec.required_args).difference(call.args)
         extra = set(call.args).difference(spec.allowed_args)
         if missing or extra:
@@ -274,20 +272,17 @@ class ToolGateway:
             if not acquired:
                 return await self._existing_result(call, spec, args, ctx, op_key, run, error)
 
-        scope = (
-            self.tracer.span(
-                trace_id=ctx.trace_id,
-                operation_name=f"tool:{call.name}",
-                parent_span_id=ctx.parent_span_id,
-            )
-            if self.tracer
-            else nullcontext()
-        )
-        with scope as span:
+        async with open_span_async(
+            self.tracer,
+            trace_id=ctx.trace_id,
+            operation_name=f"tool:{call.name}",
+            parent_span_id=ctx.parent_span_id,
+        ) as span:
             child = replace(
                 ctx,
                 parent_span_id=span.span_id if span else ctx.parent_span_id,
                 op_key=op_key,
+                tool_call_id=call.id,
             )
             try:
                 value = await asyncio.wait_for(_invoke(spec, args, child), spec.timeout_sec)
@@ -352,20 +347,17 @@ class ToolGateway:
         op_key: str,
     ) -> ToolResult:
         """Invoke a write tool's optional `reconcile(op_key, args, ctx)` callback to resolve uncertain runs."""
-        scope = (
-            self.tracer.span(
-                trace_id=ctx.trace_id,
-                operation_name=f"reconcile:{call.name}",
-                parent_span_id=ctx.parent_span_id,
-            )
-            if self.tracer
-            else nullcontext()
-        )
-        with scope as span:
+        async with open_span_async(
+            self.tracer,
+            trace_id=ctx.trace_id,
+            operation_name=f"reconcile:{call.name}",
+            parent_span_id=ctx.parent_span_id,
+        ) as span:
             child = replace(
                 ctx,
                 parent_span_id=span.span_id if span else ctx.parent_span_id,
                 op_key=op_key,
+                tool_call_id=call.id,
             )
             try:
                 raw = await asyncio.wait_for(
@@ -480,7 +472,9 @@ class ToolGateway:
             + "0" * 36
             + '", offset=9999, limit=4000) 继续读取]'
         )
-        preview = _preview(result.content, max(0, self.max_result_tokens - estimate_tokens(placeholder) - 1))
+        preview = truncate_to_tokens(
+            result.content, max(0, self.max_result_tokens - estimate_tokens(placeholder) - 1)
+        )
         blob = self.store.save_tool_output(ctx, call.name, result.content, preview)
         remaining = max(0, blob.total_chars - len(preview))
         hint = (

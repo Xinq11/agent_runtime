@@ -18,14 +18,17 @@ from agent_runtime.framework.core.contracts.messages import (
     ToolResult,
     canonical_hash,
     estimate_tokens,
+    truncate_to_tokens,
 )
 from agent_runtime.framework.core.contracts.runtime import (
     ApprovalDecision,
     ApprovalTicket,
+    ModelNotConfiguredError,
     ReconcileResult,
     RunRecord,
     SpanRecord,
     ToolRunRecord,
+    TruncatedToolRequest,
 )
 
 __all__ = [
@@ -35,6 +38,7 @@ __all__ = [
     "AuthScope",
     "ExecutionContext",
     "Message",
+    "ModelNotConfiguredError",
     "ProgressCallback",
     "ReconcileResult",
     "RiskLevel",
@@ -45,7 +49,9 @@ __all__ = [
     "ToolOutputBlob",
     "ToolResult",
     "ToolRunRecord",
+    "TruncatedToolRequest",
     "WorkspaceFileRecord",
     "canonical_hash",
     "estimate_tokens",
+    "truncate_to_tokens",
 ]

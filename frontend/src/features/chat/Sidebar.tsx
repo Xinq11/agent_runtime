@@ -294,7 +294,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               className="text-[11px] truncate mt-0.5"
               style={{ color: "var(--ink-muted)" }}
             >
-              {modelConfig.has_api_key ? "DeepSeek 已接入" : "点击配置 DeepSeek Key"}
+              {modelConfig.has_api_key ? `${modelConfig.mode} 已接入` : "点击配置模型 API Key"}
             </div>
           </div>
           <Settings size={14} style={{ color: "var(--ink-muted)" }} />

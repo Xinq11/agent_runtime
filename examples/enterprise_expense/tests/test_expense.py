@@ -179,7 +179,7 @@ class TestExpensePlugin(unittest.TestCase):
                 "INSERT INTO oa_approvals(approval_id,thread_id,applicant,op_key,title,region,amount) "
                 "VALUES ('receipt','legacy_thread','u_alice','old_key','Report','HQ',5)"
             )
-        store.bootstrap()
+        app.bootstrap_extensions()
         self.assertEqual(store.rows("SELECT approval_id FROM oa_approvals"), [{"approval_id": "receipt"}])
         self.assertTrue(store.delete_thread(scope, "legacy_thread"))
         self.assertEqual(store.rows("SELECT approval_id FROM oa_approvals"), [])
@@ -259,8 +259,16 @@ class TestExpensePlugin(unittest.TestCase):
                 auth_scope=AuthScope(user_id="u1", roles=("employee",)),
             )
             app.store.create_thread(ctx.auth_scope, ctx.thread_id, "历史对话")
-            app.store.append_message(ctx.thread_id, Message("user", "之前确认了哪些事项？"))
-            old_end = app.store.append_message(ctx.thread_id, Message("assistant", "记录" * 2400))
+            app.store.save_turn_messages(
+                ctx.thread_id,
+                "tr_seed",
+                [
+                    Message("user", "之前确认了哪些事项？"),
+                    Message("assistant", "记录" * 2400),
+                ],
+                step_key="seed",
+            )
+            old_end = app.store.list_messages(ctx.thread_id)[-1].msg_id
             res = await app.run_turn("LOOP_TEST", ctx=ctx)
             self.assertIn("熔断", res["final_answer"])
 

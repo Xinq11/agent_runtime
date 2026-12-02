@@ -1,11 +1,36 @@
-import React, { useEffect, useRef, useState } from "react";
-import { Check, ChevronDown, KeyRound, X } from "lucide-react";
-import { ModelConfig } from "../../shared/types/runtime";
+import React, { useEffect, useState } from "react";
+import { KeyRound, X } from "lucide-react";
+import { ModelConfig, ModelMode } from "../../shared/types/runtime";
 
-const MODEL_OPTIONS = [
-  { value: "deepseek-chat", label: "deepseek-chat", desc: "通用对话与工具调用" },
-  { value: "deepseek-reasoner", label: "deepseek-reasoner", desc: "深度推理（R1）" },
-] as const;
+const PROVIDER_PRESETS: Record<
+  ModelMode,
+  { label: string; baseUrl: string; defaultModel: string; models: string[] }
+> = {
+  deepseek: {
+    label: "DeepSeek",
+    baseUrl: "https://api.deepseek.com/v1",
+    defaultModel: "deepseek-chat",
+    models: ["deepseek-chat", "deepseek-reasoner"],
+  },
+  openai: {
+    label: "OpenAI",
+    baseUrl: "https://api.openai.com/v1",
+    defaultModel: "gpt-4o",
+    models: ["gpt-4o", "gpt-4o-mini", "gpt-4.1", "gpt-4.1-mini"],
+  },
+  qwen: {
+    label: "Qwen (DashScope)",
+    baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    defaultModel: "qwen-plus",
+    models: ["qwen-plus", "qwen-max", "qwen-turbo"],
+  },
+  compatible: {
+    label: "OpenAI 兼容网关",
+    baseUrl: "https://api.deepseek.com/v1",
+    defaultModel: "deepseek-chat",
+    models: ["deepseek-chat", "gpt-4o", "qwen-plus"],
+  },
+};
 
 interface SettingsModalProps {
   open: boolean;
@@ -15,7 +40,7 @@ interface SettingsModalProps {
     api_key?: string;
     base_url: string;
     model: string;
-    mode: "deepseek";
+    mode: ModelMode;
   }) => Promise<void>;
 }
 
@@ -25,69 +50,64 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClose,
   onSave,
 }) => {
+  const [mode, setMode] = useState<ModelMode>(config.mode || "deepseek");
   const [apiKey, setApiKey] = useState("");
   const [baseUrl, setBaseUrl] = useState(
-    config.base_url || "https://api.deepseek.com/v1"
+    config.base_url || PROVIDER_PRESETS.deepseek.baseUrl
   );
   const [model, setModel] = useState(config.model || "deepseek-chat");
-  const [menuOpen, setMenuOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (open) {
-      setBaseUrl(config.base_url || "https://api.deepseek.com/v1");
-      setModel(config.model || "deepseek-chat");
+      const initialMode = (config.mode || "deepseek") as ModelMode;
+      setMode(initialMode);
+      setBaseUrl(
+        config.base_url || PROVIDER_PRESETS[initialMode]?.baseUrl || "https://api.deepseek.com/v1"
+      );
+      setModel(config.model || PROVIDER_PRESETS[initialMode]?.defaultModel || "deepseek-chat");
       setApiKey("");
       setError("");
-      setMenuOpen(false);
     }
-  }, [open, config.base_url, config.model]);
-
-  useEffect(() => {
-    if (!menuOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        setMenuOpen(false);
-      }
-    };
-    window.addEventListener("mousedown", onDown);
-    return () => window.removeEventListener("mousedown", onDown);
-  }, [menuOpen]);
+  }, [open, config.mode, config.base_url, config.model]);
 
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (menuOpen) setMenuOpen(false);
-        else onClose();
-      }
+      if (e.key === "Escape") onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, menuOpen, onClose]);
+  }, [open, onClose]);
 
   if (!open) return null;
 
-  const selectedOption =
-    MODEL_OPTIONS.find((opt) => opt.value === model) || {
-      value: model,
-      label: model,
-      desc: "自定义模型",
-    };
+  const handleModeChange = (nextMode: ModelMode) => {
+    setMode(nextMode);
+    const preset = PROVIDER_PRESETS[nextMode];
+    if (preset) {
+      setBaseUrl(preset.baseUrl);
+      setModel(preset.defaultModel);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!config.has_api_key && !apiKey.trim()) {
-      setError("请填写 DeepSeek API Key 后再保存");
+    const hostChanged = baseUrl.trim() !== config.base_url;
+    if ((!config.has_api_key || hostChanged) && !apiKey.trim()) {
+      setError("请填写对应的 API Key 后再保存");
+      return;
+    }
+    if (!model.trim()) {
+      setError("模型名称不能为空");
       return;
     }
     setSaving(true);
     setError("");
     try {
       await onSave({
-        mode: "deepseek",
+        mode,
         base_url: baseUrl.trim(),
         model: model.trim(),
         ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
@@ -100,6 +120,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setSaving(false);
     }
   };
+
+  const presetModels = PROVIDER_PRESETS[mode]?.models || [];
 
   return (
     <div
@@ -116,7 +138,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="flex items-center justify-between mb-4">
           <div className="flex items-center gap-2">
             <KeyRound size={16} style={{ color: "var(--accent)" }} />
-            <h2 className="text-[15px] font-semibold">DeepSeek 模型与密钥热配置</h2>
+            <h2 className="text-[15px] font-semibold">模型服务与密钥热配置</h2>
           </div>
           <button
             type="button"
@@ -139,14 +161,40 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             }}
           >
             <span className="font-medium">
-              {config.has_api_key ? "DeepSeek API 已接入" : "尚未配置 DeepSeek API Key"}
+              {config.has_api_key ? `已接入 (${config.mode})` : "尚未配置模型 API Key"}
             </span>
             <span className="font-mono text-[11px]">{config.model}</span>
           </div>
 
           <div>
             <label className="block text-[12px] font-medium mb-1.5" style={{ color: "var(--ink-secondary)" }}>
-              DeepSeek API Key {config.has_api_key ? "（后端已存在 Key，留空则沿用）" : ""}
+              模型提供方
+            </label>
+            <div className="grid grid-cols-4 gap-1.5">
+              {(Object.keys(PROVIDER_PRESETS) as ModelMode[]).map((m) => {
+                const active = mode === m;
+                return (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => handleModeChange(m)}
+                    className="px-2 py-1.5 rounded-lg border text-[11.5px] font-medium truncate transition-colors"
+                    style={{
+                      background: active ? "var(--accent-soft)" : "var(--bg)",
+                      borderColor: active ? "var(--accent)" : "var(--border-strong)",
+                      color: active ? "var(--accent)" : "var(--ink-secondary)",
+                    }}
+                  >
+                    {PROVIDER_PRESETS[m].label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-[12px] font-medium mb-1.5" style={{ color: "var(--ink-secondary)" }}>
+              API Key {config.has_api_key && baseUrl.trim() === config.base_url ? "（后端已存在 Key，留空则沿用）" : ""}
             </label>
             <input
               type="password"
@@ -162,77 +210,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             />
           </div>
 
-          <div ref={menuRef} className="relative">
+          <div>
             <label className="block text-[12px] font-medium mb-1.5" style={{ color: "var(--ink-secondary)" }}>
-              模型名称
+              模型名称（可直接输入或点击快捷预设）
             </label>
-            <button
-              type="button"
-              onClick={() => setMenuOpen((o) => !o)}
-              aria-haspopup="listbox"
-              aria-expanded={menuOpen}
-              className="w-full h-[38px] px-3 rounded-lg border flex items-center justify-between gap-2 text-left transition-colors"
+            <input
+              type="text"
+              value={model}
+              onChange={(e) => setModel(e.target.value)}
+              placeholder="如 deepseek-chat / gpt-4o / qwen-plus"
+              className="w-full h-[38px] px-3 rounded-lg border font-mono text-[12.5px] outline-none"
               style={{
                 background: "var(--bg)",
-                borderColor: menuOpen ? "var(--accent)" : "var(--border-strong)",
+                borderColor: "var(--border-strong)",
                 color: "var(--ink)",
               }}
-            >
-              <span className="flex items-center gap-2 min-w-0">
-                <span className="font-mono text-[12.5px] truncate">{selectedOption.label}</span>
-                <span className="text-[11px] truncate" style={{ color: "var(--ink-muted)" }}>
-                  {selectedOption.desc}
-                </span>
-              </span>
-              <ChevronDown
-                size={14}
-                className="shrink-0 transition-transform"
-                style={{
-                  color: "var(--ink-muted)",
-                  transform: menuOpen ? "rotate(180deg)" : "rotate(0deg)",
-                }}
-              />
-            </button>
-
-            {menuOpen && (
-              <div
-                role="listbox"
-                className="absolute left-0 right-0 mt-1.5 z-20 rounded-lg border p-1 shadow-xl space-y-0.5"
-                style={{
-                  background: "var(--surface)",
-                  borderColor: "var(--border-strong)",
-                }}
-              >
-                {MODEL_OPTIONS.map((opt) => {
-                  const active = opt.value === model;
-                  return (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      role="option"
-                      aria-selected={active}
-                      onClick={() => {
-                        setModel(opt.value);
-                        setMenuOpen(false);
-                      }}
-                      className="w-full px-2.5 py-2 rounded-md flex items-center justify-between gap-2 text-left transition-colors"
-                      style={{
-                        background: active ? "var(--accent-soft)" : "transparent",
-                        color: active ? "var(--accent)" : "var(--ink)",
-                      }}
-                    >
-                      <div className="min-w-0">
-                        <div className="font-mono text-[12.5px] font-medium truncate">
-                          {opt.label}
-                        </div>
-                        <div className="text-[11px] truncate" style={{ color: "var(--ink-muted)" }}>
-                          {opt.desc}
-                        </div>
-                      </div>
-                      {active && <Check size={14} className="shrink-0" style={{ color: "var(--accent)" }} />}
-                    </button>
-                  );
-                })}
+            />
+            {presetModels.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 mt-1.5">
+                {presetModels.map((pm) => (
+                  <button
+                    key={pm}
+                    type="button"
+                    onClick={() => setModel(pm)}
+                    className="px-2 py-0.5 rounded border font-mono text-[11px]"
+                    style={{
+                      background: model === pm ? "var(--accent-soft)" : "var(--bg)",
+                      borderColor: model === pm ? "var(--accent)" : "var(--border)",
+                      color: model === pm ? "var(--accent)" : "var(--ink-muted)",
+                    }}
+                  >
+                    {pm}
+                  </button>
+                ))}
               </div>
             )}
           </div>

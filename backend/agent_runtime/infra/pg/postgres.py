@@ -30,7 +30,6 @@ class PgOssStore(
     def __init__(self, dsn: Optional[str] = None, oss: Optional[MinioObjectStore] = None):
         super().__init__(dsn or os.getenv("PG_DSN", DEFAULT_PG_DSN))
         self.oss = oss or MinioObjectStore()
-        self.s3 = self.oss.client
 
 
 __all__ = ["PgOssStore"]

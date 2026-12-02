@@ -18,14 +18,16 @@ from agent_runtime.api.deps import (
 from agent_runtime.api.schemas import ModelConfigUpdateRequest
 from agent_runtime.framework.core.config import DEFAULT_BASE, PROVIDER_DEFAULT_BASE_URLS, call_sync_or_async
 from agent_runtime.framework.core.contracts import PROTOCOL_VERSION
-from agent_runtime.framework.core.security import AccessControlError, AuthorizationError, ResourceRef, enforce_check
+from agent_runtime.framework.core.model_step import filter_visible_tools
+from agent_runtime.framework.core.security import AccessControlError, ResourceRef
 
 router = APIRouter(tags=["System & Metadata"])
 
 
 @router.get("/health", summary="服务健康检查（PG + MinIO + LLM 模式）")
 def health(req: Request):
-    store = req.app.state.store
+    runtime = req.app.state.runtime
+    store = runtime.store
     store.rows("SELECT 1")
     store.oss.head_bucket()
     return {
@@ -35,7 +37,7 @@ def health(req: Request):
         "protocol_version": PROTOCOL_VERSION,
         "postgres": "ok",
         "minio": "ok",
-        **req.app.state.model.config.public(),
+        **runtime.model.config.public(),
     }
 
 
@@ -55,28 +57,24 @@ async def app_meta(req: Request):
             }
             for s in items
         ]
-    visible_tools = []
-    ac = runtime.access_controller
-    for s in runtime.registry.visible_specs(scope):
-        try:
-            await enforce_check(
-                ac,
-                scope,
-                "tool:list",
-                ResourceRef("tool", id=s.name, attrs={"risk_level": s.risk_level.value}),
-            )
-        except AuthorizationError:
-            continue
-        except AccessControlError as exc:
-            raise HTTPException(503, str(exc)) from exc
-        visible_tools.append(
-            {
-                "name": s.name,
-                "description": s.description,
-                "risk_level": s.risk_level.value,
-                "is_subagent": s.is_subagent,
-            }
+    try:
+        specs = await filter_visible_tools(
+            runtime.registry,
+            scope,
+            access_controller=runtime.access_controller,
+            include_subagents=True,
         )
+    except AccessControlError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    visible_tools = [
+        {
+            "name": s.name,
+            "description": s.description,
+            "risk_level": s.risk_level.value,
+            "is_subagent": s.is_subagent,
+        }
+        for s in specs
+    ]
     return {
         "sdk_version": SDK_VERSION,
         "protocol_version": PROTOCOL_VERSION,
@@ -99,15 +97,16 @@ async def app_meta(req: Request):
 
 @router.get("/config/model", summary="查询当前模型 Provider 配置")
 async def get_model(req: Request):
-    return req.app.state.model.config.public()
+    return req.app.state.runtime.model.config.public()
 
 
 @router.post("/config/model", summary="热更新当前进程模型配置")
 async def update_model(req: Request, payload: ModelConfigUpdateRequest):
+    runtime = req.app.state.runtime
     scope = await caller_scope_async(req)
     await require_access_async(req, scope, "system:update_model", ResourceRef("system"))
     body = payload.model_dump(exclude_none=True)
-    current = req.app.state.model.config
+    current = runtime.model.config
     if "mode" in body and "base_url" not in body:
         preset_url = PROVIDER_DEFAULT_BASE_URLS.get(str(body["mode"]).strip())
         if preset_url:
@@ -149,8 +148,13 @@ async def update_model(req: Request, payload: ModelConfigUpdateRequest):
         )
     if base.netloc != urlsplit(current.base_url).netloc and "api_key" not in body:
         cfg = replace(cfg, api_key="")
-    req.app.state.model.config = replace(cfg, base_url=cfg.base_url.rstrip("/"))
-    return req.app.state.model.config.public()
+    new_cfg = replace(cfg, base_url=cfg.base_url.rstrip("/"))
+    updater = getattr(runtime, "update_model_config", None)
+    if updater is not None:
+        updater(new_cfg)
+    else:
+        runtime.model.config = new_cfg
+    return runtime.model.config.public()
 
 
 metrics_router = APIRouter(tags=["Observability"])
@@ -159,6 +163,6 @@ metrics_router = APIRouter(tags=["Observability"])
 @metrics_router.get("/metrics", summary="Prometheus 指标暴露端点")
 def metrics(req: Request):
     return Response(
-        generate_latest(req.app.state.obs.prom),
+        generate_latest(req.app.state.runtime.obs.prom),
         headers={"Content-Type": CONTENT_TYPE_LATEST},
     )

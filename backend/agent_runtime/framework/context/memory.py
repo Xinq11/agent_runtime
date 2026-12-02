@@ -12,7 +12,7 @@ import json
 import os
 from typing import List, Sequence, Tuple
 
-from agent_runtime.framework.core.contracts import Message, estimate_tokens
+from agent_runtime.framework.core.contracts import Message, estimate_tokens, truncate_to_tokens
 
 
 class ContextWindowExceeded(ValueError):
@@ -88,21 +88,7 @@ def _msg_tokens(msg: Message) -> int:
 
 
 def _truncate_to_token_budget(text: str, budget_tokens: int) -> str:
-    if budget_tokens <= 0:
-        return ""
-    if estimate_tokens(text) <= budget_tokens:
-        return text
-    suffix = "\n...[truncated for context budget]"
-    if estimate_tokens(suffix) > budget_tokens:
-        suffix = ""
-    low, high = 0, len(text)
-    while low < high:
-        mid = (low + high + 1) // 2
-        if estimate_tokens(text[:mid] + suffix) <= budget_tokens:
-            low = mid
-        else:
-            high = mid - 1
-    return text[:low] + suffix
+    return truncate_to_tokens(text, budget_tokens, suffix="\n...[truncated for context budget]")
 
 
 def _group_atomic_messages(messages: List[Message]) -> List[List[Message]]:

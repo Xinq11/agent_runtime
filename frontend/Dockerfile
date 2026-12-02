@@ -3,6 +3,7 @@ WORKDIR /app
 COPY package.json ./
 RUN npm install --no-audit --no-fund
 COPY . .
+RUN npm test
 RUN npm run build
 
 FROM nginx:1.27-alpine

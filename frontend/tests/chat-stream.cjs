@@ -87,3 +87,35 @@ test('legacy tool events without an ID only complete unkeyed cards', () => {
     [{id: 'a', content: ''}]);
   assert.deepEqual(item.activities.map(a => a.phase), ['started', 'done']);
 });
+
+test('high-risk paused phase is preserved until approval resumes and subagent merges into one card', () => {
+  let items = [{id: 'a', content: ''}];
+  items = applyStreamEventToItem(items, 'a', 'tool_status', {
+    tool: 'submit_approval', tool_call_id: 'tc_hr', phase: 'started', args: {amount: 82000},
+  });
+  items = applyStreamEventToItem(items, 'a', 'tool_status', {
+    tool: 'submit_approval', tool_call_id: 'tc_hr', phase: 'paused', status: 'approval_required',
+  });
+  assert.equal(items[0].activities.length, 1);
+  assert.equal(items[0].activities[0].phase, 'paused');
+
+  // Subagent tool_status + subagent_status share one card via tool_call_id
+  items = applyStreamEventToItem(items, 'a', 'tool_status', {
+    tool: 'call_bi_analyst', tool_call_id: 'tc_sub_1', is_subagent: true, phase: 'started',
+  });
+  items = applyStreamEventToItem(items, 'a', 'subagent_status', {
+    role: 'bi_analyst', tool_call_id: 'tc_sub_1', phase: 'started', goal: '核查华东数据',
+  });
+  items = applyStreamEventToItem(items, 'a', 'subagent_status', {
+    role: 'bi_analyst', tool_call_id: 'tc_sub_1', phase: 'done', chars: 128,
+  });
+  items = applyStreamEventToItem(items, 'a', 'tool_status', {
+    tool: 'call_bi_analyst', tool_call_id: 'tc_sub_1', is_subagent: true, phase: 'done', ok: true, preview: '汇总完毕',
+  });
+  const subCards = items[0].activities.filter(a => a.kind === 'subagent');
+  assert.equal(subCards.length, 1);
+  assert.equal(subCards[0].name, 'bi_analyst');
+  assert.equal(subCards[0].phase, 'done');
+  assert.equal(subCards[0].detail, '完成 (128 字)');
+  assert.equal(subCards[0].preview, '汇总完毕');
+});

@@ -6,6 +6,7 @@ metadata so multi-replica stateless backends share the exact same workspace view
 
 from __future__ import annotations
 
+import asyncio
 import json
 import posixpath
 import re
@@ -55,7 +56,7 @@ def register_immutable_builtin_tools(
             return ToolResult("", "read", f"[invalid_path] {exc}", ok=False, error_code="invalid_path")
 
         if path == ".":
-            files = store.list_workspace_files(ctx.thread_id)
+            files = await asyncio.to_thread(store.list_workspace_files, ctx.thread_id)
             if not files:
                 return "当前会话工作区暂无文件。"
             return json.dumps(
@@ -77,7 +78,7 @@ def register_immutable_builtin_tools(
         if offset < 0 or limit < 1:
             return ToolResult("", "read", "[invalid_args] offset/limit invalid", ok=False, error_code="invalid_args")
 
-        content, meta, err = store.read_workspace_file(ctx.thread_id, path)
+        content, meta, err = await asyncio.to_thread(store.read_workspace_file, ctx.thread_id, path)
         if err or content is None:
             return ToolResult("", "read", f"[{err or 'file_not_found'}] {path}", ok=False, error_code=err or "file_not_found")
         total = len(content)
@@ -106,7 +107,8 @@ def register_immutable_builtin_tools(
             return ToolResult("", "write", "[file_too_large] max 1 MiB", ok=False, error_code="file_too_large")
 
         content_type = str(args.get("content_type") or "text/plain; charset=utf-8")
-        rec = store.write_workspace_file(
+        rec = await asyncio.to_thread(
+            store.write_workspace_file,
             ctx.thread_id,
             path,
             content,
@@ -142,8 +144,12 @@ def register_immutable_builtin_tools(
                 )
             except AccessControlError as exc:
                 return ToolResult("", "read_tool_output", f"[acl_error] {exc}", ok=False, error_code="acl_error")
-        page, error = store.read_tool_output_page(
-            ctx, args["ref_id"], args.get("offset", 0), args.get("limit", 4000)
+        page, error = await asyncio.to_thread(
+            store.read_tool_output_page,
+            ctx,
+            args["ref_id"],
+            args.get("offset", 0),
+            args.get("limit", 4000),
         )
         if error:
             return ToolResult("", "read_tool_output", f"[{error}]", ok=False, error_code=error)
@@ -156,10 +162,9 @@ def register_immutable_builtin_tools(
                 "读取当前会话工作区文件（支持文本/CSV/JSON/Markdown 及用户上传的 PDF/Word/Excel 附件；"
                 "传 path='.' 列出全部工作区文件，支持 offset/limit 分页读取）。"
             ),
-            required_args=(),
-            allowed_args=("path", "offset", "limit"),
             risk_level=RiskLevel.READ,
             handler=handle_read,
+            bypass_truncation=True,
             parameters_schema={
                 "type": "object",
                 "properties": {
@@ -177,8 +182,6 @@ def register_immutable_builtin_tools(
         ToolSpec(
             name="write",
             description="在当前会话工作区写入或更新文件（报告/CSV/Markdown/JSON，自动版本化存入 OSS）。",
-            required_args=("path", "content"),
-            allowed_args=("path", "content", "content_type"),
             risk_level=RiskLevel.WRITE,
             handler=handle_write,
             parameters_schema={
@@ -201,8 +204,6 @@ def register_immutable_builtin_tools(
                 "按字符偏移分页读取本人有权访问的超限落盘工具结果（ref_id）；"
                 "单页默认 4000 字符、上限 8000 字符，返回头包含 chars/has_more/next_offset。"
             ),
-            required_args=("ref_id",),
-            allowed_args=("ref_id", "offset", "limit"),
             risk_level=RiskLevel.READ,
             handler=handle_read_output,
             bypass_truncation=True,

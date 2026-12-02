@@ -134,15 +134,7 @@ class TestAgentRuntimeSDK(unittest.TestCase):
 
         asyncio.run(_run())
 
-    def test_07_prometheus_high_cardinality_guard_and_prefix_stability(self):
-        from agent_runtime.infra.plg.hub import validate_metric_labels
-
-        with self.assertRaises(ValueError):
-            validate_metric_labels({"trace_id": "tr_12345"})
-        with self.assertRaises(ValueError):
-            validate_metric_labels({"user_id": "u_999"})
-        self.assertEqual(validate_metric_labels({"mode": "deepseek"}), (("mode", "deepseek"),))
-
+    def test_07_prefix_stability(self):
         b = ContextBudget(max_window_tokens=2048, reserve_output_tokens=256)
         m1, _ = assemble_before_model(
             system_prompt="SYS",

@@ -30,6 +30,10 @@ def _split_history(messages: List[Message], tail_tokens: int) -> int:
 
 _CANCEL_NOTICE = "用户已中止该轮任务。已有结果可供追问，只有用户明确要求继续时才执行剩余步骤。"
 _CANCEL_LABEL = "已取消（须明确要求才继续）："
+_CANCEL_HISTORY_GUARD = (
+    "历史摘要或上文标记为已取消的任务，仅在明确要求时执行剩余部分；"
+    "用户追问旧任务时可回答已知事实，只有用户明确要求继续，才恢复执行；若换了话题，直接回答新问题。"
+)
 _CANCEL_REPLY_POLICY = (
     "用户刚打断任务，下一条消息如果只是问候，自然回应，可以顺口问一次要不要继续。"
     "例如「你好！要接着聊刚才的事吗？」整段问候最多两句，不复述进度或列步骤。"
@@ -213,13 +217,56 @@ class SessionCompactor:
                 )
         return merged
 
+    async def budget_snapshot(
+        self,
+        thread_id: str,
+        *,
+        system_prompt: str,
+        wire_overhead: int,
+        summary_text: str,
+        cursor: int,
+    ) -> dict:
+        """Compute live token-budget metrics using the same accounting as `prepare()`."""
+        budget = self.budget
+        fixed_tokens = _msg_tokens(Message("system", system_prompt.strip())) + wire_overhead
+        history_budget = budget.history_budget(fixed_tokens)
+        trigger_tokens = int(history_budget * budget.compact_trigger_ratio)
+        summary_tokens = estimate_tokens(summary_text) if summary_text.strip() else 0
+        read = getattr(self.store, "list_context_messages", self.store.list_messages)
+        active_messages = await asyncio.to_thread(read, thread_id, cursor) if thread_id else []
+        active_tokens = sum(_msg_tokens(m) for m in active_messages)
+        history_used_tokens = summary_tokens + active_tokens
+        return {
+            "max_window_tokens": budget.max_window_tokens,
+            "max_input_tokens": budget.max_input_tokens,
+            "fixed_tokens": fixed_tokens,
+            "history_budget": history_budget,
+            "compact_trigger_tokens": trigger_tokens,
+            "compact_trigger_ratio": budget.compact_trigger_ratio,
+            "summary_tokens": summary_tokens,
+            "active_tokens": active_tokens,
+            "history_used_tokens": history_used_tokens,
+            "total_prompt_tokens_est": fixed_tokens + history_used_tokens,
+        }
+
     async def prepare(self, ctx, *, system_prompt, wire_overhead, summary, cursor, recent, extras):
         """On overflow: reuse pending work, drop extras, fold old tool previews, then summarize."""
         budget = self.budget
-        if summary.startswith(_CANCEL_LABEL) or any(
+        last_user_idx = next(
+            (i for i in range(len(recent) - 1, -1, -1) if recent[i].role == "user"),
+            len(recent),
+        )
+        prior = recent[:last_user_idx]
+        just_cancelled = bool(
+            prior and prior[-1].role == "system" and "cancelled_request" in prior[-1].metadata
+        ) or (not prior and summary.startswith(_CANCEL_LABEL))
+        has_older_cancel = summary.startswith(_CANCEL_LABEL) or any(
             m.role == "system" and "cancelled_request" in m.metadata for m in recent
-        ):
+        )
+        if just_cancelled:
             system_prompt = f"{system_prompt}\n\n{_CANCEL_REPLY_POLICY}"
+        elif has_older_cancel:
+            system_prompt = f"{system_prompt}\n\n{_CANCEL_HISTORY_GUARD}"
         fixed = _msg_tokens(Message("system", system_prompt.strip())) + wire_overhead
         limit = budget.max_input_tokens - fixed
 
@@ -270,6 +317,8 @@ class SessionCompactor:
                         use_model=ctx.thread_id not in self.tasks,
                         trigger="emergency",
                     )
+                    if persist and history[cut - 1].msg_id is not None:
+                        cursor = history[cut - 1].msg_id
                     recent = recent[cut:]
                 # An oversized current tool group can be trimmed for this request only.
                 summary = _truncate_to_token_budget(summary, max(0, available - 16))
