@@ -1,6 +1,12 @@
 # Agent Runtime
 
-Agent Runtime 是面向客户应用的 Python SDK。运行时负责多轮对话、上下文预算、工具执行和人工审批。费用助手展示了客户团队如何接入 BI、差旅制度和 OA。React 工作台和客户门户可以使用同一套 HTTP / SSE 接口。[后端架构](docs/ARCHITECTURE.md) · [HTTP / SSE 接口](docs/API.md)
+Agent Runtime（AR）让你在 Python 服务中运行一个能对话、查资料、调用业务工具的 Agent。你提供模型配置和业务工具，AR 负责执行每一轮对话、保存结果，并在需要人工审批时暂停，收到决定后继续。
+
+仓库包含三部分：**核心 SDK、自带的 React 工作台、费用助手示例**。可以直接部署工作台，也可以让自己的前端通过 HTTP / SSE 接入，或在已有 Python 服务里调用 SDK。
+
+![AR 总体架构：接入方式、核心执行能力、客户系统与数据存储](docs/assets/ar-system.png)
+
+默认部署使用 PostgreSQL 和本地文件卷。费用助手在这套基础上接入 BI、差旅制度、OA 和 Prometheus / Loki / Grafana，展示一个客户应用怎样扩展 SDK。[后端架构](docs/ARCHITECTURE.md) · [HTTP / SSE 接口](docs/API.md)
 
 ## 运行单机服务
 
@@ -18,11 +24,15 @@ docker compose up -d --build
 - 接口返回的数据结构和请求体可以在本地查看。[OpenAPI](http://localhost:8000/docs)
 - 用 `docker compose logs -f backend` 查看运行事件。已知 Trace ID 时，执行 `docker compose logs --no-log-prefix backend | grep -F '实际的 Trace ID'` 即可关联该次运行的模型和工具事件。历史步骤也可通过 `GET /api/v1/state?trace_id=...` 查询。
 
-每个后端 worker 默认最多同时执行 8 个 Agent 任务、处理 2 个附件上传。在 `.env` 设置正整数 `AGENT_MAX_CONCURRENT_RUNS` 和 `AGENT_MAX_CONCURRENT_UPLOADS` 后重新创建后端即可调整。新对话和审批恢复共享运行名额，暂停等待人工审批时释放名额。满载时对应入口返回 `503` 和 `Retry-After`，仍可查询和停止运行。多个 worker 的名额相加，请根据目标机器的压测结果调整。
+## 一条消息在后端怎样执行
 
-同步工具调用由 `AGENT_MAX_SYNC_CALLS` 限制，默认每个进程 16 个。调用超时或取消后，名额持续保留到同步函数实际退出。同步工具使用独立线程池，身份解析与查询、停止请求可继续处理。关闭 runtime 会等待属于该实例的同步工具函数退出，因此客户工具访问外部服务时应设置自身的连接和读取超时。
+收到消息后，后端检查身份、会话状态和并发名额，再把历史消息、附件和可用工具交给模型。模型可以直接回答，也可以调用工具；工具结果会加入上下文，继续下一轮，直到生成回答或达到运行限制。
 
-通过自带 Nginx 访问时，新对话、审批恢复和文件上传还共用每个来源 IP 每秒 10 次、突发额度 20 次的入口限制，超额返回 `429`。直接连接后端端口或使用自有网关时，入口限频由部署方配置。若 Nginx 前还有代理，请在可信代理上按真实客户端限频，或配置 Nginx 的可信来源 IP。[入口配置](frontend/nginx.conf)
+![对话执行流程：接收请求、调用模型、执行工具与人工审批](docs/assets/ar-request-flow.png)
+
+高风险工具会先生成审批请求，等待用户决定。等待期间释放运行名额；同意后继续执行，拒绝则把拒绝结果交回模型。消息、运行状态和审批记录保存在数据库中，刷新页面后可以重新查询。
+
+前端通过 SSE 接收正文和执行事件。工作台先显示“生成中…”，再随着事件更新回答、工具状态和审批卡片。客户门户也可以使用同一套接口接入。[接口与事件格式](docs/API.md)
 
 ## 试用费用助手
 
@@ -48,24 +58,48 @@ from agent_runtime import AgentRuntimeApp, AuthScope, PgOssStore
 
 async def main():
     store = PgOssStore()
-    store.bootstrap()
-    app = AgentRuntimeApp(store=store)
+    store.open_pool()
+    app = None
     try:
+        store.bootstrap()
+        app = AgentRuntimeApp(store=store)
         result = await app.run_turn("帮我梳理待办清单", scope=AuthScope("u_alice"))
         print(result.get("final_answer"))
     finally:
-        await app.compactor.drain()
+        try:
+            if app is not None:
+                await app.shutdown()
+        finally:
+            store.close_pool()
 
 asyncio.run(main())
 ```
 
 直接调用 SDK 时，复用同一个 `AgentRuntimeApp` 实例以共享并发名额。满载时 `run_turn` 和 `resume_approval` 会抛出 `agent_runtime.CapacityExceeded`。同一会话有执行中或待审批的运行时，再次提交会收到冲突。客户端可以查询现有运行并恢复显示。
 
-## 客户二次开发与插件装配
+## 给 Agent 接入自己的业务
+
+最小的扩展就是一个 Python 函数。用 `@tool` 声明用途和风险等级，SDK 会根据函数参数生成模型可调用的工具定义：
+
+```python
+from agent_runtime import AgentRuntimeApp, RiskLevel, tool
+
+@tool(risk_level=RiskLevel.READ)
+def calculate_total(price: float, quantity: int) -> float:
+    """计算商品总价。"""
+    return price * quantity
+
+# 在上面的 main() 中，用这一行替换 app 的创建语句。
+app = AgentRuntimeApp(store=store, tools=[calculate_total])
+```
+
+业务能力多起来后，把它们放进一个 `AgentPlugin`，随客户包一起安装和加载。费用示例就是这种组织方式。
+
+![客户扩展方式：插件提供工具、知识检索、技能、子 Agent、执行钩子和业务接口](docs/assets/ar-extensions.png)
 
 SDK 核心负责会话、模型与工具循环、上下文预算、审批暂停与恢复。客户可以把业务工具、数据源和界面配置放进一个 `AgentPlugin`。工具注册表在 `AgentRuntimeApp` 构造完成时冻结，插件变更在下次创建实例或重启后端时生效。内置的 `read`、`write`、`read_tool_output` 是保留工具名。[插件接口](backend/agent_runtime/framework/core/protocols.py) · [运行时装配](backend/agent_runtime/framework/agent/app.py)
 
-### 给费用助手增加或移除一项能力
+### 哪些能力可以扩展，怎样移除
 
 | 客户要改什么 | 在哪里接入 | 怎样移除或替换 |
 | --- | --- | --- |
@@ -125,6 +159,22 @@ AGENT_EXTENSIONS=off uvicorn agent_runtime.api.main:app --port 8000
 | 观测与 PLG | Python 传 `obs=`。HTTP 使用 `create_app(observability=...)`，传入接收 `(store, client)` 的异步上下文管理器。费用服务在这里接入日志推送，并单独挂载 `/metrics`。 | 省略观测参数即使用 PostgreSQL Trace 和 stdout JSON 日志。加载费用业务插件与启用 PLG 是两个独立选择。 |
 | 前端 | 客户门户可直接调用聊天和审批恢复的 SSE 接口，通过会话与状态接口恢复历史、查询 Trace。 | 仓库自带 React 工作台。[HTTP / SSE 接口](docs/API.md) |
 | 持久化 | Python 构造器接受 `store=`，自定义实现须覆盖运行时使用的会话、事务、审批及文件操作。默认适配器的文件目录可通过 `AGENT_DATA_DIR` 配置。 | 内置 HTTP 入口固定创建 `PgOssStore`，使用 PostgreSQL 和本地文件。仓库提供这一套完整存储实现。[存储适配器](backend/agent_runtime/infra/pg/postgres.py) |
+
+## 部署时怎样控制负载
+
+默认配置适合先跑通服务。上线前根据机器配置和实际请求压测，在 `.env` 调整以下正整数参数，然后重新创建后端容器。
+
+| 配置 | 默认值 | 控制什么 |
+| --- | --- | --- |
+| `AGENT_MAX_CONCURRENT_RUNS` | 8 | 每个运行时实例同时执行的 Agent 任务数；新对话与审批恢复共用名额。 |
+| `AGENT_MAX_CONCURRENT_UPLOADS` | 2 | 每个运行时实例同时处理的附件上传数。 |
+| `AGENT_MAX_SYNC_CALLS` | 16 | 每个进程同时执行的同步工具调用数。 |
+
+HTTP 服务的每个 worker 都有自己的运行时实例，增加 worker 会增加总并发。运行或上传名额用完时，对应入口返回 `503` 和 `Retry-After`；查询和停止运行仍可处理。等待人工审批不占运行名额。
+
+同步工具在独立线程池中执行。超时或取消无法强制终止已经运行的同步函数，因此名额会保留到函数实际退出，关闭运行时也会等待这些函数。客户工具访问外部服务时，需要设置连接和读取超时。
+
+自带 Nginx 对新对话、审批恢复和上传共用每个来源 IP 每秒 10 次、突发额度 20 次的限制，超额返回 `429`。直接访问后端时，需要在自己的网关配置限频；Nginx 前还有代理时，应配置可信来源 IP 或在可信代理上限频。[入口配置](frontend/nginx.conf)
 
 ## 开发与验证
 
