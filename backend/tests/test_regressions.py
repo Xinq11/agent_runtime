@@ -282,8 +282,8 @@ class TestProductionRegressions(unittest.TestCase):
             # Verify no duplicate messages were fed into step-2 `before_model` after step-1 persistence!
             step2_msgs = [m for m in seen_model_inputs[1] if m.role != "system"]
             _assert_valid_tool_call_pairing(self, step2_msgs)
-            step2_tc_ids = [tc.id for m in step2_msgs if m.role == "assistant" for tc in m.tool_calls]
-            self.assertEqual(step2_tc_ids.count("tc_v1"), 1, "Step-1 tool_call was duplicated in step-2 prompt!")
+            step2_tools = [tc.name for m in step2_msgs if m.role == "assistant" for tc in m.tool_calls]
+            self.assertEqual(step2_tools, ["create_voucher"])
 
             # Now abort mid-flight while `slow_audit` is running!
             await app.abort_run(scope=scope, thread_id="th_bug3")
@@ -842,8 +842,8 @@ class TestProductionRegressions(unittest.TestCase):
                             "先查华东账单并同时发起两笔付款审批",
                             [
                                 ToolCall("tc_rd", "expensive_read", {"region": "华东"}),
-                                ToolCall("tc_hr1", "batch_payout", {"vendor": "供应商A", "amount": 1000}),
-                                ToolCall("tc_hr2", "batch_payout", {"vendor": "供应商B", "amount": 2000}),
+                                ToolCall("same", "batch_payout", {"vendor": "供应商A", "amount": 1000}),
+                                ToolCall("same", "batch_payout", {"vendor": "供应商B", "amount": 2000}),
                             ],
                         )
                     return Message(
@@ -857,7 +857,7 @@ class TestProductionRegressions(unittest.TestCase):
                 tools=[expensive_read, batch_payout],
             )
 
-            # 1. Initial turn runs `expensive_read` ONCE, then pauses on `tc_hr1`
+            # The initial turn runs the read once, then pauses for the first payout.
             p1 = await app.run_turn("批量付款", thread_id="th_batch_hr", scope=scope)
             self.assertEqual(read_executions, ["华东"])
             self.assertEqual(payout_executions, [])
@@ -868,13 +868,15 @@ class TestProductionRegressions(unittest.TestCase):
             # 2. Reject 1st high-risk tool -> pauses on 2nd high-risk tool WITHOUT re-running `expensive_read`!
             p2 = await app.resume_approval(
                 thread_id="th_batch_hr",
-                decision=ApprovalDecision(review_id=rev1, approved=False, approver_id=scope.user_id),
+                decision=ApprovalDecision(review_id=rev1, approved=False, approver_id=scope.user_id,
+                                          reason="缺少凭证"),
                 scope=scope,
             )
             self.assertEqual(read_executions, ["华东"])
             self.assertEqual(payout_executions, [])
             self.assertEqual(len(p2["__interrupt__"]), 1)
             rev2 = p2["__interrupt__"][0]["review_id"]
+            self.assertEqual(store.get_approval_ticket(rev1).reason, "缺少凭证")
             self.assertEqual(p2["__interrupt__"][0]["summary"]["args"]["vendor"], "供应商B")
 
             # 3. Approve 2nd high-risk tool -> executes `供应商B` cleanly with ZERO `approval_mismatch`!
@@ -886,9 +888,11 @@ class TestProductionRegressions(unittest.TestCase):
             self.assertNotIn("__interrupt__", done)
             self.assertEqual(read_executions, ["华东"])
             self.assertEqual(payout_executions, [("供应商B", 2000)])
-            self.assertIn("tc_rd=READ_OK:华东", done["final_answer"])
+            read_call, first, second = next(m.tool_calls for m in store.list_messages("th_batch_hr") if m.tool_calls)
+            self.assertEqual(len({read_call.id, first.id, second.id}), 3)
+            self.assertIn(f"{read_call.id}=READ_OK:华东", done["final_answer"])
             self.assertIn("approval_rejected", done["final_answer"])
-            self.assertIn("tc_hr2=PAID:供应商B:2000", done["final_answer"])
+            self.assertIn(f"{second.id}=PAID:供应商B:2000", done["final_answer"])
 
             # Verify root `chat` span status updated to `ok` and `approval_wait` / `approval_resume` spans recorded
             spans = store.list_spans(done["trace_id"])
@@ -912,8 +916,11 @@ class TestProductionRegressions(unittest.TestCase):
             )
             self.assertEqual(read_executions, ["华东"])
             self.assertEqual(payout_executions, [("供应商A", 1000), ("供应商B", 2000)])
-            self.assertIn("tc_hr1=PAID:供应商A:1000", done_both["final_answer"])
-            self.assertIn("tc_hr2=PAID:供应商B:2000", done_both["final_answer"])
+            first_id = pa["__interrupt__"][0]["summary"]["tool_call_id"]
+            second_id = pa2["__interrupt__"][0]["summary"]["tool_call_id"]
+            self.assertNotEqual(first_id, second_id)
+            self.assertIn(f"{first_id}=PAID:供应商A:1000", done_both["final_answer"])
+            self.assertIn(f"{second_id}=PAID:供应商B:2000", done_both["final_answer"])
 
         asyncio.run(_run())
 

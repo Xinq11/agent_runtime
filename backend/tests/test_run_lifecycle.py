@@ -102,6 +102,52 @@ class TestRunLifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((receipt.content, keys), ("created", [receipt.metadata["op_key"]]))
         await app.compactor.drain()
 
+    async def test_approval_completes_when_trace_history_is_offline(self):
+        from agent_runtime.api.state import runtime_state
+
+        writes = []
+
+        @tool(risk_level=RiskLevel.HIGH_RISK)
+        def submit(ctx):
+            writes.append(ctx.op_key)
+            return "receipt"
+
+        class Model:
+            async def generate(self, *, messages, **kwargs):
+                if messages[-1].role == "tool":
+                    return Message("assistant", "done")
+                return Message("assistant", "", [ToolCall("one", "submit", {})])
+
+        app = AgentRuntimeApp(store=self.store, model=Model(), tools=[submit])
+        tid = "trace-offline"
+        paused = await app.run_turn("submit", thread_id=tid, scope=self.scope)
+        ticket = paused["__interrupt__"][0]
+        trace = paused["trace_id"]
+        def root():
+            return next(span for span in self.store.list_spans(trace) if span.operation_name == "chat")
+        before = root()
+        req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(runtime=app)),
+                              headers={"X-User-Id": self.scope.user_id})
+        decision = ApprovalDecision(ticket["review_id"], True, self.scope.user_id)
+        with self.assertLogs("agent_runtime", level="ERROR"), \
+             patch.object(self.store, "list_spans", side_effect=OSError("trace offline")), \
+             patch.object(app.obs, "trace_logs", side_effect=OSError("logs offline")):
+            snapshot = await runtime_state(req, thread_id=tid)
+            self.assertEqual((snapshot["spans"], snapshot["events"]), ([], []))
+            self.assertEqual(snapshot["active_run"]["status"], "paused")
+            self.assertEqual(snapshot["approvals"][0]["review_id"], ticket["review_id"])
+            result = await app.resume_approval(thread_id=tid, decision=decision, scope=self.scope)
+
+        self.assertEqual((result["status"], result["final_answer"]), ("completed", "done"))
+        self.assertEqual(self.store.get_run(paused["run_id"]).status, "completed")
+        self.assertIsNotNone(self.store.get_approval_ticket(ticket["review_id"]).consumed_at)
+        receipt, = [m for m in self.store.list_messages(tid) if m.role == "tool"]
+        self.assertEqual((writes, receipt.content), ([ticket["op_key"]], "receipt"))
+        self.assertEqual(root(), before)
+        self.assertTrue(any(s.operation_name == "approval_resume" and s.status == "ok"
+                            for s in self.store.list_spans(trace)))
+        await app.compactor.drain()
+
     async def test_concurrent_sdk_and_http_retries_share_one_write(self):
         started, release = asyncio.Event(), asyncio.Event()
         writes = []
@@ -177,8 +223,10 @@ class TestRunLifecycle(unittest.IsolatedAsyncioTestCase):
             rid = self.store.find_request_run_id(self.scope.user_id, "slow", "req")
             run = self.store.get_run(rid)
             self.assertEqual((run.status, run.error_detail), ("failed", str(failure.exception)))
-            receipts = [m for m in self.store.list_messages("slow") if m.role == "tool"]
-            self.assertEqual([m.tool_call_id for m in receipts], ["a", "b"])
+            history = self.store.list_messages("slow")
+            calls_in_batch = next(m.tool_calls for m in history if m.tool_calls)
+            receipts = [m for m in history if m.role == "tool"]
+            self.assertEqual([m.tool_call_id for m in receipts], [c.id for c in calls_in_batch])
             self.assertIn("write_outcome_unknown", receipts[0].content)
             with self.assertRaises(RunConflictError):
                 await app.run_turn("dispatch", scope=self.scope, thread_id="slow", request_id="req")
@@ -186,6 +234,63 @@ class TestRunLifecycle(unittest.IsolatedAsyncioTestCase):
             release.set()
         self.assertTrue(await asyncio.to_thread(written.wait, 2))
         self.assertEqual(calls, ["first"])
+
+    async def test_chained_approvals_start_individual_deadlines_and_reject_late_decisions(self):
+        import httpx
+        from fastapi import FastAPI
+        from agent_runtime.api import approvals
+
+        writes = []
+
+        @tool(risk_level=RiskLevel.HIGH_RISK)
+        def submit(number: int):
+            writes.append(number)
+            return "saved"
+
+        class Model:
+            async def generate(self, **kwargs):
+                return Message("assistant", tool_calls=[
+                    ToolCall("a", "submit", {"number": 1}), ToolCall("b", "submit", {"number": 2})])
+
+        app = AgentRuntimeApp(store=self.store, tools=[submit], model=Model())
+        api = FastAPI()
+        api.include_router(approvals.router)
+        api.state.runtime = app
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://test",
+                                     headers={"X-User-Id": self.scope.user_id}) as client:
+            for approved in (True, False):
+                tid = f"deadline-{approved}"
+                paused = await app.run_turn("submit both", scope=self.scope, thread_id=tid)
+                first, = paused["__interrupt__"]
+                self.assertEqual(self.store.rows("SELECT review_id FROM tool_approvals WHERE thread_id=%s", (tid,)),
+                                 [{"review_id": first["review_id"]}])
+                resumed = await app.resume_approval(thread_id=tid, scope=self.scope,
+                    decision=ApprovalDecision(first["review_id"], True, self.scope.user_id))
+                second, = resumed["__interrupt__"]
+                self.assertGreater(second["expires_at"], first["expires_at"])
+                with self.store.transaction() as cur:
+                    cur.execute("UPDATE tool_approvals SET expires_at=now() WHERE review_id=%s",
+                                (second["review_id"],))
+                resp = await client.post(f"/approvals/{second['review_id']}/resume/sse",
+                                         json={"approved": approved, "thread_id": tid, "reason": "too late"})
+                self.assertEqual(resp.status_code, 410, resp.text)
+                self.assertIsNotNone(self.store.get_approval_ticket(first["review_id"]).consumed_at)
+                ticket = self.store.get_approval_ticket(second["review_id"])
+                self.assertEqual((ticket.decision, ticket.consumed_at, ticket.approver_id, ticket.reason),
+                                 ("pending", None, None, ""))
+                self.assertEqual(self.store.get_run(paused["run_id"]).status, "cancelled")
+                receipts = [m for m in self.store.list_messages(tid) if m.role == "tool"]
+                self.assertEqual([m.metadata["ok"] for m in receipts], [True, False])
+                self.assertIn("审批已过期", receipts[1].content)
+        # A fresh submission also releases an expired run when nobody clicked its ticket.
+        tid = "expired-before-next-turn"
+        stale = await app.run_turn("first turn", scope=self.scope, thread_id=tid)
+        with self.store.transaction() as cur:
+            cur.execute("UPDATE tool_approvals SET expires_at=now() WHERE run_id=%s", (stale["run_id"],))
+        replacement = await app.run_turn("next turn", scope=self.scope, thread_id=tid)
+        self.assertEqual(replacement["status"], "paused")
+        self.assertEqual(self.store.get_run(stale["run_id"]).status, "cancelled")
+        self.assertEqual(writes, [1, 1])
 
     async def test_http_approval_timeout_and_request_location(self):
         import json
@@ -216,8 +321,10 @@ class TestRunLifecycle(unittest.IsolatedAsyncioTestCase):
             first.raise_for_status()
             events = [json.loads(l[5:]) for l in first.text.splitlines() if l.startswith("data:")]
             ticket = events[-1]["payload"]["interrupts"][0]
-            resumed = await client.post(f"/api/v1/approvals/{ticket['review_id']}/resume/sse",
-                                        json={"approved": True, "thread_id": ticket["thread_id"]})
+            with patch.object(self.store, "save_span", side_effect=OSError("span storage offline")), \
+                 self.assertLogs("agent_runtime", level="ERROR"):
+                resumed = await client.post(f"/api/v1/approvals/{ticket['review_id']}/resume/sse",
+                                            json={"approved": True, "thread_id": ticket["thread_id"]})
             resumed.raise_for_status()
             self.assertIn("event: error", resumed.text)
             self.assertIn(keys[0], resumed.text)
@@ -549,11 +656,15 @@ class TestRunLifecycle(unittest.IsolatedAsyncioTestCase):
             paused = await app.run_turn("submit", thread_id=mode, scope=self.scope)
             rid = paused["run_id"]
             review_id = paused["__interrupt__"][0]["review_id"]
-            decision = ApprovalDecision(review_id, True, self.scope.user_id)
+            decision = ApprovalDecision(review_id, True, self.scope.user_id, "核对通过")
             original = self.store.begin_approval_resume
             previous = len(writes)
             if mode in ("restart", "boot"):
                 original(rid, decision)
+                original(rid, decision)
+                with self.assertRaises(RunStateError):
+                    original(rid, ApprovalDecision(review_id, True, self.scope.user_id, "另一条备注"))
+                self.assertEqual(self.store.get_approval_ticket(review_id).reason, decision.reason)
                 self.assertEqual(app.run_service.reap_stale_runs(stale_after_sec=0), 0)
                 self.assertEqual(self.store.get_run(rid).status, "paused")
                 app = AgentRuntimeApp(store=self.store, tools=[submit], model=Model())

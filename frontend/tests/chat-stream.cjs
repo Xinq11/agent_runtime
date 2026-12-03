@@ -3,9 +3,9 @@ const test = require('node:test');
 // Load the real client and reducer with the project's existing TypeScript dev dependency.
 const fs = require('node:fs');
 const ts = require('typescript');
-require.extensions['.ts'] = (mod, file) => {
+require.extensions['.tsx'] = require.extensions['.ts'] = (mod, file) => {
   const {outputText} = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
-    compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020},
+    compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, jsx: ts.JsxEmit.ReactJSX},
   });
   mod._compile(outputText, file);
 };
@@ -13,6 +13,79 @@ const {streamChatSSE, streamApprovalResumeSSE} = require('../src/shared/api/clie
 const {applyStreamEventToItem} = require('../src/features/chat/sseReducer.ts');
 const {buildEChartsOption} = require('../src/shared/components/chartOptions.ts');
 const {tryParseChartSpec} = require('../src/shared/components/chartSpec.ts');
+const {restoreChatHistory} = require('../src/features/chat/chatHistory.ts');
+const {ChartBlock} = require('../src/shared/components/ChartBlock.tsx');
+const {createElement} = require('react');
+const {renderToString} = require('react-dom/server');
+
+test('chart cards render object titles and ignore malformed display labels', () => {
+  const title = {text: 'Q3 费用'};
+  for (const chart of [
+    {type: 'bar', title, x: ['7月'], data: [52]},
+    {type: 'pie', title, data: [{name: '住宿', value: 52}]},
+    {title, series: [{type: 'bar', data: [52]}]},
+    {echartsOption: {title, series: [{type: 'bar', data: [52]}]}},
+  ]) {
+    const spec = tryParseChartSpec(JSON.stringify({...chart, unit: {}, unitRight: []}));
+    assert.equal(spec.title, title.text);
+    assert.equal(spec.unit, undefined);
+    assert.equal(spec.unitRight, undefined);
+    assert.match(renderToString(createElement(ChartBlock, {spec})), /Q3 费用/);
+  }
+  const spec = tryParseChartSpec(JSON.stringify({type: 'bar', title: {text: {}}, x: ['7月'], data: [52]}));
+  assert.equal(spec.series[0].name, '数值');
+  assert.match(renderToString(createElement(ChartBlock, {spec})), /数据可视化图表/);
+});
+
+test('approval card reports consumption only when the server has recorded it', () => {
+  const {ApprovalCard} = require('../src/features/chat/ApprovalCard.tsx');
+  const render = (decision, consumed_at, status) => renderToString(createElement(ApprovalCard, {
+    itemId: 'a', ticket: {decision, consumed_at, review_id: 'r', tool_name: 'submit', summary: {}}, status,
+    onDecision: () => {},
+  }));
+  assert.match(render('approved', null), /已同意，票据未消费/);
+  assert.match(render('approved', 123), /已同意并消费审批票据/);
+  assert.match(render('rejected', null), /已拒绝执行/);
+  assert.match(render('pending', null, 'unknown'), /审批结果待确认/);
+});
+
+test('reloading an expired approval shows its cancellation reason and removes the action', () => {
+  const [turn] = restoreChatHistory([
+    {role: 'assistant', tool_calls: [{id: 'call', name: 'submit'}]},
+    {role: 'tool', tool_call_id: 'call', content: '[cancelled] 审批已过期', metadata: {ok: false, cancelled: true}},
+  ], {active_run: null, approvals: []});
+  assert.equal(turn.approval, undefined);
+  assert.equal(turn.activities[0].phase, 'error');
+  assert.equal(turn.activities[0].detail, '审批已过期');
+});
+
+test('restoring and resuming an approval keeps each same-name call on one card', () => {
+  const tool = 'submit_approval';
+  const messages = [
+    {role: 'user', content: '提交审批'},
+    {role: 'assistant', tool_calls: ['first', 'second', 'queued'].map(id => ({id, name: tool}))},
+    {role: 'tool', tool_call_id: 'first', content: 'APR-1', metadata: {ok: true}},
+  ];
+  const ticket = {run_id: 'r', decision: 'pending', review_id: 'a', tool_name: tool,
+    summary: {tool_call_id: 'second', args: {amount: 52}}};
+  const snap = {active_run: {status: 'paused', run_id: 'r', trace_id: 'tr'}, approvals: [ticket]};
+  const items = restoreChatHistory(messages, snap);
+  const turn = items.at(-1);
+  assert.deepEqual(turn.activities.map(a => [a.toolCallId, a.phase]), [['first', 'done'], ['second', 'paused']]);
+  assert.equal(turn.approval, ticket);
+  const resumed = applyStreamEventToItem(items, turn.id, 'tool_status',
+    {tool, tool_call_id: 'second', phase: 'done', ok: true}).at(-1);
+  assert.deepEqual(resumed.activities.map(a => a.id), turn.activities.map(a => a.id));
+  assert.equal(resumed.activities[1].phase, 'done');
+  assert.deepEqual(resumed.activities[1].args, {amount: 52});
+
+  // The state snapshot may have been read immediately before another client decided.
+  const decided = restoreChatHistory([...messages,
+    {role: 'tool', tool_call_id: 'second', metadata: {ok: false}, content: 'rejected'}], snap).at(-1);
+  assert.equal(decided.approval, undefined);
+  assert.deepEqual(decided.activities.map(a => a.phase), ['done', 'error']);
+});
+
 test('pie and funnel accept named slices in a series, at the root, or paired with labels', () => {
   const data = [{name:'住宿超标',value:46000},{name:'机票超标',value:24000},{name:'餐饮交通',value:12000}];
   for (const type of ['pie', 'funnel']) {

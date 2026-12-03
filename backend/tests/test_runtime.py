@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 import unittest
 
 from agent_runtime import (
@@ -206,14 +206,28 @@ class TestAgentRuntimeSDK(unittest.TestCase):
 
             @tool
             def mixed(rows: list[dict[str, int | str]], pair: tuple[int, str]):
-                return "ok"
+                return type(pair).__name__
 
             app = AgentRuntimeApp(store=get_test_store(), tools=[mixed])
             good = {"rows": [{"amount": 3, "unit": "kg"}], "pair": [1, "A"]}
-            self.assertTrue((await app.gateway.execute_one(ToolCall("mixed", "mixed", good), ctx)).ok)
+            self.assertEqual((await app.gateway.execute_one(ToolCall("mixed", "mixed", good), ctx)).content, "tuple")
             for invalid in ({**good, "rows": [{"unit": False}]}, {**good, "pair": [1, 2]}):
                 result = await app.gateway.execute_one(ToolCall("mixed", "mixed", invalid), ctx)
                 self.assertEqual(result.error_code, "invalid_args")
+
+            @tool
+            def labels(groups: dict[str, set[tuple[int, str]]] | None = None):
+                if groups is None:
+                    return "default"
+                return str(len(groups["labels"].union({(2, "B")})))
+
+            app = AgentRuntimeApp(store=get_test_store(), tools=[labels])
+            raw = {"groups": {"labels": [[1, "A"], [1, "A"]]}}
+            typed = await app.gateway.execute_one(ToolCall("labels", "labels", raw), ctx)
+            self.assertEqual(typed.content, "2")
+            self.assertEqual(raw["groups"]["labels"], [[1, "A"], [1, "A"]])
+            for args in ({}, {"groups": None}):
+                self.assertEqual((await labels.handler(args, ctx)), "default")
 
             @tool
             def quantity(context: ExecutionContext, limit: int | None):
@@ -229,6 +243,27 @@ class TestAgentRuntimeSDK(unittest.TestCase):
             self.assertEqual(bad.error_code, "invalid_args")
 
         asyncio.run(_run())
+
+    def test_tool_dictionary_key_contract(self):
+        def lookup(amounts: dict[int, float]) -> "ExternalReceipt":
+            return amounts[7]
+
+        with self.assertRaisesRegex(TypeError, r"lookup\.amounts: .*dict\[str, T\]"):
+            tool(lookup)
+
+        def nested(groups: list[Dict[str, tuple[str, Dict[int, float] | None]]]):
+            return groups
+
+        with self.assertRaisesRegex(TypeError, r"nested\.groups: .*dict\[str, T\]"):
+            tool(nested)
+
+        @tool
+        def valid(amounts: Dict[str, float], raw: dict, extra: dict[Any, int]) -> "ExternalReceipt":
+            return amounts["07"], amounts["7"], raw["7"], extra["7"]
+
+        values = {"amounts": {"07": 1.5, "7": 2.5}, "raw": {"7": "raw"}, "extra": {"7": 3}}
+        self.assertEqual(valid.parameters_schema["properties"]["amounts"]["additionalProperties"], {"type": "number"})
+        self.assertEqual(asyncio.run(valid.handler(values, None)), (1.5, 2.5, "raw", 3))
 
     def test_09_immutable_builtin_read_write_multi_write_and_freeze(self):
         async def _run():

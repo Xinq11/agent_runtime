@@ -44,6 +44,7 @@ class ApprovalTicket:
     approver_id: Optional[str] = None
     consumed_at: Optional[float] = None
     run_id: str = ""
+    reason: str = ""
 
 
 @dataclass

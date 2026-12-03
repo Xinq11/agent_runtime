@@ -11,7 +11,7 @@ from typing import Any, Callable, Dict, Optional
 from agent_runtime.framework.context.compaction import SessionCompactor
 from agent_runtime.framework.context.memory import ContextBudget
 from agent_runtime.framework.context.session_request import prepare_session_request
-from agent_runtime.framework.core.config import log_event, open_span_async, persist_span, uid
+from agent_runtime.framework.core.config import log_event, open_span_async, persist_span, read_spans, uid
 from agent_runtime.framework.core.contracts import (
     AuthScope,
     ExecutionContext,
@@ -203,17 +203,15 @@ def build_agent_loop(
                     raise
 
             await gateway.execute_batch(ordinary, ctx, counts, on_result=save_result)
-            tickets = []
             for call in high_risk:
                 try:
                     result = await gateway.execute_one(call, ctx, counts)
                 except ApprovalRequired as pause:
-                    tickets.append(asdict(pause.ticket))
-                else:
-                    await save_result(result)
-                    result.raise_for_write_failure()
+                    return [asdict(pause.ticket)]
+                await save_result(result)
+                result.raise_for_write_failure()
             completed.clear()
-            return tickets[:1]
+            return []
 
         final, tickets, step = await run_model_tool_loop(
             ctx, generate, dispatch, step=state["step"], pending=message
@@ -273,24 +271,15 @@ async def invoke_phase(
     # Approval resume phase: record human-wait interval separately so `gapRow` never counts
     # human review time as scheduling overhead, and update root span status cleanly.
     resume_ms = int(time.time() * 1000)
-    prev_root: Optional[SpanRecord] = None
-    if hasattr(store, "list_spans"):
-        existing = await asyncio.to_thread(store.list_spans, trace)
-        prev_root = next((s for s in existing if s.span_id == root_id), None)
-        if prev_root is not None:
-            wait_start = prev_root.start_ms + max(1, prev_root.duration_ms)
-            if resume_ms > wait_start:
-                wait_sp = SpanRecord(
-                    trace,
-                    uid("sp")[:13],
-                    root_id,
-                    "agent-runtime",
-                    "approval_wait",
-                    wait_start,
-                    resume_ms - wait_start,
-                    "ok",
-                )
-                await persist_span(store, wait_sp)
+    existing = await asyncio.to_thread(read_spans, store, trace)
+    prev_root = next((span for span in existing or () if span.span_id == root_id), None)
+    if prev_root is not None:
+        wait_start = prev_root.start_ms + max(1, prev_root.duration_ms)
+        if resume_ms > wait_start:
+            await persist_span(store, SpanRecord(
+                trace, uid("sp")[:13], root_id, "agent-runtime", "approval_wait",
+                wait_start, resume_ms - wait_start, "ok",
+            ))
 
     terminal_status = "error"
     try:
@@ -310,16 +299,11 @@ async def invoke_phase(
         terminal_status = "cancelled"
         raise
     finally:
-        end_ms = int(time.time() * 1000)
-        root_start = prev_root.start_ms if prev_root is not None else start_ms
-        updated_root = SpanRecord(
-            trace,
-            root_id,
-            None,
-            "agent-runtime",
-            "chat",
-            root_start,
-            max(1, end_ms - root_start),
-            terminal_status,
-        )
-        await persist_span(store, updated_root)
+        # A failed read cannot establish the original start time. Keep the stored root intact.
+        if existing is not None:
+            end_ms = int(time.time() * 1000)
+            root_start = prev_root.start_ms if prev_root is not None else start_ms
+            await persist_span(store, SpanRecord(
+                trace, root_id, None, "agent-runtime", "chat", root_start,
+                max(1, end_ms - root_start), terminal_status,
+            ))

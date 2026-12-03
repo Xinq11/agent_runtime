@@ -11,12 +11,48 @@ import httpx
 from agent_runtime import AgentRuntimeApp, AgentMiddleware, AuthScope, ExecutionContext, Message, RiskLevel, ToolCall, tool
 from agent_runtime.framework.context.session_request import prepare_session_request
 from agent_runtime.framework.core.config import ModelSettings
-from agent_runtime.framework.core.model_step import TOOL_RETRY_NOTICE
+from agent_runtime.framework.core.model_step import TOOL_RETRY_NOTICE, wire_message
 from agent_runtime.infra.llm.provider import OpenAICompatibleProvider
 from tests._pg_harness import reset_test_db
 
 
 class ModelLoopTests(unittest.IsolatedAsyncioTestCase):
+    async def test_same_provider_id_yields_separate_writes_receipts_and_events(self):
+        store = reset_test_db()
+        writes, events, requests = [], [], []
+
+        @tool(risk_level=RiskLevel.WRITE)
+        def record(value: str, ctx):
+            writes.append((value, ctx.tool_call_id, ctx.op_key))
+            return value
+
+        class Model:
+            async def generate(self, *, messages, **kwargs):
+                requests.append([wire_message(m) for m in messages])
+                values = {1: ["A", "B"], 2: ["C"]}.get(len(requests), [])
+                calls = [ToolCall("same", "record", {"value": v}) for v in values]
+                return Message("assistant", "" if calls else "done", calls)
+
+        async def on_event(event):
+            if event.event == "tool_status":
+                events.append((event.data["phase"], event.data["tool_call_id"]))
+
+        app = AgentRuntimeApp(store=store, model=Model(), tools=[record], on_event=on_event)
+        result = await app.run_turn("record A, B, C", thread_id="writes")
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual([v for v, _, _ in writes], ["A", "B", "C"])
+        ids = [cid for _, cid, _ in writes]
+        self.assertEqual(len(set(ids)), 3)
+        self.assertEqual(len({key for _, _, key in writes}), 3)
+        for phase in ("started", "done"):
+            self.assertEqual([cid for p, cid in events if p == phase], ids)
+        stored = [wire_message(m) for m in store.list_messages("writes")]
+        for history in (stored, requests[-1]):
+            self.assertEqual([c["id"] for m in history for c in m.get("tool_calls", [])], ids)
+            self.assertEqual([(m["tool_call_id"], m["content"]) for m in history if m["role"] == "tool"],
+                             list(zip(ids, ["A", "B", "C"])))
+        await app.compactor.drain()
+
     async def test_abort_keeps_finished_parallel_read_in_transcript_order(self):
         store = reset_test_db()
         fast_done = asyncio.Event()
@@ -41,7 +77,7 @@ class ModelLoopTests(unittest.IsolatedAsyncioTestCase):
         async def on_event(event):
             if event.event == "tool_status" and event.data["phase"] == "done":
                 statuses.append((event.data["tool_call_id"], event.data["status"]))
-                if event.data["tool_call_id"] == "fast":
+                if event.data["tool"] == "read_fast":
                     fast_done.set()
 
         class Model:
@@ -59,11 +95,13 @@ class ModelLoopTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(asyncio.gather(fast_done.wait(), slow_started.wait()), 5)
         await app.abort_run(scope=scope, thread_id="parallel")
         self.assertEqual((await asyncio.wait_for(task, 5))["status"], "cancelled")
-        self.assertEqual(statuses, [("fast", "ok"), ("slow", "cancelled")])
+        turn = store.list_messages("parallel")
+        slow, fast = next(m.tool_calls for m in turn if m.tool_calls)
+        self.assertEqual(statuses, [(fast.id, "ok"), (slow.id, "cancelled")])
         await app.run_turn("hi", thread_id="parallel", scope=scope)
-        for history in (store.list_messages("parallel"), requests[-1]):
+        for history in (turn, requests[-1]):
             results = [m for m in history if m.role == "tool"]
-            self.assertEqual([m.tool_call_id for m in results], ["slow", "fast"])
+            self.assertEqual([m.tool_call_id for m in results], [slow.id, fast.id])
             self.assertTrue(results[0].metadata["cancelled"])
             self.assertEqual(results[1].content, "verified")
         self.assertEqual(len(requests), 2)
@@ -163,8 +201,8 @@ class ModelLoopTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(any(m.get("tool_calls") for m in payloads[1]["messages"]))
                 history = store.list_messages(name)
                 self.assertFalse(any(TOOL_RETRY_NOTICE.strip() in m.content for m in history))
-                calls = [call.id for m in history for call in m.tool_calls]
-                self.assertEqual(calls, ["new"] if name == "recovered" else [])
+                orders = [call.args["order"] for m in history for call in m.tool_calls]
+                self.assertEqual(orders, ["confirmed"] if name == "recovered" else [])
 
     async def test_subagent_regenerates_with_its_private_scope_and_budget(self):
         from agent_runtime.framework.tools.subagent import SubAgentProfile

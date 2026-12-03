@@ -30,7 +30,9 @@ docker compose -f docker-compose.yml -f examples/enterprise_expense/compose.yml 
 
 同一条命令也会启动 Prometheus、Loki 和 Grafana。用刚才审批的 Trace ID 可以查看这笔业务的日志与耗时。[查询指标、日志和审批瀑布图](examples/enterprise_expense/README.md)
 
-## 在 Python 中使用
+## 把 SDK 嵌入已有 Python 服务（可选）
+
+如果你希望在自己的 Python 后端进程里直接调用 Agent，可以按本节接入。通过 Docker 运行工作台或通过 HTTP/SSE 调用 AR 后端时，可以跳过本节。
 
 Python 3.10 及以上可执行 `python -m pip install -e ./backend`。准备 PostgreSQL 数据库，导出 `PG_DSN` 和 `LLM_API_KEY`。本地文件目录由 `AGENT_DATA_DIR` 指定，默认使用当前目录的 `.agent_data/`。需要解析办公文档、图片或 PDF 视觉页时，安装 `python -m pip install -e "./backend[docs]"`。HTTP 服务镜像已经安装服务端和文档解析依赖。[依赖清单](backend/pyproject.toml)
 
@@ -51,14 +53,72 @@ async def main():
 asyncio.run(main())
 ```
 
-客户包可以通过 `AgentRuntimeApp(extensions=[...])` 或 HTTP 服务的 `AGENT_EXTENSIONS=module:Symbol` 加载。直接嵌入 SDK 时，通过 `app.bootstrap_extensions()` 初始化客户表。工具用 `@tool` 声明参数和风险级别，写工具将 `ctx.op_key` 交给下游业务系统去重。同一会话有执行中或待审批的运行时，再次提交会收到冲突；客户端可以查询现有运行并恢复显示。
+同一会话有执行中或待审批的运行时，再次提交会收到冲突。客户端可以查询现有运行并恢复显示。
 
-| 扩展需求 | 客户接入点 |
-| --- | --- |
-| 知识库和操作规程 | `RagProvider.retrieve` 为 `search_knowledge` 提供检索结果。`SkillProvider` 提供技能目录、正文及资源。两者都收到当前身份，可按文档权限过滤结果。 |
-| 统一登录和授权 | 用 `AGENT_IDENTITY_RESOLVER` 和 `AGENT_ACCESS_CONTROLLER` 加载客户实现。默认解析器读取 `X-User-Id`，缺省为 `default`，默认审批权限限于创建者。对接门户时由可信网关或身份解析器验证用户。 |
-| 自定义文件解析 | 通过 `document_parser` 接入客户的文档解析器。上传、下载和文件元数据仍由工作区接口管理。 |
-| 观测系统 | SDK 通过 `obs` 注入，HTTP 应用通过 `create_app(observability=...)` 注入。运行时默认向 stdout 输出 JSON 事件，并将 span 写入 PostgreSQL。 |
+## 客户二次开发与插件装配
+
+SDK 核心负责会话、模型与工具循环、上下文预算、审批暂停与恢复。客户可以把业务工具、数据源和界面配置放进一个 `AgentPlugin`。工具注册表在 `AgentRuntimeApp` 构造完成时冻结，插件变更在下次创建实例或重启后端时生效。内置的 `read`、`write`、`read_tool_output` 是保留工具名。[插件接口](backend/agent_runtime/framework/core/protocols.py) · [运行时装配](backend/agent_runtime/framework/agent/app.py)
+
+### 给费用助手增加或移除一项能力
+
+| 客户要改什么 | 在哪里接入 | 怎样移除或替换 |
+| --- | --- | --- |
+| BI 查询、OA 提交等业务工具 | 用 `@tool` 定义函数，在插件的 `register_tools()` 中调用 `registry.register(spec)`。单独接一个工具时，也可直接传 `AgentRuntimeApp(tools=[spec])`。 | 从注册列表移除对应工具，或改为注册新实现。费用示例的 `bi_query` 和 `submit_approval` 都走这个入口。[业务工具](examples/enterprise_expense/src/enterprise_expense/tools.py) |
+| 企业知识库 | 实现 `RagProvider.retrieve()`，由插件的 `rag_provider()` 返回。SDK 注册 `search_knowledge`，检索实现按传入的 `scope` 过滤文档。 | 更换返回的 provider 即可切换数据源。返回 `None` 即可移除检索工具。 |
+| SOP 与技能目录 | 实现 `SkillProvider.list_skills()` 和 `get_skill()`，由 `skill_provider()` 返回。SDK 提供 `list_skills`、`get_skill`，并向模型提供技能目录。 | 更换 provider 可切换 SOP 来源。返回 `None` 可同时移除技能工具和目录注入。[费用示例的两种 provider](examples/enterprise_expense/src/enterprise_expense/providers.py) |
+| 只读子 Agent | 在 `subagents()` 返回 `SubAgentProfile`，指定系统提示词和 `allowed_tools`。费用示例的 `bi_analyst` 以 `call_bi_analyst` 暴露给主 Agent。 | 从列表移除对应 profile，或修改它可调用的工具。 |
+| 提示词与执行钩子 | 插件的 `system_prompt` 提供业务指令。`middlewares()` 返回 `AgentMiddleware`，可用 `extra_context` 补充上下文、`wrap_tool` 包装工具调用、`after_turn` 处理最终答复。 | 从列表移除对应中间件。需要替换整段系统提示词时，在 Python 构造器显式传 `system_prompt=`。 |
+| 附件解析 | 插件的 `document_parser()` 返回解析函数，接收文件名和原始字节，返回 `ParsedDocument`。 | 返回 `None` 后，上传接口使用 SDK 自带的解析器。[上传入口](backend/agent_runtime/api/threads.py) |
+| 业务表、HTTP 路由、工作台欢迎页 | 在 `bootstrap_store(store)` 中幂等建表。`routers()` 返回的 FastAPI 路由挂在 `/api/v1` 下。`metadata()` 设置标题、欢迎语和快捷提问。 | 按需实现各钩子。移除路由或元数据后重新启动服务即可生效。业务表的数据生命周期由客户管理。[费用插件](examples/enterprise_expense/src/enterprise_expense/__init__.py) |
+
+多个插件可以一起贡献工具、子 Agent 和中间件，插件名及工具名须唯一。每个实例最多配置一个 RAG provider、一个 Skill provider、一个文档解析器和一份界面元数据。Python 也支持直接传入 `rag_provider=`、`skill_provider=`、`document_parser=`、`subagents=` 和 `middlewares=`。
+
+工具按副作用选择 `RiskLevel.READ`、`WRITE` 或 `HIGH_RISK`。需要人工审批的写入用 `HIGH_RISK`，执行时把注入的 `ctx.op_key` 传给下游做幂等。字典参数使用 JSON 字符串键，如 `amounts: dict[str, float]`。`dict[int, float]` 在注册时会报出工具名和参数名。业务需要整数 ID 时可以把它作为对象字段传入。
+
+### 装上或拔下整个客户包
+
+以仓库现有的费用包为例。在仓库根目录执行以下命令，把 SDK 和客户包安装到同一个 Python 环境。
+
+```sh
+python -m pip install -e "./backend[server,docs]" -e ./examples/enterprise_expense
+```
+
+在 Python 中，沿用上文已完成 `bootstrap()` 的 `store`，在创建运行时时选择插件。HTTP 服务启动时会自动执行客户的建表钩子，直接嵌入 SDK 时由调用方执行。
+
+```python
+from agent_runtime import AgentRuntimeApp
+from enterprise_expense import EnterpriseExpensePlugin
+
+app = AgentRuntimeApp(store=store, extensions=[EnterpriseExpensePlugin()])
+app.bootstrap_extensions()
+assert app.registry.get("bi_query") is not None
+
+# 下一次构造时传空列表，同一数据库可用于默认 SDK。
+core = AgentRuntimeApp(store=store, extensions=[])
+assert core.registry.get("bi_query") is None
+```
+
+HTTP 服务使用默认入口时，`AGENT_EXTENSIONS` 接受逗号分隔的 `模块:符号`。符号可以是插件实例、无参类或无参工厂。准备好上文的 `PG_DSN` 和 `LLM_API_KEY` 后，任选一条命令启动。
+
+```sh
+# 加载费用业务插件
+AGENT_EXTENSIONS=enterprise_expense:EnterpriseExpensePlugin uvicorn agent_runtime.api.main:app --port 8000
+
+# 停止上一个进程后，用默认 SDK 启动
+AGENT_EXTENSIONS=off uvicorn agent_runtime.api.main:app --port 8000
+```
+
+访问 `GET /api/v1/meta`，用 `extensions` 确认已加载的插件，用 `tools` 查看当前用户可用的工具。容器部署时，客户包也须安装进后端镜像。仓库的 `with-extension` 构建目标使用 `EXTENSION_DIR` 指定包目录。费用示例的 Compose 使用专用入口 `enterprise_expense.app:app`，它在代码中显式装配费用插件和 PLG。切换前先处理或取消仍依赖该插件的待审批运行。要切回默认部署，使用“运行单机服务”中的基础 Compose 命令。显式传入的 `extensions=[...]` 优先于环境变量。[费用服务入口](examples/enterprise_expense/src/enterprise_expense/app.py) · [镜像构建](backend/Dockerfile)
+
+### 替换模型、鉴权、观测或前端
+
+| 接入点 | 怎么换 | 默认实现 |
+| --- | --- | --- |
+| 模型 | 兼容 OpenAI 接口的服务可通过 `LLM_BASE_URL`、`LLM_MODEL` 和 `LLM_API_KEY` 配置。自有协议在 Python 中实现 `LLMProvider.generate()`，传给 `AgentRuntimeApp(model=...)`。 | Qwen 的 OpenAI 兼容端点。 |
+| 身份与权限 | HTTP 设置 `AGENT_IDENTITY_RESOLVER=模块:符号` 接入登录身份，设置 `AGENT_ACCESS_CONTROLLER=模块:符号` 接入资源授权。Python 嵌入时传 `access_controller=`，并在调用 `run_turn` 时传入用户 `scope`。 | 两个环境变量均可设回 `default`。默认读取 `X-User-Id`，缺省使用默认身份。审批限创建者。接入门户时由可信网关或身份解析器验证用户。 |
+| 观测与 PLG | Python 传 `obs=`。HTTP 使用 `create_app(observability=...)`，传入接收 `(store, client)` 的异步上下文管理器。费用服务在这里接入日志推送，并单独挂载 `/metrics`。 | 省略观测参数即使用 PostgreSQL Trace 和 stdout JSON 日志。加载费用业务插件与启用 PLG 是两个独立选择。 |
+| 前端 | 客户门户可直接调用聊天和审批恢复的 SSE 接口，通过会话与状态接口恢复历史、查询 Trace。 | 仓库自带 React 工作台。[HTTP / SSE 接口](docs/API.md) |
+| 持久化 | Python 构造器接受 `store=`，自定义实现须覆盖运行时使用的会话、事务、审批及文件操作。默认适配器的文件目录可通过 `AGENT_DATA_DIR` 配置。 | 内置 HTTP 入口固定创建 `PgOssStore`，使用 PostgreSQL 和本地文件。仓库提供这一套完整存储实现。[存储适配器](backend/agent_runtime/infra/pg/postgres.py) |
 
 ## 开发与验证
 

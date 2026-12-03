@@ -174,7 +174,7 @@ export async function abortChatRun(payload: {
 
 type StreamListener = (event: string, data: Record<string, unknown>) => void;
 
-class StreamHttpError extends Error {
+export class StreamHttpError extends Error {
   constructor(readonly status: number, detail: string) {
     super(detail || `请求失败 (${status})`);
   }

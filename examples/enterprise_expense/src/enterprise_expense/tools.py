@@ -46,7 +46,7 @@ def create_expense_tools(store: Any, *, approval_writes: Optional[List[Dict[str,
         )
 
     @tool(risk_level=RiskLevel.HIGH_RISK)
-    async def submit_approval(
+    def submit_approval(
         title: str, amount: float, region: str, ctx: ExecutionContext
     ) -> Dict[str, Any]:
         """向 OA 提交超标专项审批（高危写操作：仅在用户明确要求发起/提交审批时调用；若用户仅要求分析数据或撰写报告，严禁擅自调用，只可在结论中给出审批建议）。"""

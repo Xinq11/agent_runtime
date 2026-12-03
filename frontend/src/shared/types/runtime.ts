@@ -24,6 +24,7 @@ export interface ApprovalTicket {
   expires_at: number;
   decision: "pending" | "approved" | "rejected";
   approver_id?: string | null;
+  reason?: string;
   consumed_at?: number | null;
 }
 
@@ -50,7 +51,7 @@ export interface ChatTurnItem {
   content: string;
   activities?: ActivityBlock[];
   approval?: ApprovalTicket;
-  approvalStatus?: "pending" | "approved" | "rejected" | "submitting";
+  approvalStatus?: "pending" | "unknown" | "submitting";
   traceId?: string;
   msgId?: number;
   attachmentHashes?: Record<string, string>;

@@ -67,23 +67,21 @@ export function tryParseChartSpec(raw: string): ChartSpec | null {
     const obj = JSON.parse(raw);
     if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
 
-    if (obj.echartsOption && typeof obj.echartsOption === "object") {
-      return {
-        type: "echarts",
-        title: typeof obj.title === "string" ? obj.title : undefined,
-        unit: typeof obj.unit === "string" ? obj.unit : undefined,
-        echartsOption: obj.echartsOption as Record<string, unknown>,
-      };
+    const option = obj.echartsOption;
+    const rawTitle = obj.title ?? option?.title;
+    const title = typeof rawTitle === "string" ? rawTitle : rawTitle?.text;
+    const labels = {
+      title: typeof title === "string" ? title : undefined,
+      unit: typeof obj.unit === "string" ? obj.unit : undefined,
+      unitRight: typeof obj.unitRight === "string" ? obj.unitRight : undefined,
+    };
+    if (option && typeof option === "object" && !Array.isArray(option)) {
+      return { type: "echarts", ...labels, echartsOption: option };
     }
     if (!obj.type && (Array.isArray(obj.series) || obj.xAxis || obj.radar)) {
-      const titleText =
-        typeof obj.title === "string"
-          ? obj.title
-          : typeof obj.title?.text === "string"
-          ? obj.title.text
-          : undefined;
-      return { type: "echarts", title: titleText, echartsOption: obj as Record<string, unknown> };
+      return { type: "echarts", ...labels, echartsOption: obj };
     }
+    Object.assign(obj, labels);
 
     const t = String(obj.type || "").toLowerCase();
     if (!SUPPORTED_TYPES.has(t)) return null;

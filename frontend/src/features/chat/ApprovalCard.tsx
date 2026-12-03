@@ -25,7 +25,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
       <div className="flex items-start justify-between gap-2">
         <div className="flex items-center gap-2 font-semibold text-[13.5px]">
           <ShieldAlert size={16} style={{ color: "var(--warn)" }} />
-          <span>高危写操作等待审批</span>
+          <span>高危写操作审批</span>
         </div>
         <span
           className="font-mono text-[11px] px-2 py-0.5 rounded"
@@ -47,17 +47,19 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
           review_id: {ticket.review_id}
         </span>
 
-        {status === "approved" ? (
+        {ticket.decision === "approved" ? (
           <span className="inline-flex items-center gap-1 text-[12.5px] font-semibold" style={{ color: "var(--ok)" }}>
-            <Check size={14} /> 已同意并消费审批票据
+            <Check size={14} /> {ticket.consumed_at != null ? "已同意并消费审批票据" : "已同意，票据未消费"}
           </span>
-        ) : status === "rejected" ? (
+        ) : ticket.decision === "rejected" ? (
           <span
             className="inline-flex items-center gap-1 text-[12.5px] font-semibold"
             style={{ color: "var(--danger)" }}
           >
             <X size={14} /> 已拒绝执行
           </span>
+        ) : status === "unknown" ? (
+          <span>审批结果待确认，请刷新会话</span>
         ) : (
           <div className="flex items-center gap-2">
             <button disabled={status === "submitting"} onClick={onAbort}>取消任务</button>

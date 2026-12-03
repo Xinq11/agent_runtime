@@ -39,6 +39,15 @@ def log_event(obs: Any, event: str, trace_id: str, thread_id: str, **fields: Any
         logging.getLogger(__name__).exception("Could not log %s for trace %s", event, trace_id)
 
 
+def read_spans(store: Any, trace_id: str) -> Optional[list[SpanRecord]]:
+    """Return None when trace history is unavailable, distinct from an empty trace."""
+    try:
+        return store.list_spans(trace_id)
+    except Exception:
+        logging.getLogger(__name__).exception("Could not read spans for trace %s", trace_id)
+        return None
+
+
 async def persist_span(store: Any, span: SpanRecord) -> None:
     # A telemetry failure must not replace the outcome or operation ID of a business write.
     try:

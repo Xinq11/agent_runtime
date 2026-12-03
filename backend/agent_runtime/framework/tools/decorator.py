@@ -11,12 +11,13 @@ Supports both sync and async functions with optional `ctx: ExecutionContext` inj
 from __future__ import annotations
 
 import inspect
-from types import UnionType
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union, get_args, get_origin, get_type_hints
+from types import SimpleNamespace, UnionType
+from typing import Any, Callable, Dict, List, Optional, Union, get_args, get_origin, get_type_hints
 
 from agent_runtime.framework.core.config import call_sync_or_async
-from agent_runtime.framework.core.contracts import ExecutionContext, RiskLevel
-from agent_runtime.framework.tools.gateway import ToolSpec
+from agent_runtime.framework.core.contracts import ExecutionContext, RiskLevel, ToolResult
+from agent_runtime.framework.tools.gateway import _json_value, _schema_error
+from agent_runtime.framework.tools.registry import ToolSpec
 
 
 def _python_type_to_json_schema(tp: Any) -> Dict[str, Any]:
@@ -49,36 +50,68 @@ def _python_type_to_json_schema(tp: Any) -> Dict[str, Any]:
     if origin is dict or tp is dict:
         args = get_args(tp)
         if len(args) == 2:
+            if args[0] not in (str, Any):
+                raise TypeError(f"JSON object keys must be strings; use dict[str, T] instead of {tp}")
             return {"type": "object", "additionalProperties": _python_type_to_json_schema(args[1])}
         return {"type": "object"}
     return {"type": "string"}
 
 
-def _build_schema_from_callable(
-    fn: Callable[..., Any],
-) -> Tuple[Dict[str, Any], Optional[str]]:
+def _python_argument(value: Any, annotation: Any) -> Any:
+    """Restore Python containers from the JSON value accepted by the declared schema."""
+    if value is None or not isinstance(value, (list, dict)):
+        return value
+    origin = get_origin(annotation) or annotation
+    types = get_args(annotation)
+    if origin in (Union, UnionType):
+        for branch in types:
+            if _schema_error(value, _python_type_to_json_schema(branch), "") is None:
+                try:
+                    return _python_argument(value, branch)
+                except (ValueError, TypeError):
+                    continue
+        raise ValueError(f"argument cannot be bound to {annotation}")
+    if origin is dict and types:
+        return {key: _python_argument(item, types[1]) for key, item in value.items()}
+    if origin in (list, tuple, set):
+        if origin is tuple and types and types[-1] is not Ellipsis:
+            return tuple(_python_argument(item, tp) for item, tp in zip(value, types, strict=True))
+        item_type = types[0] if types else Any
+        return origin(_python_argument(item, item_type) for item in value)
+    return value
+
+
+def _build_schema_from_callable(fn: Callable[..., Any]) -> tuple[dict, Optional[str], dict[str, Any]]:
     sig = inspect.signature(fn)
-    try:
-        hints = get_type_hints(fn)
-    except Exception:
-        hints = {}
+    namespace = getattr(inspect.unwrap(fn), "__globals__", {})
 
     required: List[str] = []
     properties: Dict[str, Any] = {}
+    annotations = {}
     context_param = None
 
     for param_name, param in sig.parameters.items():
         if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
             continue
-        ann = hints.get(param_name, param.annotation)
-        if param_name == "ctx" or ann is ExecutionContext:
+        if param_name == "ctx":
             context_param = param_name
             continue
-        prop_schema = _python_type_to_json_schema(ann if ann is not inspect.Parameter.empty else str)
+        # Resolve only exposed parameters. A return annotation is not part of the tool schema.
+        hint = str if param.annotation is inspect.Parameter.empty else param.annotation
+        try:
+            ann = get_type_hints(SimpleNamespace(__annotations__={param_name: hint}), namespace)[param_name]
+            if ann is ExecutionContext:
+                context_param = param_name
+                continue
+            prop_schema = _python_type_to_json_schema(ann)
+        except (NameError, TypeError) as exc:
+            raise TypeError(f"Invalid @tool parameter {fn.__qualname__}.{param_name}: {exc}") from exc
+        annotations[param_name] = ann
         if param.default is None and isinstance(prop_schema.get("type"), str):
             prop_schema["type"] = [prop_schema["type"], "null"]
-        if param.default is not inspect.Parameter.empty and param.default is not None:
-            prop_schema["default"] = param.default
+        default = list(param.default) if isinstance(param.default, tuple) else param.default
+        if default is not None and _json_value(default):
+            prop_schema["default"] = default
         properties[param_name] = prop_schema
         if param.default is inspect.Parameter.empty:
             required.append(param_name)
@@ -89,7 +122,7 @@ def _build_schema_from_callable(
         "required": required,
         "additionalProperties": False,
     }
-    return json_schema, context_param
+    return json_schema, context_param, annotations
 
 
 def tool(
@@ -104,12 +137,15 @@ def tool(
     """Turn a regular Python function into a `ToolSpec` with automatic JSON Schema."""
 
     def _decorate(func: Callable[..., Any]) -> ToolSpec:
-        schema, context_param = _build_schema_from_callable(func)
+        schema, context_param, annotations = _build_schema_from_callable(func)
         tool_name = name or func.__name__
         doc = (description or inspect.getdoc(func) or tool_name).strip().splitlines()[0]
 
         async def _adapter(args: Dict[str, Any], ctx: ExecutionContext) -> Any:
-            kwargs = dict(args)
+            try:
+                kwargs = {key: _python_argument(value, annotations.get(key, Any)) for key, value in args.items()}
+            except (ValueError, TypeError) as exc:
+                return ToolResult("", tool_name, f"[invalid_args] {exc}", ok=False, error_code="invalid_args")
             if context_param is not None:
                 kwargs[context_param] = ctx
             return await call_sync_or_async(func, **kwargs)

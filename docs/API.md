@@ -100,6 +100,8 @@
 | `cancelled` | 收到 Abort 中止并收敛 | `run_id`, `thread_id`, `trace_id` | **终态** |
 | `error` | 执行异常 | `error`, `trace_id`, `run_id` | **终态** |
 
+运行时为每次模型工具调用分配独立的 `tool_call_id`。客户端用它关联 SSE 进度、审批票据和历史回执。审批恢复沿用已保存的编号。
+
 ### 3.2 主动中止正在执行或待审批的 Run（Abort）
 - `POST /api/v1/chat/abort` → `202 Accepted`
 - 请求体（`run_id` 与 `thread_id` 二选一）：
@@ -123,11 +125,13 @@
 
 ### 3.4 高危审批
 
-`POST /api/v1/approvals/{review_id}/resume/sse` 接收决定并返回 SSE。服务端从调用方身份取得审批人 ID。可传 `thread_id` 校验票据归属，`reason` 用于记录审批意见。
+`POST /api/v1/approvals/{review_id}/resume/sse` 接收决定并返回 SSE。服务端从调用方身份取得审批人 ID。可传 `thread_id` 校验票据归属。同意和拒绝时提交的 `reason` 与决定一起保存，可从会话状态的 `approvals[].reason` 读回。
 
 ```json
 {"approved": true, "thread_id": "th_xxx", "reason": "同意专项审批"}
 ```
+
+同一批高危调用按执行顺序逐笔建票，每张票从创建时开始计时。提交决定时当前票据已过期，服务端返回 `410` 并取消本轮剩余调用。已完成的调用保留回执。票据的 `decision` 表示审批决定，`consumed_at` 表示实际消费时间，业务结果见工具回执。
 
 已有执行者、重复决定或运行已取消时，服务端在打开事件流前返回 `409`。收到 `approval_required` 时，用下一张票据的 `review_id` 再次审批。收到 `done` 时从 `payload.answer` 读取结果。跨人审批由客户的 `AccessController` 决定。审批人查看创建者的会话可能收到 `404`，应以审批流返回的结果更新卡片。
 

@@ -9,7 +9,7 @@ from agent_runtime.api.deps import caller_scope_async
 from agent_runtime.api.schemas import ApprovalResumeRequest
 from agent_runtime.framework.context.memory import ContextWindowExceeded
 from agent_runtime.framework.core.contracts import ApprovalDecision, ModelNotConfiguredError
-from agent_runtime.framework.core.runs import RunNotFoundError, RunStateError
+from agent_runtime.framework.core.runs import ApprovalExpiredError, RunNotFoundError, RunStateError
 from agent_runtime.framework.core.security import AccessControlError, AuthorizationError
 
 router = APIRouter(tags=["Conversation & Runs"])
@@ -43,5 +43,7 @@ async def resume_approval_sse(review_id: str, req: Request, body: ApprovalResume
 
     try:
         return await runtime.start_approval_resume(ticket, decision, open_stream)
+    except ApprovalExpiredError as exc:
+        raise HTTPException(410, str(exc)) from exc
     except (RunStateError, ValueError) as exc:
         raise HTTPException(409, str(exc)) from exc

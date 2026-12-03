@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from typing import Any, Dict, List, Optional
 import unittest
+from unittest.mock import Mock
 
 from agent_runtime import (
     AgentMiddleware, AgentRuntimeApp, ApprovalDecision, AuthScope, ExecutionContext, ToolCall,
@@ -14,6 +16,7 @@ from agent_runtime.framework.core.config import uid
 from agent_runtime.framework.core.contracts import Message
 from agent_runtime.framework.core.runs import RunStateError
 from enterprise_expense import EnterpriseExpensePlugin
+from enterprise_expense.tools import create_expense_tools
 from tests._pg_harness import EchoTestModel, get_test_store, reset_test_db
 
 
@@ -151,6 +154,30 @@ class TestExpensePlugin(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_oa_write_keeps_event_loop_responsive(self):
+        async def check():
+            loop = asyncio.get_running_loop()
+            released = threading.Event()
+            receipt = {"approval_id": "APR-1"}
+
+            def waiting_rows(sql, params):
+                # Only the event loop can release this simulated database wait.
+                loop.call_soon_threadsafe(released.set)
+                self.assertTrue(released.wait(timeout=2), "OA write blocked the event loop")
+                return [receipt]
+
+            store = Mock()
+            store.rows.side_effect = waiting_rows
+            submit = next(t for t in create_expense_tools(store) if t.name == "submit_approval")
+            ctx = ExecutionContext(trace_id="trace", thread_id="thread", request_id="request",
+                                   auth_scope=AuthScope("alice"), op_key="approved-operation")
+            result = await submit.handler({"title": "Q3", "amount": 52, "region": "华东"}, ctx)
+            self.assertEqual(result, receipt)
+            self.assertEqual(store.rows.call_args.args[1][3], ctx.op_key)
+            store.rows.assert_called_once()
+
+        asyncio.run(check())
+
     def test_legacy_oa_receipts_survive_upgrade_and_follow_thread_deletion(self):
         app, _ = build_full_app()
         store = app.store
@@ -172,7 +199,6 @@ class TestExpensePlugin(unittest.TestCase):
 
     def test_expense_summary_reconciles_to_details(self):
         from collections import Counter
-        from enterprise_expense.tools import create_expense_tools
 
         async def check():
             query = create_expense_tools(None)[0]
@@ -341,11 +367,13 @@ class TestExpensePlugin(unittest.TestCase):
                     "UPDATE tool_approvals SET expires_at = to_timestamp(1) WHERE review_id=%s",
                     (review_id,),
                 )
-            await app.resume_approval(thread_id=ctx.thread_id, scope=scope,
-                                      decision=ApprovalDecision(review_id, True, scope.user_id))
-            self.assertEqual(app.store.get_run(run_id).status, "completed")
+            with self.assertRaisesRegex(RunStateError, "审批已过期"):
+                await app.resume_approval(thread_id=ctx.thread_id, scope=scope,
+                                          decision=ApprovalDecision(review_id, True, scope.user_id))
+            self.assertEqual(app.store.get_run(run_id).status, "cancelled")
             self.assertFalse(approval_writes)
-            self.assertTrue(any("[approval_expired]" in m.content for m in app.store.list_messages(ctx.thread_id)))
+            self.assertEqual(app.store.rows("SELECT approval_id FROM oa_approvals"), [])
+            self.assertTrue(any("审批已过期" in m.content for m in app.store.list_messages(ctx.thread_id)))
 
             # Repeated writes to same logical path produce distinct immutable OSS keys & monotonic versions
             app.store.create_thread(AuthScope(user_id="u_alice"), "th_reg_ws", "工作区版本")

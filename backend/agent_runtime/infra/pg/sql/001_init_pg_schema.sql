@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS tool_approvals (
     CHECK ((decision = 'pending') = (approver_id IS NULL)),
     CHECK (consumed_at IS NULL OR decision = 'approved')
 );
+ALTER TABLE tool_approvals ADD COLUMN IF NOT EXISTS reason text NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS tool_approvals_op
     ON tool_approvals (op_key);
 

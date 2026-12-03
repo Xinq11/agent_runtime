@@ -7,7 +7,7 @@ import json
 from typing import Any, Dict, List, Optional, Tuple
 
 from agent_runtime.framework.core.contracts.messages import AttachmentVersionUnavailable
-from agent_runtime.framework.core.config import uid
+from agent_runtime.framework.core.config import read_spans, uid
 from agent_runtime.framework.core.contracts import AuthScope, Message, ToolCall
 
 
@@ -321,7 +321,7 @@ class PgSessionsMixin:
         args = (scope.user_id, resolved_tid)
         approvals = self.rows(
             """SELECT review_id,thread_id,actor_id,run_id,op_key,tool_name,args_hash,
-               summary,EXTRACT(EPOCH FROM expires_at)::float8 AS expires_at,decision,approver_id,
+               summary,EXTRACT(EPOCH FROM expires_at)::float8 AS expires_at,decision,approver_id,reason,
                EXTRACT(EPOCH FROM consumed_at)::float8 AS consumed_at FROM tool_approvals
                WHERE actor_id=%s AND thread_id=%s
                  AND (decision <> 'pending' OR EXISTS (
@@ -336,7 +336,7 @@ class PgSessionsMixin:
             "thread_id": resolved_tid,
             "trace_id": target,
             "recent_traces": recent,
-            "spans": [asdict(s) for s in self.list_spans(target)] if target else [],
+            "spans": [asdict(s) for s in read_spans(self, target) or ()] if target else [],
             "summary": {"covered_up_to_msg_id": cursor, "text": summary},
             "approvals": approvals,
             "workspace_files": workspace_files,

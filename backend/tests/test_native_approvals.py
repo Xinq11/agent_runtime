@@ -108,7 +108,9 @@ class TestNativeAgentLoop(unittest.TestCase):
             self.assertEqual(saved[0].content, "上一轮答复")
             self.assertEqual(app.store.list_turn_messages(ctx.thread_id, ctx.trace_id), saved[1:])
             tool_ids = [m.tool_call_id for m in saved if m.role == "tool"]
-            self.assertEqual(tool_ids, ["call_w1", "call_hr1"])
+            calls = next(m.tool_calls for m in saved if m.tool_calls)
+            self.assertEqual(tool_ids, [call.id for call in calls])
+            self.assertEqual(tool_ids[1], ticket["summary"]["tool_call_id"])
 
         asyncio.run(_run())
 

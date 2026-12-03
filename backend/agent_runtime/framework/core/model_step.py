@@ -8,6 +8,7 @@ import inspect
 import json
 from typing import Any, List, Optional, Sequence, Union
 
+from agent_runtime.framework.core.config import uid
 from agent_runtime.framework.core.contracts import (
     AuthScope,
     ExecutionContext,
@@ -222,6 +223,12 @@ async def run_bounded_model_step(
     if step >= max_steps and (msg.tool_calls or not (msg.content or "").strip()):
         text = (msg.content or "").strip() or final_fallback
         msg = Message("assistant", text)
+    elif msg.tool_calls:
+        # Assign once to the accepted response. Approval resumes reuse the persisted calls.
+        batch_id = uid("call")
+        msg = replace(msg, tool_calls=[
+            replace(call, id=f"{batch_id}_{index}") for index, call in enumerate(msg.tool_calls)
+        ])
     return msg
 
 async def run_model_tool_loop(ctx, generate, dispatch, *, step=0, pending=None):

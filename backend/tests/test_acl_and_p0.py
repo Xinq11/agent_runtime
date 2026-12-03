@@ -207,7 +207,7 @@ class TestPluggableAclAndP0Fixes(unittest.TestCase):
         r_ok = client.post(
             f"/api/v1/approvals/{review_id}/resume/sse",
             headers=boss_hdr,
-            json={"approved": True, "approver_id": "spoofed_ceo"},
+            json={"approved": True, "approver_id": "spoofed_ceo", "reason": "金额已核对"},
         )
         self.assertEqual(r_ok.status_code, 200)
         self.assertIn("event: done", r_ok.text)
@@ -215,6 +215,9 @@ class TestPluggableAclAndP0Fixes(unittest.TestCase):
         ticket = store.get_approval_ticket(review_id)
         self.assertIsNotNone(ticket)
         self.assertEqual(ticket.approver_id, "u_boss")
+        self.assertEqual(ticket.reason, "金额已核对")
+        snapshot = client.get("/api/v1/state", params={"thread_id": "th_pay"}, headers=alice_hdr).json()
+        self.assertEqual(snapshot["approvals"][0]["reason"], ticket.reason)
 
     def test_resume_rechecks_tool_permission_and_fails_closed(self):
         async def _run():

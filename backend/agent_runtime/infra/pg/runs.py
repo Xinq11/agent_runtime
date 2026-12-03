@@ -56,12 +56,27 @@ class PgRunsMixin:
             (reason, thread_id, trace_id, trace_id),
         )
 
+    def _cancel_expired_approval(self, cur, run_id, review_id):
+        """Caller holds the run lock, so a concurrent decision is visible to this statement."""
+        cur.execute(
+            """UPDATE agent_runs r SET status='cancelled', cancel_requested_at=now(), updated_at=now()
+               FROM tool_approvals a
+               WHERE r.run_id=%s AND r.status='paused' AND a.run_id=r.run_id
+                 AND a.review_id=r.resume_review_id AND a.review_id=%s AND a.decision='pending'
+                 AND a.expires_at<=clock_timestamp()
+               RETURNING r.thread_id, r.trace_id""", (run_id, review_id),
+        )
+        row = cur.fetchone()
+        if row:
+            self._close_missing_tools(cur, row[0], row[1], "[cancelled] 审批已过期")
+        return row is not None
+
     def create_run(self, rec: RunRecord, *, scope=None) -> Tuple[bool, Optional[str]]:
         import psycopg
 
         try:
             with self.transaction() as cur:
-                cur.execute("SELECT thread_id FROM agent_threads WHERE thread_id=%s AND actor_id=%s FOR UPDATE",
+                cur.execute("SELECT thread_id FROM agent_threads WHERE thread_id=%s AND actor_id=%s FOR NO KEY UPDATE",
                             (rec.thread_id, rec.actor_id))
                 if not cur.fetchone():
                     raise LookupError("会话不存在")
@@ -72,18 +87,11 @@ class PgRunsMixin:
                             (rec.actor_id, rec.thread_id, rec.request_id))
                 if cur.fetchone():
                     return False, "此请求已提交，请查询原运行"
-                cur.execute(
-                    """UPDATE agent_runs r SET status='cancelled', cancel_requested_at=now(), updated_at=now()
-                       WHERE thread_id=%s AND status='paused' AND NOT EXISTS (
-                         SELECT 1 FROM tool_approvals a WHERE a.review_id=r.resume_review_id
-                           AND a.decision IN ('approved','rejected')) AND EXISTS (
-                         SELECT 1 FROM tool_approvals a WHERE a.run_id=r.run_id AND decision='pending')
-                       AND NOT EXISTS (SELECT 1 FROM tool_approvals a WHERE a.run_id=r.run_id
-                         AND decision='pending' AND expires_at>clock_timestamp()) RETURNING trace_id""",
-                    (rec.thread_id,),
-                )
-                for trace_id, in cur.fetchall():
-                    self._close_missing_tools(cur, rec.thread_id, trace_id, "[cancelled] 审批已过期")
+                cur.execute("""SELECT run_id,resume_review_id FROM agent_runs
+                               WHERE thread_id=%s AND status='paused' FOR UPDATE""", (rec.thread_id,))
+                paused = cur.fetchone()
+                if paused:
+                    self._cancel_expired_approval(cur, *paused)
                 cur.execute(
                     """INSERT INTO agent_runs
                        (run_id,thread_id,actor_id,trace_id,request_id,status,actor_scope)

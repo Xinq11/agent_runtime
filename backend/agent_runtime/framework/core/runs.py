@@ -37,6 +37,10 @@ class RunStateError(RuntimeError):
     """Raised when attempting an invalid state transition (e.g. resuming a cancelled run)."""
 
 
+class ApprovalExpiredError(RunStateError):
+    """The current ticket expired before a decision was recorded."""
+
+
 class RunService:
     """Manages durable `agent_runs` state transitions, lease heartbeats, and live cancellation."""
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import asdict
+import logging
 
 from fastapi import APIRouter, HTTPException, Request
 
@@ -72,7 +73,12 @@ async def runtime_state(req: Request, thread_id: str = "", trace_id: str = "", r
         if resolved_tid
         else None
     )
-    logs = await obs.trace_logs(snapshot["trace_id"], resolved_tid) if (snapshot.get("trace_id") and hasattr(obs, "trace_logs")) else []
+    logs = []
+    if snapshot.get("trace_id") and hasattr(obs, "trace_logs"):
+        try:
+            logs = await obs.trace_logs(snapshot["trace_id"], resolved_tid)
+        except Exception:
+            logging.getLogger(__name__).exception("Could not read events for trace %s", snapshot["trace_id"])
 
     registry = getattr(runtime, "registry", None)
     if registry is not None:

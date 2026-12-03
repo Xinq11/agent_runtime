@@ -12,7 +12,7 @@ from agent_runtime.framework.core.contracts import (
     ApprovalTicket,
     RunRecord,
 )
-from agent_runtime.framework.core.runs import RunStateError
+from agent_runtime.framework.core.runs import ApprovalExpiredError, RunStateError
 
 
 class PgApprovalsMixin:
@@ -20,7 +20,7 @@ class PgApprovalsMixin:
 
     _TICKET = """review_id,thread_id,actor_id,op_key,tool_name,args_hash,summary,
                  extract(epoch from expires_at)::float8,decision,approver_id,
-                 extract(epoch from consumed_at)::float8,run_id"""
+                 extract(epoch from consumed_at)::float8,run_id,reason"""
     @staticmethod
     def _lock_op(cur, key: str) -> None:
         cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
@@ -83,16 +83,21 @@ class PgApprovalsMixin:
                 raise ValueError("invalid_approval_decision")
             verdict = "approved" if decision.approved else "rejected"
             cur.execute(
-                """UPDATE tool_approvals SET decision=%s, approver_id=%s
+                """UPDATE tool_approvals SET decision=%s, approver_id=%s, reason=%s
                    WHERE review_id=%s AND run_id=%s AND consumed_at IS NULL
-                     AND (decision='pending' OR (decision=%s AND approver_id=%s))""",
-                (verdict, decision.approver_id, decision.review_id, run_id,
-                 verdict, decision.approver_id),
+                     AND ((decision='pending' AND expires_at>clock_timestamp())
+                          OR (decision=%s AND approver_id=%s AND reason=%s))""",
+                (verdict, decision.approver_id, decision.reason, decision.review_id, run_id,
+                 verdict, decision.approver_id, decision.reason),
             )
-            if cur.rowcount != 1:
+            if cur.rowcount == 1:
+                cur.execute("UPDATE agent_runs SET resume_review_id=%s WHERE run_id=%s",
+                            (decision.review_id, run_id))
+                return
+            if not self._cancel_expired_approval(cur, run_id, decision.review_id):
                 raise RunStateError("该审批已处理或与运行不匹配")
-            cur.execute("""UPDATE agent_runs SET resume_review_id=%s
-                           WHERE run_id=%s""", (decision.review_id, run_id))
+        # Commit cancellation and the tool history before reporting the expired ticket.
+        raise ApprovalExpiredError("审批已过期，本次任务已取消")
 
     def list_unclaimed_approval_decisions(self):
         with self.transaction() as cur:
