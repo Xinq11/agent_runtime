@@ -3,20 +3,17 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import nullcontext
 from copy import deepcopy
-from dataclasses import asdict, replace
+from dataclasses import replace
 import json
 import math
 from typing import Any, List, Optional
 
-from langgraph.errors import GraphInterrupt
-from langgraph.types import interrupt
+from agent_runtime.framework.core.contracts import ApprovalTicket
 
 from agent_runtime.framework.core.config import call_sync_or_async, open_span_async
 from agent_runtime.framework.core.contracts import (
     ExecutionContext,
-    ReconcileResult,
     RiskLevel,
     ToolCall,
     ToolResult,
@@ -31,35 +28,6 @@ from agent_runtime.framework.core.security import (
     enforce_check,
 )
 from agent_runtime.framework.tools.registry import IMMUTABLE_BUILTIN_NAMES, ToolRegistry, ToolSpec
-
-
-_METRIC_STATUS_ALLOWLIST = frozenset(
-    {
-        "ok",
-        "error",
-        "timeout",
-        "cancelled",
-        "approval_required",
-        "permission_denied",
-        "acl_error",
-        "max_depth",
-        "invalid_args",
-        "loop_broken",
-        "approval_mismatch",
-        "approval_expired",
-        "approval_consumed",
-        "approval_rejected",
-        "approval_pending",
-        "op_key_conflict",
-        "run_inactive",
-        "reconcile",
-        "reconcile_failed",
-        "tool_error",
-        "unknown_tool",
-        "unknown_op_key",
-        "running",
-    }
-)
 
 
 def _error(call: ToolCall, code: str, detail: str = "") -> ToolResult:
@@ -119,20 +87,18 @@ async def _invoke(spec: ToolSpec, args: dict, ctx: ExecutionContext) -> Any:
     return await call_sync_or_async(spec.handler, args, ctx)
 
 
-async def _invoke_reconcile(
-    spec: ToolSpec, op_key: str, args: dict, ctx: ExecutionContext
-) -> Any:
-    if spec.reconcile_handler is None:
-        return None
-    return await call_sync_or_async(spec.reconcile_handler, op_key, args, ctx)
-
-
 def compute_op_key(ctx: ExecutionContext, call: ToolCall) -> str:
     """Per-action idempotency key bound to persisted tool_call.id so multi-write turns never collide."""
     parts = [ctx.thread_id, ctx.auth_scope.user_id, ctx.request_id, call.name]
     if call.id:
         parts.append(call.id)
     return canonical_hash(parts)
+
+
+class ApprovalRequired(Exception):
+    def __init__(self, ticket: ApprovalTicket):
+        self.ticket = ticket
+        super().__init__(ticket.review_id)
 
 
 class ToolGateway:
@@ -185,19 +151,15 @@ class ToolGateway:
                 preview=result.content[:240],
             )
             return result
-        except GraphInterrupt:
+        except ApprovalRequired:
             status = "approval_required"
             raise
         except asyncio.CancelledError:
             status = "cancelled"
             raise
         finally:
-            prom_tools = getattr(self.tracer, "tools", None)
-            if prom_tools is not None:
-                metric_status = status if status in _METRIC_STATUS_ALLOWLIST else "custom_error"
-                prom_tools.labels(call.name if self.registry.get(call.name) else "unknown", metric_status).inc()
             if self.tracer is not None and hasattr(self.tracer, "log_event"):
-                self.tracer.log_event("tool_status", ctx.trace_id, ctx.thread_id, tool=call.name, status=status)
+                self.tracer.log_event("tool_status", ctx.trace_id, ctx.thread_id, tool=call.name, known_tool=bool(self.registry.get(call.name)), status=status)
             await ctx.emit(
                 "tool_status",
                 {**fields, "phase": "paused" if status == "approval_required" else "done", "status": status},
@@ -284,23 +246,16 @@ class ToolGateway:
         op_key: Optional[str] = None
         if spec.risk_level != RiskLevel.READ:
             op_key = compute_op_key(ctx, call)
-            review_id = None
             if spec.risk_level == RiskLevel.HIGH_RISK:
                 ticket = await asyncio.to_thread(
-                    self.store.get_or_create_approval, ctx, op_key, call.name, digest, {"tool_name": call.name, "args": args}
+                    self.store.get_or_create_approval, ctx, op_key, call.name, digest,
+                    {"tool_name": call.name, "args": args, "tool_call_id": call.id},
                 )
-                if ticket.consumed_at is not None:
-                    review_id = ticket.review_id
-                else:
-                    review_id = interrupt(asdict(ticket))
-                    if review_id != ticket.review_id:
-                        return _error(call, "approval_mismatch")
-            acquired, run, error = await asyncio.to_thread(
-                self.store.authorize_and_claim_run, ctx, op_key, call.name, digest, review_id,
-                timeout_sec=spec.timeout_sec,
-            )
-            if not acquired:
-                return await self._existing_result(call, spec, args, ctx, op_key, run, error)
+                if ticket.decision == "pending":
+                    raise ApprovalRequired(ticket)
+                error = await asyncio.to_thread(self.store.consume_approval, ticket, ctx)
+                if error:
+                    return _error(call, error)
 
         async with open_span_async(
             self.tracer,
@@ -318,11 +273,11 @@ class ToolGateway:
                 value = await asyncio.wait_for(_invoke(spec, args, child), spec.timeout_sec)
                 result = await asyncio.to_thread(self._format_result, call, spec, ctx, value)
             except asyncio.CancelledError:
-                if op_key:
-                    await asyncio.to_thread(
-                        self.store.finish_tool_run, op_key, status="reconcile", error_code="cancelled"
-                    )
                 raise
+            except AuthorizationError as exc:
+                result = _error(call, "permission_denied", exc.reason)
+            except AccessControlError as exc:
+                result = _error(call, "acl_error", str(exc))
             except asyncio.TimeoutError:
                 result = _error(call, "timeout", "工具执行超时。")
             except Exception as exc:
@@ -331,161 +286,8 @@ class ToolGateway:
                 span.status = "ok" if result.ok else "error"
                 span.attributes.update({"truncated": result.truncated, "error_code": result.error_code})
             if op_key:
-                saved = await asyncio.to_thread(
-                    self.store.finish_tool_run, op_key,
-                    status="done" if result.ok else "reconcile",
-                    receipt={"call_id": call.id} if result.ok else None,
-                    preview=result.content,
-                    result_ref=result.ref_id,
-                    error_code=result.error_code,
-                )
-                if saved.status in ("done", "failed") and (
-                    saved.status != ("done" if result.ok else "reconcile") or saved.preview != result.content
-                ):
-                    return self._stored_result(call, saved)
                 result.metadata["op_key"] = op_key
             return result
-
-    async def _existing_result(self, call, spec, args, ctx, op_key, run, error):
-        if run is None:
-            return _error(call, "unknown_op_key")
-        if run.status == "reconcile":
-            if spec.reconcile_handler is None:
-                return _error(call, "reconcile", "执行结果待人工核对。")
-            return await self._reconcile_existing(call, spec, args, ctx, op_key)
-        return self._stored_result(call, run, error)
-
-    @staticmethod
-    def _stored_result(call, run, error=None):
-        if run.status != "done":
-            result = _error(call, error or run.error_code or run.status)
-            if run.preview:
-                result.content = run.preview
-            return result
-        metadata = {"cached": True, "op_key": run.op_key}
-        if run.receipt is not None:
-            metadata["receipt"] = run.receipt
-        return ToolResult(call.id, call.name, run.preview or "", truncated=bool(run.result_ref),
-                          ref_id=run.result_ref, metadata=metadata)
-
-    async def _reconcile_existing(
-        self,
-        call: ToolCall,
-        spec: ToolSpec,
-        args: dict,
-        ctx: ExecutionContext,
-        op_key: str,
-    ) -> ToolResult:
-        """Invoke a write tool's optional `reconcile(op_key, args, ctx)` callback to resolve uncertain runs."""
-        async with open_span_async(
-            self.tracer,
-            trace_id=ctx.trace_id,
-            operation_name=f"reconcile:{call.name}",
-            parent_span_id=ctx.parent_span_id,
-        ) as span:
-            child = replace(
-                ctx,
-                parent_span_id=span.span_id if span else ctx.parent_span_id,
-                op_key=op_key,
-                tool_call_id=call.id,
-            )
-            try:
-                raw = await asyncio.wait_for(
-                    _invoke_reconcile(spec, op_key, args, child),
-                    spec.timeout_sec,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                if span is not None:
-                    span.status = "error"
-                    span.attributes["error_code"] = type(exc).__name__
-                return _error(call, "reconcile", f"对账查询失败: {type(exc).__name__}")
-
-            if raw is None:
-                outcome = ReconcileResult(status="pending")
-            elif isinstance(raw, ReconcileResult):
-                outcome = raw
-            elif isinstance(raw, ToolResult):
-                outcome = ReconcileResult(
-                    status="done" if raw.ok else "failed",
-                    content=raw.content,
-                    error_code=raw.error_code,
-                )
-            else:
-                text = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)
-                outcome = ReconcileResult(status="done", content=text)
-
-            if outcome.status == "done":
-                result = await asyncio.to_thread(self._format_result, call, spec, ctx, outcome.content)
-                saved = await asyncio.to_thread(
-                    self.store.finish_tool_run, op_key,
-                    status="done",
-                    receipt=outcome.receipt or {"call_id": call.id, "reconciled": True},
-                    preview=result.content,
-                    result_ref=result.ref_id,
-                    error_code=None,
-                )
-                result = self._stored_result(call, saved)
-                result.metadata.update({"reconciled": True, "op_key": op_key})
-                if span is not None:
-                    span.status = "ok"
-                    span.attributes["reconcile_status"] = "done"
-                if self.tracer and hasattr(self.tracer, "log_event"):
-                    self.tracer.log_event(
-                        "tool_reconciled",
-                        ctx.trace_id,
-                        ctx.thread_id,
-                        tool=call.name,
-                        op_key=op_key,
-                        outcome="done",
-                    )
-                return result
-
-            if outcome.status == "failed":
-                code = outcome.error_code or "reconcile_failed"
-                result = _error(call, code, outcome.content)
-                saved = await asyncio.to_thread(
-                    self.store.finish_tool_run, op_key,
-                    status="failed",
-                    receipt=outcome.receipt,
-                    preview=result.content,
-                    error_code=code,
-                )
-                result = self._stored_result(call, saved)
-                result.metadata.update({"reconciled": True, "op_key": op_key})
-                if span is not None:
-                    span.status = "error"
-                    span.attributes["reconcile_status"] = "failed"
-                return result
-
-            if span is not None:
-                span.status = "error"
-                span.attributes["reconcile_status"] = "pending"
-            return _error(call, "reconcile", outcome.content or "下游状态仍不确定，需继续对账。")
-
-    async def reconcile_tool_run(
-        self,
-        op_key: str,
-        *,
-        tool_name: str,
-        args: dict,
-        ctx: ExecutionContext,
-    ) -> ToolResult:
-        """Public helper to explicitly trigger reconciliation for a `reconcile`-status `op_key`."""
-        call = ToolCall(id=f"reconcile_{op_key[:12]}", name=tool_name, args=args)
-        spec = self.registry.get(tool_name)
-        if spec is None:
-            return _error(call, "unknown_tool")
-        denied = await self._check_permission(call, spec, ctx)
-        if denied:
-            return denied
-        if not isinstance(args, dict) or not _json_value(args):
-            return _error(call, "invalid_args")
-        record, error = await asyncio.to_thread(
-            self.store.inspect_tool_run, ctx, op_key, tool_name, canonical_hash(args)
-        )
-        return await self._existing_result(call, spec, deepcopy(args), ctx, op_key, record, error)
 
     def _format_result(self, call, spec, ctx, value) -> ToolResult:
         if isinstance(value, ToolResult):

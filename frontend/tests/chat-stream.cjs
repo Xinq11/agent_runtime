@@ -12,6 +12,19 @@ require.extensions['.ts'] = (mod, file) => {
 const {streamChatSSE, streamApprovalResumeSSE} = require('../src/shared/api/client.ts');
 const {applyStreamEventToItem} = require('../src/features/chat/sseReducer.ts');
 const {buildEChartsOption} = require('../src/shared/components/chartOptions.ts');
+const {tryParseChartSpec} = require('../src/shared/components/chartSpec.ts');
+test('pie and funnel accept named slices in a series, at the root, or paired with labels', () => {
+  const data = [{name:'住宿超标',value:46000},{name:'机票超标',value:24000},{name:'餐饮交通',value:12000}];
+  for (const type of ['pie', 'funnel']) {
+    for (const shape of [
+      {series:[{name:'费用构成',data}]},
+      {data},
+      {x:data.map(p=>p.name),series:[{data:data.map(p=>p.value)}]},
+    ]) {
+      assert.deepEqual(tryParseChartSpec(JSON.stringify({type,...shape})).data, data);
+    }
+  }
+});
 function json(data, status = 200) { return Response.json(data, {status}); }
 function stream(...events) {
   const wire = events.map(([seq,type,payload]) => 'data: '+JSON.stringify({seq,type,run_id:'run-1',payload})+'\r\n\r\n').join('');
@@ -31,31 +44,37 @@ async function send(responses) {
   assert.equal(responses.length,0);
   return {calls,events};
 }
-test('lost POST response retries the same key and follows JSON receipt',async()=>{
-  const {calls} = await send([new TypeError('offline'),json({replayed:true,run_id:'run-1'}),stream(meta,token,done)]);
-  assert.equal(calls[0][1].body,calls[1][1].body);
-  assert.match(calls[2][0],/run-1\/events\?after_seq=0$/);
-  const second = await send([stream(meta,token,done)]);
-  assert.notEqual(JSON.parse(calls[0][1].body).request_id,JSON.parse(second.calls[0][1].body).request_id);
+test('lost POST response does not resubmit a turn', async () => {
+  for (const interrupted of [new TypeError('offline'), stream()]) {
+    const {calls, events} = await send([interrupted, json({requested_run_id:'run-1'}),
+      json({status:'completed',trace_id:'original'}), json({messages:[
+        {role:'assistant',content:'已完成',metadata:{trace_id:'original'}}]})]);
+    const requestId = JSON.parse(calls[0][1].body).request_id;
+    const query = new URL(calls[1][0], 'http://app').searchParams;
+    assert.equal(query.get('thread_id'), 'th');
+    assert.equal(query.get('request_id'), requestId);
+    assert.equal(calls.filter(([,init]) => init?.method === 'POST').length, 1);
+    assert.equal(events.at(-1)[1].answer, '已完成');
+  }
 });
-test('partial EOF reconnects at last seq and ignores duplicate tokens',async()=>{
-  const {calls,events} = await send([stream(meta,token),stream(token,done)]);
-  assert.match(calls[1][0],/after_seq=2$/);
-  assert.deepEqual(events.map(e=>e[0]),['meta','token','done']);
+test('successful turn uses a single POST', async () => {
+  const {calls, events} = await send([stream(meta, token, done)]);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(events.map(([type]) => type), ['meta', 'token', 'done']);
 });
-test('expired event buffer uses the persisted answer from the original trace',async()=>{
-  const {events}=await send([stream(meta,token),new Response(null,{status:410}),json({status:'completed',trace_id:'tr'}),json({messages:[
+test('incomplete stream uses the persisted answer from the original trace',async()=>{
+  const {events}=await send([stream(meta,token),json({status:'completed',trace_id:'tr'}),json({messages:[
     {role:'assistant',content:'original',metadata:{trace_id:'tr'}},{role:'assistant',content:'other',metadata:{trace_id:'next'}}]})]);
   const items=events.reduce((items,[type,data])=>applyStreamEventToItem(items,'a',type,data),[{id:'a',content:''}]);
   assert.equal(items[0].content,'original');
 });
-test('truncated ring buffer recovers the matching pending approval',async()=>{
+test('disconnected stream recovers the matching pending approval',async()=>{
   const {events}=await send([stream([16,'token',{text:'gap'}]),json({status:'paused',trace_id:'tr'}),json({approvals:[
     {run_id:'other',decision:'pending',review_id:'old'},{run_id:'run-1',decision:'pending',review_id:'current'}]})]);
   assert.deepEqual(events.at(-1)[1].interrupts.map(x=>x.review_id),['current']);
 });
 test('terminal cancellation from original run is surfaced',async()=>{
-  const {events}=await send([stream(meta),new Response(null,{status:410}),json({status:'cancelled',trace_id:'tr'})]);
+  const {events}=await send([stream(meta),json({status:'cancelled',trace_id:'tr'})]);
   assert.equal(events.at(-1)[0],'cancelled');
 });
 
@@ -127,9 +146,10 @@ test('error event appends notice without wiping already-streamed tokens and appr
   assert.match(items[0].content, /^已完成第一步核查。/);
   assert.match(items[0].content, /请求出错：模型网络中断/);
 
-  // Approval resume SSE reconnects at after_seq when connection drops mid-stream
+  // Recover the durable terminal answer after an approval stream disconnects.
   const calls = [], events = [];
-  const responses = [stream(meta, token), stream(token, done)];
+  const responses = [stream(meta, token), json({status:"completed", trace_id:"tr"}),
+    json({messages:[{role:"assistant", content:"你好", metadata:{trace_id:"tr"}}]})];
   global.fetch = async (url, init) => {
     calls.push([url, init]);
     return responses.shift();
@@ -138,8 +158,8 @@ test('error event appends notice without wiping already-streamed tokens and appr
     reviewId: 'rev-1', threadId: 'th', approved: true, onEvent: (...ev) => events.push(ev),
   });
   assert.match(calls[0][0], /\/approvals\/rev-1\/resume\/sse$/);
-  assert.match(calls[1][0], /\/runs\/run-1\/events\?after_seq=2$/);
-  assert.deepEqual(events.map(e => e[0]), ['meta', 'token', 'done']);
+  assert.match(calls[1][0], /\/runs\/run-1$/);
+  assert.deepEqual(events.map(e => e[0]), ['meta', 'token', 'meta', 'done']);
 });
 
 test('custom echarts option forces richText tooltip rendering against HTML injection', () => {

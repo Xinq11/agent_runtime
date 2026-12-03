@@ -1,8 +1,6 @@
 import {
   AppMeta,
   ApprovalTicket,
-  ModelConfig,
-  ModelMode,
   RuntimeStateSnapshot,
   ThreadSummary,
   WorkspaceFileSummary,
@@ -11,40 +9,9 @@ import {
 const API_BASE = "/api/v1";
 const JSON_HEADERS: Record<string, string> = { "Content-Type": "application/json" };
 
-export async function fetchModelConfig(): Promise<ModelConfig> {
-  const res = await fetch(`${API_BASE}/config/model`);
-  if (!res.ok) throw new Error("无法获取模型配置");
-  return res.json();
-}
-
 export async function fetchAppMeta(): Promise<AppMeta> {
   const res = await fetch(`${API_BASE}/meta`, { headers: JSON_HEADERS });
   if (!res.ok) throw new Error("无法获取应用元信息");
-  return res.json();
-}
-
-export async function updateModelConfig(payload: {
-  api_key?: string;
-  base_url?: string;
-  model?: string;
-  mode?: ModelMode;
-}): Promise<ModelConfig> {
-  const res = await fetch(`${API_BASE}/config/model`, {
-    method: "POST",
-    headers: JSON_HEADERS,
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) {
-    let msg = "更新模型配置失败";
-    try {
-      const data = await res.json();
-      if (data?.detail) msg = String(data.detail);
-    } catch {
-      const text = await res.text().catch(() => "");
-      if (text) msg = text;
-    }
-    throw new Error(msg);
-  }
   return res.json();
 }
 
@@ -72,7 +39,7 @@ export async function fetchThreadMessages(
   const res = await fetch(`${API_BASE}/threads/${encodeURIComponent(threadId)}/messages`, {
     headers: JSON_HEADERS,
   });
-  if (!res.ok) return [];
+  await requireOk(res);
   const data = await res.json();
   return data.messages || [];
 }
@@ -171,14 +138,17 @@ export async function downloadThreadFile(threadId: string, path: string): Promis
 
 export async function fetchRuntimeState(
   threadId: string,
-  traceId?: string | null
+  traceId?: string | null,
+  requestId?: string,
+  signal?: AbortSignal
 ): Promise<RuntimeStateSnapshot> {
   const qs = new URLSearchParams({ thread_id: threadId });
   if (traceId) qs.set("trace_id", traceId);
+  if (requestId) qs.set("request_id", requestId);
   const res = await fetch(`${API_BASE}/state?${qs.toString()}`, {
-    headers: JSON_HEADERS,
+    headers: JSON_HEADERS, signal,
   });
-  if (!res.ok) throw new Error("拉取运行状态失败");
+  await requireOk(res);
   return res.json();
 }
 
@@ -246,122 +216,105 @@ async function readFrames(res: Response, emit: StreamListener) {
   }
 }
 
-async function recoverFromHistory(
+export async function recoverFromHistory(
   runId: string,
   threadId: string,
   emit: StreamListener,
   signal?: AbortSignal
 ) {
   // Another worker (or a restarted server) may have no event buffer for this run.
-  for (let poll = 0; poll < 120; poll++) {
-    if (signal?.aborted) return;
-    const res = await fetch(`${API_BASE}/runs/${encodeURIComponent(runId)}`, {
-      headers: JSON_HEADERS,
-      ...(signal ? { signal } : {}),
-    });
-    await requireOk(res);
-    const run = await res.json();
-    emit("meta", run);
-    if (run.status === "completed") {
-      const messages = await fetchThreadMessages(threadId);
-      const answer = messages
-        .filter(
-          (m) =>
-            m.role === "assistant" &&
-            (m.metadata as Record<string, unknown> | undefined)?.trace_id === run.trace_id &&
-            !(m.tool_calls as unknown[] | undefined)?.length
-        )
-        .pop();
-      if (!answer) throw new Error("未读取到该运行的最终消息");
-      emit("done", { answer: answer.content, recovered: true });
-      return;
-    }
-    if (run.status === "paused") {
-      const state = await fetchRuntimeState(threadId, run.trace_id);
-      const tickets = state.approvals.filter(
-        (a: ApprovalTicket) => a.run_id === runId && a.decision === "pending"
-      );
-      if (tickets.length) {
-        emit("approval_required", { interrupts: tickets });
+  let failedPolls = 0;
+  while (!signal?.aborted) {
+    try {
+      const res = await fetch(`${API_BASE}/runs/${encodeURIComponent(runId)}`, {
+        headers: JSON_HEADERS,
+        ...(signal ? { signal } : {}),
+      });
+      await requireOk(res);
+      const run = await res.json();
+      emit("meta", run);
+      if (run.status === "completed") {
+        const messages = await fetchThreadMessages(threadId);
+        const answer = messages
+          .filter(
+            (m) =>
+              m.role === "assistant" &&
+              (m.metadata as Record<string, unknown> | undefined)?.trace_id === run.trace_id &&
+              !(m.tool_calls as unknown[] | undefined)?.length
+          )
+          .pop();
+        if (!answer) throw new Error("未读取到该运行的最终消息");
+        emit("done", { answer: answer.content, recovered: true });
         return;
       }
-    } else if (run.status === "failed" || run.status === "cancelled") {
-      emit(run.status === "failed" ? "error" : "cancelled", {
-        error: run.error_detail || "执行失败",
-      });
-      return;
+      if (run.status === "paused") {
+        const state = await fetchRuntimeState(threadId, run.trace_id);
+        const tickets = state.approvals.filter(
+          (a: ApprovalTicket) => a.run_id === runId && a.decision === "pending"
+        );
+        if (tickets.length) {
+          emit("approval_required", { interrupts: tickets });
+          return;
+        }
+      } else if (run.status === "failed" || run.status === "cancelled") {
+        emit(run.status === "failed" ? "error" : "cancelled", {
+          error: run.error_detail || "执行失败",
+        });
+        return;
+      }
+      failedPolls = 0;
+    } catch (error) {
+      if (signal?.aborted) return;
+      const transient = error instanceof TypeError || (error instanceof StreamHttpError && error.status >= 500);
+      if (!transient || ++failedPolls >= 10) throw error;
     }
     await new Promise((resolve) => setTimeout(resolve, 1000));
   }
-  throw new StreamHttpError(408, "等待原运行超时，可在会话历史查看结果");
 }
 
-async function consumeResilientSSE(params: {
+async function consumeSSE(params: {
   url: string;
+  runId?: string;
+  requestId?: string;
   body: string;
   threadId: string;
   onEvent: StreamListener;
   signal?: AbortSignal;
 }): Promise<void> {
-  const sigOpt = params.signal ? { signal: params.signal } : {};
-  let runId = "";
-  let seq = 0;
+  let runId = params.runId || "";
   let terminal = false;
-  let missingFrames = false;
   const emit: StreamListener = (type, data) => {
     if (typeof data.run_id === "string" && data.run_id) runId = data.run_id;
-    if (typeof data.seq === "number") {
-      if (data.seq <= seq) return;
-      if (data.seq !== seq + 1) {
-        missingFrames = true;
-        throw new Error("事件缓冲已截断");
-      }
-      seq = data.seq;
-    }
-    params.onEvent(type, data);
     terminal = ["done", "approval_required", "cancelled", "error"].includes(type);
+    params.onEvent(type, data);
   };
-  for (let attempt = 0; ; attempt++) {
-    if (params.signal?.aborted) return;
-    try {
-      let res: Response | undefined;
-      if (!runId) {
-        res = await fetch(params.url, {
-          method: "POST",
-          headers: JSON_HEADERS,
-          body: params.body,
-          ...sigOpt,
-        });
-        await requireOk(res);
-        if (res.headers.get("content-type")?.includes("application/json")) {
-          const receipt = await res.json();
-          if (!receipt.replayed || !receipt.run_id) throw new Error("缺少原运行回执");
-          emit("meta", receipt);
-          res = undefined;
-        }
+  try {
+    const response = await fetch(params.url, {
+      method: "POST", headers: JSON_HEADERS, body: params.body, signal: params.signal,
+    });
+    await requireOk(response);
+    await readFrames(response, emit);
+    if (terminal || params.signal?.aborted) return;
+  } catch (error) {
+    if (params.signal?.aborted || terminal) return;
+    if (error instanceof StreamHttpError && error.status < 500) throw error;
+  }
+  if (!runId && params.requestId) {
+    // The POST may already have committed on another worker when the first frame is lost.
+    for (let attempt = 0; attempt < 8 && !runId; attempt++) {
+      if (params.signal?.aborted) return;
+      try {
+        const state = await fetchRuntimeState(params.threadId, null, params.requestId, params.signal);
+        runId = state.requested_run_id || "";
+      } catch (error) {
+        if (params.signal?.aborted) return;
+        if (error instanceof StreamHttpError && error.status < 500 && error.status !== 404) throw error;
       }
-      if (!res) {
-        if (missingFrames) {
-          return await recoverFromHistory(runId, params.threadId, emit, params.signal);
-        }
-        res = await fetch(
-          `${API_BASE}/runs/${encodeURIComponent(runId)}/events?after_seq=${seq}`,
-          { headers: JSON_HEADERS, ...sigOpt }
-        );
-        if (res.status === 410) {
-          return await recoverFromHistory(runId, params.threadId, emit, params.signal);
-        }
-        await requireOk(res);
-      }
-      await readFrames(res, emit);
-      if (!terminal) throw new Error("事件流提前结束");
-      return;
-    } catch (err) {
-      if (terminal || params.signal?.aborted) return;
-      if (attempt >= 3 || (err instanceof StreamHttpError && err.status < 500)) throw err;
-      await new Promise((resolve) => setTimeout(resolve, 150 * (attempt + 1)));
+      if (!runId && attempt < 7) await new Promise(resolve => setTimeout(resolve, 500));
     }
   }
+  if (!runId) throw new Error("连接已断开，暂未查到本次请求的运行记录");
+  await recoverFromHistory(runId, params.threadId, emit, params.signal);
 }
 
 export async function streamChatSSE(params: {
@@ -374,8 +327,9 @@ export async function streamChatSSE(params: {
   const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
     n.toString(16).padStart(2, "0")
   ).join("");
-  return consumeResilientSSE({
+  return consumeSSE({
     url: `${API_BASE}/chat/sse`,
+    requestId,
     body: JSON.stringify({
       thread_id: params.threadId,
       message: params.message,
@@ -389,13 +343,15 @@ export async function streamChatSSE(params: {
 
 export async function streamApprovalResumeSSE(params: {
   reviewId: string;
+  runId?: string;
   threadId: string;
   approved: boolean;
   reason?: string;
   onEvent: StreamListener;
   signal?: AbortSignal;
 }): Promise<void> {
-  return consumeResilientSSE({
+  return consumeSSE({
+    runId: params.runId,
     url: `${API_BASE}/approvals/${encodeURIComponent(params.reviewId)}/resume/sse`,
     body: JSON.stringify({
       thread_id: params.threadId,
@@ -406,4 +362,11 @@ export async function streamApprovalResumeSSE(params: {
     onEvent: params.onEvent,
     signal: params.signal,
   });
+}
+
+export async function removeThreadFile(threadId: string, path: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/threads/${encodeURIComponent(threadId)}/files?${new URLSearchParams({ path })}`, {
+    method: "DELETE",
+  });
+  if (!res.ok && res.status !== 404) throw new Error("删除附件失败");
 }

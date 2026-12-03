@@ -92,13 +92,19 @@ export function tryParseChartSpec(raw: string): ChartSpec | null {
       if (Array.isArray(obj.data) && obj.data.length > 0) {
         return { ...obj, type: t as ChartSpec["type"] };
       }
-      if (Array.isArray(obj.x) && Array.isArray(obj.series) && obj.series[0]?.data) {
+      const points = obj.series?.[0]?.data;
+      if (Array.isArray(points) && points.length > 0 && points.every(point =>
+        typeof point?.name === "string" && Number.isFinite(point.value)
+      )) {
+        return { ...obj, type: t, data: points };
+      }
+      if (Array.isArray(obj.x) && Array.isArray(points)) {
         return {
           ...obj,
           type: t as ChartSpec["type"],
           data: obj.x.map((name: string, i: number) => ({
             name: String(name),
-            value: Number(obj.series[0].data[i] ?? 0),
+            value: Number(points[i] ?? 0),
           })),
         };
       }

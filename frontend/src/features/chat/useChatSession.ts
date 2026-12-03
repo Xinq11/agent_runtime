@@ -5,15 +5,15 @@ import {
   deleteThread,
   downloadThreadFile,
   fetchAppMeta,
-  fetchModelConfig,
   fetchRuntimeState,
   fetchThreadMessages,
   fetchThreads,
+  recoverFromHistory,
   streamApprovalResumeSSE,
   streamChatSSE,
   submitMessageFeedback,
-  updateModelConfig,
   uploadThreadFile,
+  removeThreadFile,
 } from "../../shared/api/client";
 import {
   ActivityBlock,
@@ -28,6 +28,17 @@ import { applyStreamEventToItem } from "./sseReducer";
 
 function uid(prefix: string) {
   return `${prefix}_${Math.random().toString(16).slice(2, 10)}`;
+}
+
+const threadStorageKey = "agent-runtime.selected-thread";
+
+function rememberThread(threadId: string | null) {
+  try {
+    if (threadId) sessionStorage.setItem(threadStorageKey, threadId);
+    else sessionStorage.removeItem(threadStorageKey);
+  } catch {
+    // Browsers can disable per-tab storage.
+  }
 }
 
 export function useChatSession() {
@@ -53,29 +64,28 @@ export function useChatSession() {
   const [stateSnap, setStateSnap] = useState<RuntimeStateSnapshot | null>(null);
   const [appMeta, setAppMeta] = useState<AppMeta | null>(null);
   const [modelConfig, setModelConfig] = useState<ModelConfig>({
-    mode: "deepseek",
-    model: "deepseek-chat",
-    base_url: "https://api.deepseek.com/v1",
+    mode: "qwen",
+    model: "",
+    base_url: "",
     has_api_key: false,
   });
 
   const refreshAll = useCallback(
     async (tid = activeThreadId, trId = selectedTraceId, draft = isDraftThread) => {
     try {
-      const [cfg, ths, meta] = await Promise.all([
-        fetchModelConfig(),
+      const [ths, meta] = await Promise.all([
         fetchThreads(),
         fetchAppMeta().catch(() => null),
       ]);
-      setModelConfig(cfg);
+      if (meta?.model_config) setModelConfig(meta.model_config);
       setThreads(ths);
       if (meta) setAppMeta(meta);
       if (!draft) {
         const snap = await fetchRuntimeState(tid, trId);
-        setStateSnap(snap);
+        if (activeThreadIdRef.current === tid) setStateSnap(snap);
         return snap;
       } else {
-        setStateSnap(null);
+        if (activeThreadIdRef.current === tid) setStateSnap(null);
         return null;
       }
     } catch {
@@ -90,196 +100,218 @@ export function useChatSession() {
     refreshAll();
   }, [refreshAll]);
 
-  const selectThread = async (threadId: string) => {
-    if (activeThreadIdRef.current !== threadId) {
-      cancelClientStream();
-    }
+  const selectThread = async (threadId: string): Promise<void> => {
+    cancelClientStream();
+    const ctrl = new AbortController();
+    streamAbortRef.current = ctrl;
     activeThreadIdRef.current = threadId;
+    rememberThread(threadId);
     setActiveThreadId(threadId);
     setIsDraftThread(false);
-    setLoading(false);
+    setLoading(true);
+    setActiveRunId(null);
     setSelectedTraceId(null);
-    const [msgs, snap] = await Promise.all([
-      fetchThreadMessages(threadId),
-      fetchRuntimeState(threadId, null).catch(() => null),
-    ]);
-    if (activeThreadIdRef.current !== threadId) return;
+    setStateSnap(null);
+    setItems([]);
+    try {
+      const snap = await fetchRuntimeState(threadId, null, undefined, ctrl.signal);
+      const msgs = await fetchThreadMessages(threadId);
+      if (ctrl.signal.aborted) return;
 
-    const rebuilt: ChatTurnItem[] = [];
-    let pendingGroup: Array<Record<string, unknown>> = [];
+      const rebuilt: ChatTurnItem[] = [];
+      let pendingGroup: Array<Record<string, unknown>> = [];
 
-    const flushAssistantGroup = (group: Array<Record<string, unknown>>) => {
-      if (group.length === 0) return;
-      const toolResultsById = new Map<string, { content: string; ok?: boolean }>();
-      for (const m of group) {
-        if (m.role === "tool" && m.tool_call_id) {
+      const flushAssistantGroup = (group: Array<Record<string, unknown>>) => {
+        if (group.length === 0) return;
+        const toolResultsById = new Map<string, { content: string; ok?: boolean }>();
+        for (const m of group) {
+          if (m.role === "tool" && m.tool_call_id) {
+            const meta =
+              m.metadata && typeof m.metadata === "object"
+                ? (m.metadata as Record<string, unknown>)
+                : null;
+            toolResultsById.set(String(m.tool_call_id), {
+              content: String(m.content || ""),
+              ok: typeof meta?.ok === "boolean" ? meta.ok : undefined,
+            });
+          }
+        }
+
+        const activities: ActivityBlock[] = [];
+        const assistantMsgs = group.filter((m) => m.role === "assistant");
+        for (const am of assistantMsgs) {
+          const calls = Array.isArray(am.tool_calls)
+            ? (am.tool_calls as Array<Record<string, unknown>>)
+            : [];
+          for (const tc of calls) {
+            const tcId = String(tc.id || uid("tc"));
+            const rawName = String(tc.name || "tool");
+            const isSubagent = rawName.startsWith("call_");
+            const normalizedName = isSubagent ? rawName.slice(5) : rawName;
+            const toolEntry = toolResultsById.get(tcId);
+            const rawResult = toolEntry?.content || "";
+            const isError = toolEntry?.ok === false || rawResult.startsWith("[cancelled]");
+            activities.push({
+              id: `hist_act_${tcId}`,
+              toolCallId: tcId,
+              kind: isSubagent ? "subagent" : "tool",
+              name: normalizedName,
+              phase: isError ? "error" : "done",
+              args:
+                tc.args && typeof tc.args === "object"
+                  ? (tc.args as Record<string, unknown>)
+                  : undefined,
+              ok: !isError,
+              preview: rawResult ? rawResult.slice(0, 320) : undefined,
+            });
+          }
+        }
+
+        const stepTexts = assistantMsgs
+          .map((m) => String(m.content || "").trim())
+          .filter(Boolean);
+        const primaryMsg = assistantMsgs[assistantMsgs.length - 1];
+        const content = stepTexts.join("\n\n");
+
+        if (!content && activities.length === 0) return;
+
+        let traceId: string | undefined;
+        let feedbackRating: "up" | "down" | undefined;
+        let feedbackReason: string | undefined;
+        for (let i = assistantMsgs.length - 1; i >= 0; i -= 1) {
+          const am = assistantMsgs[i];
           const meta =
-            m.metadata && typeof m.metadata === "object"
-              ? (m.metadata as Record<string, unknown>)
+            am.metadata && typeof am.metadata === "object"
+              ? (am.metadata as Record<string, unknown>)
               : null;
-          toolResultsById.set(String(m.tool_call_id), {
-            content: String(m.content || ""),
-            ok: typeof meta?.ok === "boolean" ? meta.ok : undefined,
-          });
+          if (!traceId && meta && typeof meta.trace_id === "string" && meta.trace_id) {
+            traceId = meta.trace_id;
+          }
+          const fb =
+            am.feedback && typeof am.feedback === "object"
+              ? (am.feedback as Record<string, unknown>)
+              : null;
+          if (!feedbackRating && fb && (fb.rating === "up" || fb.rating === "down")) {
+            feedbackRating = fb.rating as "up" | "down";
+            feedbackReason = typeof fb.reason === "string" ? fb.reason : undefined;
+          }
         }
-      }
 
-      const activities: ActivityBlock[] = [];
-      const assistantMsgs = group.filter((m) => m.role === "assistant");
-      for (const am of assistantMsgs) {
-        const calls = Array.isArray(am.tool_calls)
-          ? (am.tool_calls as Array<Record<string, unknown>>)
-          : [];
-        for (const tc of calls) {
-          const tcId = String(tc.id || uid("tc"));
-          const rawName = String(tc.name || "tool");
-          const isSubagent = rawName.startsWith("call_");
-          const normalizedName = isSubagent ? rawName.slice(5) : rawName;
-          const toolEntry = toolResultsById.get(tcId);
-          const rawResult = toolEntry?.content || "";
-          const isError = toolEntry?.ok === false || rawResult.startsWith("[cancelled]");
-          activities.push({
-            id: `hist_act_${tcId}`,
-            toolCallId: tcId,
-            kind: isSubagent ? "subagent" : "tool",
-            name: normalizedName,
-            phase: isError ? "error" : "done",
-            args:
-              tc.args && typeof tc.args === "object"
-                ? (tc.args as Record<string, unknown>)
-                : undefined,
-            ok: !isError,
-            preview: rawResult ? rawResult.slice(0, 320) : undefined,
-          });
-        }
-      }
-
-      const stepTexts = assistantMsgs
-        .map((m) => String(m.content || "").trim())
-        .filter(Boolean);
-      const primaryMsg = assistantMsgs[assistantMsgs.length - 1];
-      const content = stepTexts.join("\n\n");
-
-      if (!content && activities.length === 0) return;
-
-      let traceId: string | undefined;
-      let feedbackRating: "up" | "down" | undefined;
-      let feedbackReason: string | undefined;
-      for (let i = assistantMsgs.length - 1; i >= 0; i -= 1) {
-        const am = assistantMsgs[i];
-        const meta =
-          am.metadata && typeof am.metadata === "object"
-            ? (am.metadata as Record<string, unknown>)
-            : null;
-        if (!traceId && meta && typeof meta.trace_id === "string" && meta.trace_id) {
-          traceId = meta.trace_id;
-        }
-        const fb =
-          am.feedback && typeof am.feedback === "object"
-            ? (am.feedback as Record<string, unknown>)
-            : null;
-        if (!feedbackRating && fb && (fb.rating === "up" || fb.rating === "down")) {
-          feedbackRating = fb.rating as "up" | "down";
-          feedbackReason = typeof fb.reason === "string" ? fb.reason : undefined;
-        }
-      }
-
-      const primaryId = primaryMsg?.msg_id ?? rebuilt.length;
-      rebuilt.push({
-        id: `hist_a_${primaryId}_${rebuilt.length}`,
-        role: "assistant",
-        content,
-        activities: activities.length > 0 ? activities : undefined,
-        msgId: typeof primaryMsg?.msg_id === "number" ? primaryMsg.msg_id : undefined,
-        traceId,
-        feedbackRating,
-        feedbackReason,
-        ts: Date.now() + rebuilt.length,
-      });
-    };
-
-    for (const m of msgs) {
-      if (m.role === "user") {
-        flushAssistantGroup(pendingGroup);
-        pendingGroup = [];
+        const primaryId = primaryMsg?.msg_id ?? rebuilt.length;
         rebuilt.push({
-          id: `hist_u_${m.msg_id ?? rebuilt.length}`,
-          role: "user",
-          content: String(m.content || ""),
-          msgId: typeof m.msg_id === "number" ? m.msg_id : undefined,
+          id: `hist_a_${primaryId}_${rebuilt.length}`,
+          role: "assistant",
+          content,
+          activities: activities.length > 0 ? activities : undefined,
+          msgId: typeof primaryMsg?.msg_id === "number" ? primaryMsg.msg_id : undefined,
+          traceId,
+          feedbackRating,
+          feedbackReason,
           ts: Date.now() + rebuilt.length,
         });
-      } else if (m.role === "assistant" || m.role === "tool") {
-        pendingGroup.push(m);
-      }
-    }
-    flushAssistantGroup(pendingGroup);
+      };
 
-    // Restore pending high-risk ApprovalCard if the thread is currently paused awaiting approval
-    if (snap && snap.active_run?.status === "paused") {
-      const pausedRunId = snap.active_run.run_id;
-      const pendingTicket = snap.approvals.find(
-        (a) => a.decision === "pending" && (!a.run_id || a.run_id === pausedRunId)
-      );
-      if (pendingTicket) {
-        setActiveRunId(pausedRunId);
-        const lastItem = rebuilt[rebuilt.length - 1];
-        const pausedBlock: ActivityBlock = {
-          id: `paused_${pendingTicket.review_id}`,
-          kind: "tool",
-          name: pendingTicket.tool_name,
-          phase: "paused",
-          args:
-            pendingTicket.summary &&
-            typeof pendingTicket.summary.args === "object" &&
-            pendingTicket.summary.args !== null
-              ? (pendingTicket.summary.args as Record<string, unknown>)
-              : undefined,
-        };
-        if (lastItem && lastItem.role === "assistant") {
-          const acts = [...(lastItem.activities || [])];
-          if (!acts.some((a) => a.name === pendingTicket.tool_name && a.phase === "paused")) {
-            acts.push(pausedBlock);
-          }
-          rebuilt[rebuilt.length - 1] = {
-            ...lastItem,
-            activities: acts,
-            approval: pendingTicket,
-            approvalStatus: "pending",
-            traceId: lastItem.traceId || snap.active_run.trace_id,
-          };
-        } else {
+      for (const m of msgs) {
+        if (m.role === "user") {
+          flushAssistantGroup(pendingGroup);
+          pendingGroup = [];
           rebuilt.push({
-            id: `hist_a_paused_${pendingTicket.review_id}`,
-            role: "assistant",
-            content: "",
-            activities: [pausedBlock],
-            approval: pendingTicket,
-            approvalStatus: "pending",
-            traceId: snap.active_run.trace_id,
+            id: `hist_u_${m.msg_id ?? rebuilt.length}`,
+            role: "user",
+            content: String(m.content || ""),
+            msgId: typeof m.msg_id === "number" ? m.msg_id : undefined,
             ts: Date.now() + rebuilt.length,
           });
+        } else if (m.role === "assistant" || m.role === "tool") {
+          pendingGroup.push(m);
         }
       }
-    }
+      flushAssistantGroup(pendingGroup);
 
-    setItems(rebuilt);
-    if (snap) setStateSnap(snap);
+      // Restore pending high-risk ApprovalCard if the thread is currently paused awaiting approval
+      if (snap && snap.active_run?.status === "paused") {
+        const pausedRunId = snap.active_run.run_id;
+        const pendingTicket = snap.approvals.find(
+          (a) => a.decision === "pending" && (!a.run_id || a.run_id === pausedRunId)
+        );
+        if (pendingTicket) {
+          setActiveRunId(pausedRunId);
+          const lastItem = rebuilt[rebuilt.length - 1];
+          const pausedBlock: ActivityBlock = {
+            id: `paused_${pendingTicket.review_id}`,
+            kind: "tool",
+            name: pendingTicket.tool_name,
+            phase: "paused",
+            args:
+              pendingTicket.summary &&
+              typeof pendingTicket.summary.args === "object" &&
+              pendingTicket.summary.args !== null
+                ? (pendingTicket.summary.args as Record<string, unknown>)
+                : undefined,
+          };
+          if (lastItem && lastItem.role === "assistant") {
+            const acts = [...(lastItem.activities || [])];
+            if (!acts.some((a) => a.name === pendingTicket.tool_name && a.phase === "paused")) {
+              acts.push(pausedBlock);
+            }
+            rebuilt[rebuilt.length - 1] = {
+              ...lastItem,
+              activities: acts,
+              approval: pendingTicket,
+              approvalStatus: "pending",
+              traceId: lastItem.traceId || snap.active_run.trace_id,
+            };
+          } else {
+            rebuilt.push({
+              id: `hist_a_paused_${pendingTicket.review_id}`,
+              role: "assistant",
+              content: "",
+              activities: [pausedBlock],
+              approval: pendingTicket,
+              approvalStatus: "pending",
+              traceId: snap.active_run.trace_id,
+              ts: Date.now() + rebuilt.length,
+            });
+          }
+        }
+      }
+
+      setItems(rebuilt);
+      setStateSnap(snap);
+      if (snap.active_run?.status === "running") {
+        setActiveRunId(snap.active_run.run_id);
+        await recoverFromHistory(snap.active_run.run_id, threadId, () => {}, ctrl.signal);
+        if (!ctrl.signal.aborted) await selectThread(threadId);
+      }
+    } catch (error) {
+      if (!ctrl.signal.aborted) {
+        setItems(prev => [...prev, {id: uid("notice"), role: "assistant",
+          content: error instanceof Error ? error.message : "加载会话失败", ts: Date.now()}]);
+      }
+    } finally {
+      if (!ctrl.signal.aborted) setLoading(false);
+    }
   };
 
+  useEffect(() => {
+    let previous: string | null = null;
+    try { previous = sessionStorage.getItem(threadStorageKey); } catch { /* storage disabled */ }
+    if (previous) void selectThread(previous);
+    return cancelClientStream;
+  }, []);
+
   const newThread = () => {
-    if (!isDraftThread || items.length > 0) {
-      cancelClientStream();
-      const nextId = uid("th");
-      activeThreadIdRef.current = nextId;
-      setActiveThreadId(nextId);
-      setIsDraftThread(true);
-      setLoading(false);
-      setActiveRunId(null);
-      setItems([]);
-      setSelectedTraceId(null);
-      setStateSnap(null);
-    }
+    rememberThread(null);
+    cancelClientStream();
+    const nextId = uid("th");
+    activeThreadIdRef.current = nextId;
+    setActiveThreadId(nextId);
+    setIsDraftThread(true);
+    setLoading(false);
+    setActiveRunId(null);
+    setItems([]);
+    setSelectedTraceId(null);
+    setStateSnap(null);
     setComposerFocusNonce((n) => n + 1);
   };
 
@@ -290,6 +322,7 @@ export function useChatSession() {
     await deleteThread(threadId);
     setThreads((prev) => prev.filter((t) => t.thread_id !== threadId));
     if (activeThreadIdRef.current === threadId) {
+      rememberThread(null);
       const nextId = uid("th");
       activeThreadIdRef.current = nextId;
       setActiveThreadId(nextId);
@@ -305,6 +338,7 @@ export function useChatSession() {
   const sendMessage = async (text: string) => {
     const targetThreadId = activeThreadId;
     const wasDraft = isDraftThread;
+    rememberThread(targetThreadId);
     setIsDraftThread(false);
 
     if (wasDraft) {
@@ -343,7 +377,7 @@ export function useChatSession() {
         message: text,
         signal: ctrl.signal,
         onEvent: (event, data) => {
-          if (activeThreadIdRef.current !== targetThreadId) return;
+          if (ctrl.signal.aborted || activeThreadIdRef.current !== targetThreadId) return;
           if (event === "meta") {
             if (typeof data.run_id === "string" && data.run_id) setActiveRunId(data.run_id);
             if (typeof data.trace_id === "string") {
@@ -358,12 +392,12 @@ export function useChatSession() {
         },
       });
     } catch (err) {
-      if (activeThreadIdRef.current === targetThreadId) {
+      if (!ctrl.signal.aborted && activeThreadIdRef.current === targetThreadId) {
         const msg = `连接后端失败：${err instanceof Error ? err.message : String(err)}`;
         setItems((prev) => prev.map((it) => (it.id === asstId ? { ...it, content: msg } : it)));
       }
     } finally {
-      if (activeThreadIdRef.current === targetThreadId) {
+      if (!ctrl.signal.aborted && activeThreadIdRef.current === targetThreadId) {
         setLoading(false);
         if (!pausedOnApproval) setActiveRunId(null);
         await refreshAll(targetThreadId, turnTraceId, false);
@@ -374,9 +408,10 @@ export function useChatSession() {
     }
   };
 
-  const abortRun = async () => {
+  const abortRun = async (runId?: string) => {
     try {
-      await abortChatRun({ runId: activeRunId, threadId: activeThreadId });
+      await abortChatRun({ runId: runId || activeRunId, threadId: activeThreadId });
+      if (runId && activeThreadIdRef.current === activeThreadId) await selectThread(activeThreadId);
     } catch {
       // ignore if already finished
     }
@@ -398,11 +433,12 @@ export function useChatSession() {
     try {
       await streamApprovalResumeSSE({
         reviewId: ticket.review_id,
+        runId: ticket.run_id,
         threadId: ticket.thread_id,
         approved,
         signal: ctrl.signal,
         onEvent: (event, data) => {
-          if (activeThreadIdRef.current !== ticket.thread_id) return;
+          if (ctrl.signal.aborted || activeThreadIdRef.current !== ticket.thread_id) return;
           if (typeof data.trace_id === "string" && data.trace_id) {
             resumedTraceId = data.trace_id;
             setSelectedTraceId(data.trace_id);
@@ -416,7 +452,7 @@ export function useChatSession() {
         },
       });
       const latestSnap = await refreshAll(ticket.thread_id, resumedTraceId, false);
-      if (activeThreadIdRef.current === ticket.thread_id && !nextInterrupted) {
+      if (!ctrl.signal.aborted && activeThreadIdRef.current === ticket.thread_id && !nextInterrupted) {
         const stillPendingOnServer = Boolean(
           failedEvent &&
             latestSnap?.active_run?.status === "paused" &&
@@ -440,7 +476,7 @@ export function useChatSession() {
         );
       }
     } catch (err) {
-      if (activeThreadIdRef.current === ticket.thread_id) {
+      if (!ctrl.signal.aborted && activeThreadIdRef.current === ticket.thread_id) {
         setItems((prev) =>
           prev.map((it) =>
             it.id === itemId
@@ -454,17 +490,11 @@ export function useChatSession() {
         );
       }
     } finally {
-      if (activeThreadIdRef.current === ticket.thread_id) {
+      if (!ctrl.signal.aborted && activeThreadIdRef.current === ticket.thread_id) {
         setLoading(false);
         if (!nextInterrupted) setActiveRunId(null);
       }
     }
-  };
-
-  const saveModelConfig = async (payload: Parameters<typeof updateModelConfig>[0]) => {
-    const updated = await updateModelConfig(payload);
-    setModelConfig(updated);
-    await refreshAll(activeThreadIdRef.current, selectedTraceId, isDraftThread);
   };
 
   const setFeedback = async (
@@ -512,6 +542,7 @@ export function useChatSession() {
     const tid = activeThreadIdRef.current;
     const uploaded = await uploadThreadFile(tid, file);
     if (activeThreadIdRef.current === tid) {
+      rememberThread(tid);
       setIsDraftThread(false);
       await refreshAll(tid, selectedTraceId, false);
     }
@@ -548,7 +579,7 @@ export function useChatSession() {
     decideApproval,
     setFeedback,
     uploadAttachment,
+    removeAttachment: (path: string) => removeThreadFile(activeThreadId, path),
     downloadFile,
-    saveModelConfig,
   };
 }

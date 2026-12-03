@@ -22,7 +22,6 @@ class ApprovalTicket:
     op_key: str
     tool_name: str
     args_hash: str
-    policy_rev: int
     summary: Dict[str, Any]
     expires_at: float
     decision: str = "pending"  # pending | approved | rejected
@@ -37,34 +36,6 @@ class ApprovalDecision:
     approved: bool
     approver_id: str
     reason: str = ""
-
-
-@dataclass
-class ReconcileResult:
-    """Outcome returned by a write tool's optional `reconcile(op_key, args, ctx)` callback."""
-
-    status: str  # done | failed | pending
-    content: str = ""
-    receipt: Optional[Dict[str, Any]] = None
-    error_code: Optional[str] = None
-
-    def __post_init__(self) -> None:
-        if self.status not in ("done", "failed", "pending"):
-            raise ValueError(f"Invalid ReconcileResult status: {self.status!r}")
-
-
-@dataclass
-class ToolRunRecord:
-    op_key: str
-    actor_id: str
-    tool_name: str
-    args_hash: str
-    status: str  # running | done | failed | reconcile
-    receipt: Optional[Dict[str, Any]] = None
-    result_ref: Optional[str] = None
-    preview: Optional[str] = None
-    error_code: Optional[str] = None
-    lease_until: float = 0.0
 
 
 @dataclass

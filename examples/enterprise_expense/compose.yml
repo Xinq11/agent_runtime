@@ -1,8 +1,40 @@
 services:
+  prometheus:
+    image: prom/prometheus:v3.0.1
+    ports: ["127.0.0.1:9090:9090"]
+    volumes:
+      - ./examples/enterprise_expense/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prom-data:/prometheus
+  loki:
+    image: grafana/loki:3.3.2
+    command: -config.file=/etc/loki/loki-config.yml
+    ports: ["127.0.0.1:3100:3100"]
+    volumes:
+      - ./examples/enterprise_expense/loki/loki-config.yml:/etc/loki/loki-config.yml:ro
+      - loki-data:/loki
+  grafana:
+    image: grafana/grafana:11.4.0
+    ports: ["127.0.0.1:3000:3000"]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/agent-runtime-overview.json
+      GRAFANA_PG_PASSWORD: ${GRAFANA_PG_PASSWORD:-traces_demo}
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./examples/enterprise_expense/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./examples/enterprise_expense/grafana/agent-runtime-overview.json:/var/lib/grafana/dashboards/agent-runtime-overview.json:ro
   backend:
     build:
       target: with-extension
       args:
         EXTENSION_DIR: examples/enterprise_expense
+    command: ["uvicorn", "enterprise_expense.app:app", "--host", "0.0.0.0", "--port", "8000"]
     environment:
-      AGENT_EXTENSIONS: enterprise_expense:EnterpriseExpensePlugin
+      GRAFANA_PG_PASSWORD: ${GRAFANA_PG_PASSWORD:-traces_demo}
+      LOKI_URL: http://loki:3100
+volumes:
+  prom-data: {}
+  grafana-data: {}
+  loki-data: {}

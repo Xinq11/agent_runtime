@@ -1,8 +1,4 @@
-"""Immutable cloud-native built-in tools (`read`, `write`, `read_tool_output`) backed by PG + OSS.
-
-Zero local-disk dependency: every workspace file is stored in OSS with PG version/ACL
-metadata so multi-replica stateless backends share the exact same workspace view.
-"""
+"""Workspace file and paginated tool-output built-ins."""
 
 from __future__ import annotations
 
@@ -14,11 +10,10 @@ from typing import Any, Optional
 
 from agent_runtime.framework.core.contracts import ExecutionContext, RiskLevel, ToolResult
 from agent_runtime.framework.core.security import (
-    AccessControlError,
-    AuthorizationError,
     ResourceRef,
     enforce_check,
 )
+from agent_runtime.framework.core.security.models import readable_workspace_paths, workspace_resource
 from agent_runtime.framework.tools.gateway import ToolRegistry, ToolSpec
 
 MAX_WORKSPACE_FILE_BYTES = 1024 * 1024  # 1 MiB
@@ -40,6 +35,10 @@ def normalize_logical_path(raw: str) -> str:
     return norm
 
 
+def _read_error(code, message):
+    return ToolResult("", "read", message, ok=False, error_code=code)
+
+
 def register_immutable_builtin_tools(
     registry: ToolRegistry,
     store: Any,
@@ -55,8 +54,16 @@ def register_immutable_builtin_tools(
         except ValueError as exc:
             return ToolResult("", "read", f"[invalid_path] {exc}", ok=False, error_code="invalid_path")
 
+        if access_controller is not None:
+            await enforce_check(access_controller, ctx.auth_scope, "artifact:read",
+                                workspace_resource(ctx.thread_id, path))
         if path == ".":
             files = await asyncio.to_thread(store.list_workspace_files, ctx.thread_id)
+            if access_controller is not None:
+                visible = await readable_workspace_paths(
+                    access_controller, ctx.auth_scope, ctx.thread_id, (f.logical_path for f in files)
+                )
+                files = [f for f in files if f.logical_path in visible]
             if not files:
                 return "当前会话工作区暂无文件。"
             return json.dumps(
@@ -81,15 +88,58 @@ def register_immutable_builtin_tools(
         content, meta, err = await asyncio.to_thread(store.read_workspace_file, ctx.thread_id, path)
         if err or content is None:
             return ToolResult("", "read", f"[{err or 'file_not_found'}] {path}", ok=False, error_code=err or "file_not_found")
+        page = args.get("page", 1)
+        mode = args.get("mode", "text")
+        if type(page) is not int or page < 1 or mode not in ("text", "vision"):
+            return _read_error("invalid_page", "页码从 1 开始，模式为 text 或 vision")
+        if meta.content_type.startswith("image/") or (mode == "vision" and meta.content_type == "application/pdf"):
+            ref = {"path": path}
+            if meta.content_type == "application/pdf":
+                total_pages = await asyncio.to_thread(store.workspace_pdf_page_count, meta)
+                if page > total_pages:
+                    return _read_error("invalid_page", f"PDF 共 {total_pages} 页，请选择范围内的页码")
+                ref["page"] = page
+                ref["sha256"] = meta.sha256
+            return ToolResult("", "read", f"[视觉读取 {path}]", metadata={"visuals": [ref]})
+        visual_pages = []
+        end = min(offset + limit, len(content))
+        is_pdf = meta.content_type == "application/pdf"
+        if "page" in args and is_pdf:
+            pages = re.split(r"(?m)^\[Page (\d+)/\d+\]\n", content)
+            selected = dict(zip(pages[1::2], pages[2::2])).get(str(page))
+            if selected is None:
+                return _read_error("invalid_page", "页码超出可提取范围")
+            content = selected
+            end = min(offset + limit, len(content))
+            visual_pages = [page]
+        elif is_pdf:
+            # Preserve global character offsets and include the visible original page(s).
+            # Bound each chunk to two page images, including for image-only documents.
+            markers = list(re.finditer(r"(?m)^\[Page (\d+)/(\d+)\]\n", content))
+            for i, marker in enumerate(markers):
+                next_start = markers[i + 1].start() if i + 1 < len(markers) else len(content)
+                if next_start <= offset:
+                    continue
+                if marker.start() >= end:
+                    break
+                if len(visual_pages) == 2:
+                    end = marker.start()
+                    break
+                visual_pages.append(int(marker[1]))
+            if not markers and content:
+                visual_pages = [1]
         total = len(content)
         if offset >= total:
             return f"[file={path} v{meta.version} chars={total}..{total}/{total} has_more=false EOF]"
-        end = min(offset + limit, total)
         sliced = content[offset:end]
         if end < total:
             header = f"[file={path} v{meta.version} chars={offset}..{end}/{total} has_more=true next_offset={end}]"
         else:
             header = f"[file={path} v{meta.version} chars={offset}..{end}/{total} has_more=false]"
+        if visual_pages:
+            refs = [{"path": path, "page": n, "sha256": meta.sha256} for n in visual_pages]
+            return ToolResult("", "read", f"{header}\n原页 {visual_pages} 随附，按原页核对排版与段落归属。\n{sliced}",
+                              metadata={"visuals": refs})
         return f"{header}\n{sliced}"
 
     async def handle_write(args: dict, ctx: ExecutionContext) -> Any:
@@ -100,6 +150,9 @@ def register_immutable_builtin_tools(
         if path == ".":
             return ToolResult("", "write", "[invalid_path] path cannot be directory root", ok=False, error_code="invalid_path")
 
+        if access_controller is not None:
+            await enforce_check(access_controller, ctx.auth_scope, "artifact:write",
+                                workspace_resource(ctx.thread_id, path))
         content = args["content"]
         if not isinstance(content, str):
             return ToolResult("", "write", "[invalid_args] content must be string", ok=False, error_code="invalid_args")
@@ -127,23 +180,10 @@ def register_immutable_builtin_tools(
         if not isinstance(args["ref_id"], str):
             return ToolResult("", "read_tool_output", "[invalid_args] ref_id", ok=False, error_code="invalid_args")
         if access_controller is not None:
-            try:
-                await enforce_check(
-                    access_controller,
-                    ctx.auth_scope,
-                    "artifact:read",
-                    ResourceRef(
-                        kind="artifact",
-                        id=args["ref_id"],
-                        owner_id=ctx.auth_scope.user_id,
-                    ),
-                )
-            except AuthorizationError as exc:
-                return ToolResult(
-                    "", "read_tool_output", f"[permission_denied] {exc.reason}", ok=False, error_code="permission_denied"
-                )
-            except AccessControlError as exc:
-                return ToolResult("", "read_tool_output", f"[acl_error] {exc}", ok=False, error_code="acl_error")
+            await enforce_check(
+                access_controller, ctx.auth_scope, "artifact:read",
+                ResourceRef(kind="artifact", id=args["ref_id"], owner_id=ctx.auth_scope.user_id),
+            )
         page, error = await asyncio.to_thread(
             store.read_tool_output_page,
             ctx,
@@ -160,7 +200,7 @@ def register_immutable_builtin_tools(
             name="read",
             description=(
                 "读取当前会话工作区文件（支持文本/CSV/JSON/Markdown 及用户上传的 PDF/Word/Excel 附件；"
-                "传 path='.' 列出全部工作区文件，支持 offset/limit 分页读取）。"
+                "传 path='.' 列出全部工作区文件，支持 offset/limit 分页读取，扫描页或复杂表格用 page 和 mode=vision 查看原页）。PDF 文本读取同时附上对应原页图。判断版面或核实此前结论时，读取并检查本轮涉及的原页。"
             ),
             risk_level=RiskLevel.READ,
             handler=handle_read,
@@ -169,6 +209,8 @@ def register_immutable_builtin_tools(
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "default": "."},
+                    "page": {"type": "integer", "minimum": 1},
+                    "mode": {"type": "string", "enum": ["text", "vision"]},
                     "offset": {"type": "integer", "default": 0},
                     "limit": {"type": "integer", "default": 4000},
                 },
@@ -181,7 +223,7 @@ def register_immutable_builtin_tools(
     registry.register_builtin(
         ToolSpec(
             name="write",
-            description="在当前会话工作区写入或更新文件（报告/CSV/Markdown/JSON，自动版本化存入 OSS）。",
+            description="在当前会话工作区写入或更新文件（报告/CSV/Markdown/JSON，保存到本地工作区并记录版本）。",
             risk_level=RiskLevel.WRITE,
             handler=handle_write,
             parameters_schema={

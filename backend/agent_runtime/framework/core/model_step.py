@@ -1,9 +1,4 @@
-"""Shared single-step model invocation, wire schema formatting, and tool-visibility helper.
-
-Reused by both the main LangGraph loop (`workflow.py`) and read-only sub-agents
-(`subagent.py`) to keep `tool:list` enforcement, bounded truncation retry, final-step
-`tool_choice="none"` convergence, tool-result wrapping, and DSML cleanup in one place.
-"""
+"""Shared native model/tool loop and OpenAI-compatible message preparation."""
 
 from __future__ import annotations
 
@@ -11,7 +6,6 @@ import asyncio
 from dataclasses import dataclass, replace
 import inspect
 import json
-import re
 from typing import Any, List, Optional, Sequence, Union
 
 from agent_runtime.framework.core.contracts import (
@@ -23,58 +17,6 @@ from agent_runtime.framework.core.contracts import (
     estimate_tokens,
 )
 from agent_runtime.framework.core.security import AuthorizationError, ResourceRef, enforce_check
-
-_DSML_MARKER_RE = re.compile(r"<\s*[｜|]\s*DSML\s*[｜|]", re.IGNORECASE)
-_DSML_PARTIAL_TAIL_RE = re.compile(
-    r"<(?:\s*(?:[｜|](?:\s*(?:D(?:S(?:M(?:L(?:\s*[｜|]?)?)?)?)?)?)?)?)?$",
-    re.IGNORECASE,
-)
-
-
-def strip_dsml_markup(text: str) -> str:
-    """Strip any leaked DeepSeek internal DSML tool-call markup from assistant text."""
-    if not text:
-        return ""
-    m = _DSML_MARKER_RE.search(text)
-    if not m:
-        return text
-    return text[: m.start()].rstrip()
-
-
-class DsmlStreamGuard:
-    """Zero-latency streaming filter that halts emission if `<｜DSML｜` / `<|DSML|` appears."""
-
-    def __init__(self) -> None:
-        self._buf = ""
-        self.triggered = False
-
-    def feed(self, chunk: str) -> str:
-        if self.triggered or not chunk:
-            return ""
-        self._buf += chunk
-        m = _DSML_MARKER_RE.search(self._buf)
-        if m:
-            safe = self._buf[: m.start()]
-            self._buf = ""
-            self.triggered = True
-            return safe
-        tail = _DSML_PARTIAL_TAIL_RE.search(self._buf)
-        if tail:
-            emit = self._buf[: tail.start()]
-            self._buf = self._buf[tail.start() :]
-            return emit
-        emit = self._buf
-        self._buf = ""
-        return emit
-
-    def flush(self) -> str:
-        if self.triggered or not self._buf:
-            self._buf = ""
-            return ""
-        emit = self._buf
-        self._buf = ""
-        return emit
-
 
 def wire_message(m: Message) -> dict:
     """Serialize internal `Message` into OpenAI-compatible wire dictionary."""
@@ -105,18 +47,12 @@ def wire_message(m: Message) -> dict:
 
 def wire_spec(spec: Any) -> dict:
     """Serialize `ToolSpec` using its canonical JSON Schema."""
-    schema = getattr(spec, "parameters_schema", None) or {
-        "type": "object",
-        "properties": {arg: {"type": "string"} for arg in getattr(spec, "allowed_args", ())},
-        "required": list(getattr(spec, "required_args", ())),
-        "additionalProperties": False,
-    }
     return {
         "type": "function",
         "function": {
             "name": spec.name,
             "description": spec.description,
-            "parameters": schema,
+            "parameters": spec.parameters_schema,
         },
     }
 
@@ -129,6 +65,7 @@ def tool_result_to_message(result: ToolResult) -> Message:
         tool_call_id=result.tool_call_id,
         name=result.tool_name,
         metadata={
+            **({"visuals": result.metadata["visuals"]} if result.tool_name == "read" and result.ok and "visuals" in result.metadata else {}),
             "ok": result.ok,
             "ref_id": result.ref_id,
             "truncated": result.truncated,
@@ -247,8 +184,7 @@ async def invoke_model_step(*, model, messages, options: ModelStepOptions, ctx: 
     """Send exactly the prepared messages and tool selection."""
     kwargs = {"tool_choice": options.tool_choice} if options.tool_choice else {}
     msg = await model.generate(messages=messages, tool_specs=options.tool_specs, ctx=ctx, **kwargs)
-    cleaned = strip_dsml_markup(msg.content or "")
-    return replace(msg, content=cleaned) if cleaned != (msg.content or "") else msg
+    return msg
 
 
 async def run_bounded_model_step(
@@ -269,6 +205,7 @@ async def run_bounded_model_step(
     """
     if ctx.check_cancelled():
         raise asyncio.CancelledError("Run cancelled by user")
+    ctx.prompt_tokens = None
     try:
         msg = await invoke_model_step(model=model, messages=messages, options=options, ctx=ctx)
     except TruncatedToolRequest:
@@ -285,3 +222,27 @@ async def run_bounded_model_step(
         text = (msg.content or "").strip() or final_fallback
         msg = Message("assistant", text)
     return msg
+
+async def run_model_tool_loop(ctx, generate, dispatch, *, step=0, pending=None):
+    """Generate a response, dispatch its tools, and repeat until completion or approval.
+
+    A resumed turn begins with the persisted assistant response at its original step.
+    Both callers use run_bounded_model_step to converge on a final answer at their limit.
+    """
+    retry_step = None
+    message = pending
+    while True:
+        if ctx.check_cancelled():
+            raise asyncio.CancelledError("Run cancelled by user")
+        if message is None:
+            step += 1
+            message = await generate(step, retry_step == step, retry_step is not None)
+            if message is None:
+                retry_step = step + 1
+                continue
+        if not message.tool_calls:
+            return message, [], step
+        tickets = await dispatch(message, step)
+        if tickets:
+            return message, tickets, step
+        message = None

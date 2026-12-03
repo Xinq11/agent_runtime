@@ -23,13 +23,10 @@ class ToolSpec:
     is_subagent: bool = False
     bypass_truncation: bool = False
     parameters_schema: Optional[dict] = None
-    reconcile_handler: Optional[Callable] = None
 
     def __post_init__(self):
         if not self.name or not callable(self.handler):
             raise ValueError("tool name and callable handler are required")
-        if self.reconcile_handler is not None and not callable(self.reconcile_handler):
-            raise ValueError("reconcile_handler must be callable when provided")
         schema = self.parameters_schema
         if isinstance(schema, dict):
             props = schema.get("properties")

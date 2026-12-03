@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
+import json
 from typing import Optional, Tuple
 
 from agent_runtime.framework.core.contracts import RunRecord
-from agent_runtime.framework.core.runs import RunAlreadyStarted, RunConflictError
 
 
 class PgRunsMixin:
@@ -14,41 +15,44 @@ class PgRunsMixin:
     _RUN_COLS = """run_id,thread_id,actor_id,trace_id,request_id,status,
                    extract(epoch from cancel_requested_at)::float8,error_detail"""
 
-    def _check_request(self, cur, rec: RunRecord, request_hash: str) -> None:
-        # Keep the lookup and INSERT in the same short transaction across workers.
-        cur.execute("SELECT 1 FROM agent_threads WHERE thread_id=%s AND actor_id=%s FOR UPDATE",
-                    (rec.thread_id, rec.actor_id))
-        if not cur.fetchone():
-            raise LookupError("对话不存在")
-        cur.execute(f"""SELECT {self._RUN_COLS},request_hash FROM agent_runs
-                        WHERE thread_id=%s AND request_id=%s LIMIT 2""", (rec.thread_id, rec.request_id))
-        existing = cur.fetchall()
-        if not existing:
-            return
-        old = RunRecord(*existing[0][:-1])
-        if len(existing) != 1 or old.actor_id != rec.actor_id:
-            raise RunConflictError("历史请求标识不唯一，无法安全重试")
-        fingerprint = existing[0][-1]
-        if fingerprint is None:
-            cur.execute("""SELECT encode(sha256(convert_to(content,'UTF8')),'hex')
-                           FROM session_messages WHERE thread_id=%s AND role='user'
-                           AND metadata->>'trace_id'=%s LIMIT 2""", (rec.thread_id, old.trace_id))
-            matches = cur.fetchall()
-            fingerprint = matches[0][0] if len(matches) == 1 else None
-        if fingerprint != request_hash:
-            raise RunConflictError("request_id 已使用，输入不同或历史输入无法核验")
-        raise RunAlreadyStarted(old)
+    @staticmethod
+    def _close_missing_tools(cur, thread_id, trace_id, reason):
+        cur.execute(
+            """INSERT INTO session_messages(thread_id, role, content, tool_call_id, name, metadata)
+               SELECT m.thread_id, 'tool', %s, c->>'id', c->>'name',
+                      jsonb_build_object('trace_id', m.metadata->>'trace_id', 'ok', false, 'cancelled', true,
+                            'step_key', concat('tool:', m.metadata->>'model_step', ':', c->>'id'))
+               FROM session_messages m CROSS JOIN LATERAL jsonb_array_elements(m.tool_calls) AS c
+               WHERE m.thread_id=%s AND m.metadata->>'trace_id'=%s AND m.role='assistant'
+                 AND NOT EXISTS (
+                   SELECT 1 FROM session_messages t WHERE t.thread_id=m.thread_id AND t.msg_id>m.msg_id
+                   AND t.role='tool' AND t.tool_call_id=c->>'id' AND t.metadata->>'trace_id'=%s)
+               ORDER BY m.msg_id""",
+            (reason, thread_id, trace_id, trace_id),
+        )
 
-    def create_run(self, rec: RunRecord, *, request_hash: Optional[str] = None) -> Tuple[bool, Optional[str]]:
+    def create_run(self, rec: RunRecord, *, scope=None) -> Tuple[bool, Optional[str]]:
         import psycopg
 
         try:
             with self.transaction() as cur:
-                if request_hash is not None:
-                    self._check_request(cur, rec, request_hash)
+                cur.execute("SELECT thread_id FROM agent_threads WHERE thread_id=%s AND actor_id=%s FOR UPDATE",
+                            (rec.thread_id, rec.actor_id))
+                if not cur.fetchone():
+                    raise LookupError("会话不存在")
+                cur.execute(
+                    """UPDATE agent_runs r SET status='cancelled', cancel_requested_at=now(), updated_at=now()
+                       WHERE thread_id=%s AND status='paused' AND EXISTS (
+                         SELECT 1 FROM tool_approvals a WHERE a.run_id=r.run_id AND decision='pending')
+                       AND NOT EXISTS (SELECT 1 FROM tool_approvals a WHERE a.run_id=r.run_id
+                         AND decision='pending' AND expires_at>clock_timestamp()) RETURNING trace_id""",
+                    (rec.thread_id,),
+                )
+                for trace_id, in cur.fetchall():
+                    self._close_missing_tools(cur, rec.thread_id, trace_id, "[cancelled] 审批已过期")
                 cur.execute(
                     """INSERT INTO agent_runs
-                       (run_id,thread_id,actor_id,trace_id,request_id,status,request_hash)
+                       (run_id,thread_id,actor_id,trace_id,request_id,status,actor_scope)
                        VALUES (%s,%s,%s,%s,%s,%s,%s)""",
                     (
                         rec.run_id,
@@ -57,7 +61,7 @@ class PgRunsMixin:
                         rec.trace_id,
                         rec.request_id,
                         rec.status,
-                        request_hash,
+                        json.dumps(asdict(scope)) if scope else None,
                     ),
                 )
             return True, None
@@ -69,6 +73,16 @@ class PgRunsMixin:
             cur.execute(f"SELECT {self._RUN_COLS} FROM agent_runs WHERE run_id=%s", (run_id,))
             row = cur.fetchone()
             return RunRecord(*row) if row else None
+
+    def find_request_run_id(self, actor_id: str, thread_id: str, request_id: str) -> Optional[str]:
+        with self.transaction() as cur:
+            cur.execute(
+                """SELECT run_id FROM agent_runs WHERE actor_id=%s AND thread_id=%s AND request_id=%s
+                   ORDER BY created_at DESC, run_id DESC LIMIT 1""",
+                (actor_id, thread_id, request_id),
+            )
+            row = cur.fetchone()
+            return row[0] if row else None
 
     def get_active_run(self, thread_id: str) -> Optional[RunRecord]:
         with self.transaction() as cur:
@@ -92,6 +106,7 @@ class PgRunsMixin:
             )
             row = cur.fetchone()
             if row:
+                self._close_missing_tools(cur, row[1], row[3], "[cancelled] 工具执行已中止")
                 return RunRecord(*row)
             cur.execute(f"SELECT {self._RUN_COLS} FROM agent_runs WHERE run_id=%s", (run_id,))
             row = cur.fetchone()
@@ -103,16 +118,17 @@ class PgRunsMixin:
         *,
         expected: Tuple[str, ...],
         new_status: str,
+        review_id: Optional[str] = None,
         error_detail: Optional[str] = None,
     ) -> Optional[RunRecord]:
         with self.transaction() as cur:
             cur.execute(
                 f"""UPDATE agent_runs
-                    SET status=%s,
+                    SET status=%s, resume_review_id=%s,
                         error_detail=COALESCE(%s, error_detail), updated_at=now()
                     WHERE run_id=%s AND status = ANY(%s)
                     RETURNING {self._RUN_COLS}""",
-                (new_status, error_detail, run_id, list(expected)),
+                (new_status, review_id, error_detail, run_id, list(expected)),
             )
             row = cur.fetchone()
             return RunRecord(*row) if row else None
@@ -145,10 +161,10 @@ class PgRunsMixin:
                        SET status='failed',
                            error_detail=COALESCE(error_detail, %s),
                            updated_at=clock_timestamp()
-                       WHERE status='running' AND resume_review_id IS NULL
+                       WHERE status='running'
                          AND thread_id=%s
                          AND updated_at < clock_timestamp() - (%s * interval '1 second')
-                       RETURNING run_id""",
+                       RETURNING thread_id,trace_id""",
                     (error_detail, thread_id, threshold),
                 )
             else:
@@ -157,9 +173,12 @@ class PgRunsMixin:
                        SET status='failed',
                            error_detail=COALESCE(error_detail, %s),
                            updated_at=clock_timestamp()
-                       WHERE status='running' AND resume_review_id IS NULL
+                       WHERE status='running'
                          AND updated_at < clock_timestamp() - (%s * interval '1 second')
-                       RETURNING run_id""",
+                       RETURNING thread_id,trace_id""",
                     (error_detail, threshold),
                 )
-            return len(cur.fetchall())
+            stale = cur.fetchall()
+            for tid, trace in stale:
+                self._close_missing_tools(cur, tid, trace, "[interrupted] 执行进程已退出")
+            return len(stale)

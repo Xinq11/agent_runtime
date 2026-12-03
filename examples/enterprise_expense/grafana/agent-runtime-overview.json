@@ -19,7 +19,7 @@
           "type": "grafana-postgresql-datasource",
           "uid": "agent-pg"
         },
-        "query": "SELECT trace_id FROM agent_spans GROUP BY trace_id ORDER BY max(start_ms) DESC LIMIT 100",
+        "query": "SELECT trace_id FROM runtime_traces ORDER BY created_at DESC LIMIT 100",
         "refresh": 2,
         "sort": 0,
         "current": {},

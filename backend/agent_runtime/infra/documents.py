@@ -16,7 +16,7 @@ import io
 import os
 import posixpath
 import re
-from typing import List, Tuple
+from typing import List
 from urllib.parse import quote
 import zipfile
 
@@ -61,7 +61,8 @@ TEXT_EXTENSIONS = frozenset(
 )
 OFFICE_EXTENSIONS = frozenset({".pdf", ".docx", ".xlsx"})
 LEGACY_OFFICE_EXTENSIONS = frozenset({".doc", ".xls", ".ppt"})
-SUPPORTED_UPLOAD_EXTENSIONS = TEXT_EXTENSIONS | OFFICE_EXTENSIONS
+IMAGE_TYPES = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP"}
+SUPPORTED_UPLOAD_EXTENSIONS = TEXT_EXTENSIONS | OFFICE_EXTENSIONS | IMAGE_TYPES.keys()
 
 # Active browser-executable formats MUST always be served as `application/octet-stream`
 _FORCE_OCTET_STREAM_EXTS = frozenset({".html", ".htm", ".svg", ".xml", ".xhtml", ".js", ".mjs", ".jsx"})
@@ -83,7 +84,7 @@ _DOWNLOAD_CONTENT_TYPES = {
 }
 
 _FILENAME_SAFE_RE = re.compile(r"[^A-Za-z0-9_\u4e00-\u9fff.()（） -]+")
-_DTD_RE = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+
 
 
 class DocumentValidationError(ValueError):
@@ -180,14 +181,18 @@ def verify_safe_zip(raw: bytes, *, required_entry: str) -> None:
                                 "malicious_zip", "文件解压后体积超过安全上限（32 MiB），已拒绝处理"
                             )
                         if is_xml:
-                            # Scan rolling window across chunk boundaries for <!DOCTYPE / <!ENTITY
                             xml_scan_buf.extend(chunk)
-                            if _DTD_RE.search(xml_scan_buf):
-                                raise DocumentValidationError(
-                                    "malicious_xml", "检测到不安全的 XML DTD/实体声明，已拒绝解析"
-                                )
-                            if len(xml_scan_buf) > 32:
-                                del xml_scan_buf[:-32]
+                if is_xml:
+                    try:
+                        from defusedxml.ElementTree import iterparse
+                        from defusedxml.common import DefusedXmlException
+                    except ImportError as exc:
+                        raise DocumentValidationError("missing_dependency", "请安装 agent-runtime[docs]", status_code=501) from exc
+                    try:
+                        for _, node in iterparse(io.BytesIO(xml_scan_buf), forbid_dtd=True):
+                            node.clear()
+                    except DefusedXmlException as exc:
+                        raise DocumentValidationError("malicious_xml", "检测到不安全的 XML DTD/实体声明") from exc
             except DocumentValidationError:
                 raise
             except Exception as exc:
@@ -207,7 +212,7 @@ def _cap_extracted_text(text: str) -> str:
     )
 
 
-def _extract_pdf_text(raw: bytes) -> str:
+def extract_pdf_text(raw: bytes) -> str:
     if not raw.startswith(b"%PDF-"):
         raise DocumentValidationError("invalid_magic", "文件头部不是有效的 PDF 格式（%PDF-）")
     try:
@@ -227,9 +232,17 @@ def _extract_pdf_text(raw: bytes) -> str:
         limit_pages = min(total_pages, MAX_PDF_PAGES)
         parts: List[str] = []
         for idx in range(limit_pages):
-            page_text = (reader.pages[idx].extract_text() or "").strip()
-            if page_text:
-                parts.append(f"[Page {idx + 1}/{total_pages}]\n{page_text}")
+            page = reader.pages[idx]
+            # Content streams can paint paragraphs in a different order from the page.
+            try:
+                page_text = page.extract_text(
+                    extraction_mode="layout", layout_mode_space_vertically=False,
+                    layout_mode_strip_rotated=False,
+                )
+            except (ValueError, IndexError, ZeroDivisionError):
+                page_text = ""
+            page_text = (page_text or page.extract_text() or "").strip()
+            parts.append(f"[Page {idx + 1}/{total_pages}]\n" + (page_text or f'扫描件页面，请用 read(page={idx + 1}, mode="vision") 查看原页。'))
         if total_pages > MAX_PDF_PAGES:
             parts.append(f"[已截断：共 {total_pages} 页，仅提取前 {MAX_PDF_PAGES} 页]")
     except DocumentValidationError:
@@ -238,7 +251,7 @@ def _extract_pdf_text(raw: bytes) -> str:
         raise DocumentValidationError("corrupt_file", f"PDF 解析失败：{type(exc).__name__}") from exc
 
     if not parts:
-        return "[该 PDF 未提取到可选中文本，可能为纯图片扫描件，当前纯文本模型暂不支持直接 OCR。]"
+        return "[此 PDF 未提取到文字页。]"
     return _cap_extracted_text("\n\n".join(parts))
 
 
@@ -291,8 +304,6 @@ def _extract_docx_text(raw: bytes) -> str:
 def _extract_xlsx_text(raw: bytes) -> str:
     verify_safe_zip(raw, required_entry="xl/workbook.xml")
     try:
-        # Ensure defusedxml is active so openpyxl guards XML parsing against XXE
-        import defusedxml  # noqa: F401
         import openpyxl
     except ImportError as exc:
         raise DocumentValidationError(
@@ -370,16 +381,26 @@ def parse_uploaded_document(raw_filename: str, raw: bytes) -> ParsedDocument:
     if ext not in SUPPORTED_UPLOAD_EXTENSIONS:
         raise DocumentValidationError(
             "unsupported_format",
-            f"不支持的文件类型 {ext or '(无后缀)'}；支持文本/代码/表格类文件及 .pdf / .docx / .xlsx",
+            f"不支持的文件类型 {ext or '(无后缀)'}；支持 PNG/JPEG/WebP 图片、文本、代码、表格及 PDF/Word/Excel 文件",
         )
 
+    if ext in IMAGE_TYPES:
+        from PIL import Image
+        try:
+            with Image.open(io.BytesIO(raw)) as image:
+                if image.format != IMAGE_TYPES[ext] or image.width * image.height > 40_000_000:
+                    raise DocumentValidationError("invalid_image", "图片格式或尺寸无效")
+                image.verify()
+        except (OSError, Image.DecompressionBombError) as exc:
+            raise DocumentValidationError("invalid_image", "图片损坏或尺寸超限") from exc
+        return ParsedDocument(filename, ext, Image.MIME[IMAGE_TYPES[ext]], True, "[图片附件]")
     if ext == ".pdf":
         return ParsedDocument(
             filename=filename,
             ext=ext,
             content_type="application/pdf",
             is_binary=True,
-            extracted_text=_extract_pdf_text(raw),
+            extracted_text=extract_pdf_text(raw),
         )
     if ext == ".docx":
         return ParsedDocument(

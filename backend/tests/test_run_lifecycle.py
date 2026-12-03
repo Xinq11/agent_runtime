@@ -1,21 +1,16 @@
 """Request admission and task ownership across SDK, SSE and approval resume."""
 import asyncio
-import hashlib
-import json
 import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi import HTTPException
-from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 from agent_runtime import AgentRuntimeApp, ApprovalDecision, AuthScope, Message, RiskLevel, RunRecord, ToolCall, tool
-from agent_runtime import ExecutionContext, ReconcileResult
-from agent_runtime.framework.tools.gateway import ToolGateway, compute_op_key
 from agent_runtime.api.chat_stream import chat_sse
 from agent_runtime.api.schemas import ChatRequest
-from agent_runtime.framework.core.runs import RunAlreadyStarted, RunConflictError
+from agent_runtime.framework.core.runs import RunConflictError, RunStateError
 
 try:
     from tests._pg_harness import reset_test_db
@@ -49,66 +44,37 @@ class TestRunLifecycle(unittest.IsolatedAsyncioTestCase):
         app = AgentRuntimeApp(store=self.store, tools=[create_ticket], model=Model())
         req = SimpleNamespace(headers={"X-User-Id": "u_alice", "X-User-Roles": "employee"},
                               app=SimpleNamespace(state=SimpleNamespace(runtime=app, obs=app.obs)))
-        kwargs = dict(scope=self.scope, request_id="first")
-        # Race two first submissions, before either has a server-assigned thread ID.
-        owners = [asyncio.create_task(app.run_turn("file ticket", **kwargs)) for _ in range(2)]
+        kwargs = dict(scope=self.scope, thread_id="thread", request_id="first")
+        owner = asyncio.create_task(app.run_turn("file ticket", **kwargs))
         try:
             await asyncio.wait_for(started.wait(), 3)
-            done, _ = await asyncio.wait(owners, timeout=3, return_when=asyncio.FIRST_COMPLETED)
-            self.assertEqual(len(done), 1)
-            replay = done.pop().result()
-            self.assertEqual(replay["status"], "running")
-            self.assertTrue(replay["replayed"])
-            body = ChatRequest(message="file ticket", thread_id=replay["thread_id"], request_id="first")
-            response = await chat_sse(req, body)
-            self.assertEqual(json.loads(response.body), replay)
-            with self.assertRaises(HTTPException) as conflict:
-                await chat_sse(req, ChatRequest(message="different", thread_id=replay["thread_id"], request_id="first"))
-            self.assertEqual(conflict.exception.status_code, 409)
+            with self.assertRaises(RunConflictError):
+                await app.run_turn("file ticket", **kwargs)
+            for text in ("file ticket", "another ticket"):
+                with self.assertRaises(HTTPException) as conflict:
+                    await chat_sse(req, ChatRequest(message=text, thread_id="thread", request_id="first"))
+                self.assertEqual(conflict.exception.status_code, 409)
         finally:
             release.set()
-            results = await asyncio.gather(*owners)
-        self.assertEqual({result["run_id"] for result in results}, {replay["run_id"]})
-        finished = await app.run_turn("file ticket", **kwargs)
-        self.assertEqual(finished, {**replay, "status": "completed"})
-        history = self.store.list_messages(replay["thread_id"])
-        self.assertEqual([m.content for m in history if m.role == "user"], ["file ticket"])
+            result = await owner
+        self.assertEqual(result["status"], "completed")
         self.assertEqual(writes, ["demo"])
-        self.assertEqual(len(self.store.rows("SELECT run_id FROM agent_runs")), 1)
+        self.assertEqual([m.content for m in self.store.list_messages("thread") if m.role == "user"], ["file ticket"])
         await app.compactor.drain()
 
-    async def test_independent_connections_race_and_old_keys_fail_closed(self):
+    async def test_independent_connections_admit_one_active_run(self):
         self.store.create_thread(self.scope, "thread", "demo")
         barrier = threading.Barrier(4)
-        digest = hashlib.sha256(b"demo").hexdigest()
 
         def submit(i):
             rec = RunRecord(f"r{i}", "thread", self.scope.user_id, f"t{i}", "same")
             barrier.wait(timeout=4)
-            try:
-                created, _ = self.store.create_run(rec, request_hash=digest)
-                self.assertTrue(created)
-                return rec.run_id
-            except RunAlreadyStarted as replay:
-                return replay.run.run_id
+            created, _ = self.store.create_run(rec, scope=self.scope)
+            return created
 
-        ids = await asyncio.gather(*(asyncio.to_thread(submit, i) for i in range(4)))
-        self.assertEqual(len(set(ids)), 1)
-        old = self.store.get_run(ids[0])
-        self.store.record_turn_start(old.thread_id, old.trace_id, "demo")
-        # Mimic a pre-migration run. Retry can only be accepted with verifiable original input.
-        with self.store.transaction() as cur:
-            cur.execute("UPDATE agent_runs SET status='completed',request_hash=NULL WHERE run_id=%s",
-                        (old.run_id,))
-        app = AgentRuntimeApp(store=self.store)
-        args = dict(thread_id="thread", scope=self.scope, request_id="same")
-        self.assertEqual((await app.run_turn("demo", **args))["run_id"], old.run_id)
-        with self.assertRaises(RunConflictError):
-            await app.run_turn("different", **args)
-        with self.store.transaction() as cur:
-            cur.execute("UPDATE session_messages SET metadata='{}' WHERE thread_id='thread'")
-        with self.assertRaises(RunConflictError):
-            await app.run_turn("demo", **args)
+        results = await asyncio.gather(*(asyncio.to_thread(submit, i) for i in range(4)))
+        self.assertEqual(sum(results), 1)
+        self.assertEqual(len(self.store.rows("SELECT run_id FROM agent_runs")), 1)
 
     async def test_approval_resume_heartbeats_and_remote_abort_interrupts_wait(self):
         entered, heartbeat = asyncio.Event(), asyncio.Event()
@@ -130,7 +96,8 @@ class TestRunLifecycle(unittest.IsolatedAsyncioTestCase):
         args = dict(thread_id="thread", scope=self.scope, request_id="key")
         paused = await app.run_turn("dispatch", **args)
         run_id = paused["run_id"]
-        self.assertEqual((await app.run_turn("dispatch", **args))["status"], "paused")
+        with self.assertRaises(RunConflictError):
+            await app.run_turn("dispatch", **args)
         with self.assertRaises(RunConflictError):
             await app.run_turn("changed", **args)
         decision = ApprovalDecision(paused["__interrupt__"][0]["review_id"], True, self.scope.user_id)
@@ -154,53 +121,15 @@ class TestRunLifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "cancelled")
         self.assertNotIn(run_id, service._tasks)
         self.assertNotIn(run_id, service._heartbeats)
-        self.assertEqual((await app.run_turn("dispatch", **args))["status"], "cancelled")
+        with self.assertRaises(RunStateError):
+            await app.resume_approval(thread_id="thread", decision=decision, scope=self.scope)
 
-    async def test_crash_after_external_write_recovers_only_original_receipt(self):
-        writes, lookups = [], []
-
-        def reconcile(op_key, args, ctx):
-            lookups.append(op_key)
-            return ReconcileResult("done", "original receipt", receipt={"external_id": "A"})
-
-        @tool(risk_level=RiskLevel.WRITE, reconcile=reconcile)
-        def submit(title: str) -> str:
-            """Submit an external order."""
-            writes.append(title)
-            return "accepted"
-
-        app = AgentRuntimeApp(store=self.store, tools=[submit])
-        ctx = ExecutionContext(trace_id="trace", thread_id="thread", request_id="request", auth_scope=self.scope)
-        call = ToolCall("one", "submit", {"title": "A"})
-        key = compute_op_key(ctx, call)
-        with patch.object(self.store, "finish_tool_run", side_effect=ConnectionError):
-            with self.assertRaises(ConnectionError):
-                await app.gateway.execute_one(call, ctx)
-        gateway = ToolGateway(store=self.store, registry=app.registry)
-        self.assertEqual((await gateway.execute_one(call, ctx)).error_code, "running")
-        with self.store.transaction() as cur:
-            cur.execute("UPDATE tool_runs SET lease_until=now()-interval '1 second' WHERE op_key=%s", (key,))
-        bad = await gateway.reconcile_tool_run(key, tool_name="submit", args={"title": "B"}, ctx=ctx)
-        self.assertEqual(bad.error_code, "op_key_conflict")
-        other = ExecutionContext("tr", "other", AuthScope("other"), "request")
-        self.assertEqual((await gateway.reconcile_tool_run(
-            key, tool_name="submit", args=call.args, ctx=other)).error_code, "op_key_conflict")
-        result = await gateway.execute_one(call, ctx)
-        cached = await gateway.reconcile_tool_run(key, tool_name="submit", args=call.args, ctx=ctx)
-        self.assertEqual((result.content, cached.content), ("original receipt", "original receipt"))
-        self.assertEqual(cached.metadata["receipt"], {"external_id": "A"})
-        self.assertEqual((writes, lookups), (["A"], [key]))
-        self.assertEqual(self.store.rows("SELECT receipt FROM tool_runs WHERE op_key=%s", (key,))[0]["receipt"],
-                         {"external_id": "A"})
-
-    async def test_restart_recovers_accepted_approval_before_and_after_graph_commit(self):
+    async def test_restarted_workers_claim_single_ticket_before_writing(self):
         writes = []
-
         @tool(risk_level=RiskLevel.HIGH_RISK)
-        def submit() -> str:
-            """Submit after approval."""
-            writes.append("submitted")
-            return "receipt"
+        async def submit():
+            writes.append("recorded")
+            return "confirmed"
 
         class Model:
             async def generate(self, *, messages, **kwargs):
@@ -208,33 +137,33 @@ class TestRunLifecycle(unittest.IsolatedAsyncioTestCase):
                     return Message("assistant", "confirmed")
                 return Message("assistant", "", tool_calls=[ToolCall("one", "submit", {})])
 
-        def app(saver):
-            return AgentRuntimeApp(store=self.store, tools=[submit], model=Model(), checkpointer=saver)
+        def new_worker():
+            return AgentRuntimeApp(store=self.store, tools=[submit], model=Model())
+        paused = await new_worker().run_turn("submit", thread_id="thread", scope=self.scope)
+        ticket = paused["__interrupt__"][0]
+        decision = ApprovalDecision(ticket["review_id"], True, self.scope.user_id)
+        async def resume():
+            return await new_worker().resume_approval(thread_id="thread", decision=decision, scope=self.scope)
+        results = await asyncio.gather(resume(), resume(), return_exceptions=True)
+        self.assertEqual([r["status"] for r in results if isinstance(r, dict)], ["completed"])
+        self.assertEqual(sum(isinstance(r, RunStateError) for r in results), 1)
+        self.assertEqual(writes, ["recorded"])
 
-        for i, failure_at in enumerate(("before_graph", "before_receipt"), start=1):
-            async with AsyncPostgresSaver.from_conn_string(self.store.dsn) as saver:
-                await saver.setup()
-                origin = app(saver)
-                paused = await origin.run_turn("submit", thread_id=failure_at, scope=self.scope)
-                decision = ApprovalDecision(paused["__interrupt__"][0]["review_id"], True, self.scope.user_id)
-                if failure_at == "before_graph":
-                    self.store.begin_approval_resume(paused["run_id"], decision, checkpoint_pending=True)
-                    with self.store.transaction() as cur:
-                        cur.execute("UPDATE tool_approvals SET expires_at=now() WHERE review_id=%s",
-                                    (decision.review_id,))
-                else:
-                    with patch.object(self.store, "finish_approval_resume", side_effect=ConnectionError):
-                        with self.assertRaises(ConnectionError):
-                            await origin.resume_approval(thread_id=failure_at, decision=decision, scope=self.scope)
-                self.assertEqual(origin.run_service.reap_stale_runs(stale_after_sec=0), 0)
-            async with AsyncPostgresSaver.from_conn_string(self.store.dsn) as saver:
-                restarted = app(saver)
-                await restarted.recover_approval_resumes()
-                self.assertEqual(self.store.get_run(paused["run_id"]).status, "completed")
-                receipt = await restarted.resume_approval(thread_id=failure_at, decision=decision, scope=self.scope)
-                self.assertEqual(receipt["final_answer"], "confirmed")
-                self.assertEqual(len(writes), i)
-                self.assertEqual(self.store.pending_approval_resumes(), [])
+    async def test_abandoned_approval_claim_releases_session_without_replaying_side_effect(self):
+        @tool(risk_level=RiskLevel.HIGH_RISK)
+        async def submit():
+            self.fail("the interrupted business write must not be retried")
+        class Model:
+            async def generate(self, **kwargs):
+                return Message("assistant", "", tool_calls=[ToolCall("one", "submit", {})])
+        app = AgentRuntimeApp(store=self.store, tools=[submit], model=Model())
+        paused = await app.run_turn("submit", thread_id="thread", scope=self.scope)
+        decision = ApprovalDecision(paused["__interrupt__"][0]["review_id"], True, self.scope.user_id)
+        self.store.begin_approval_resume(paused["run_id"], decision)
+        self.assertEqual(app.run_service.reap_stale_runs(stale_after_sec=0), 1)
+        self.assertIsNone(self.store.get_active_run("thread"))
+        with self.assertRaises(RunStateError):
+            await app.resume_approval(thread_id="thread", decision=decision, scope=self.scope)
 
     async def test_blocked_admission_does_not_block_independent_run_or_abort(self):
         import time

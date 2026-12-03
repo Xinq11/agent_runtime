@@ -30,15 +30,6 @@ class CreateThreadRequest(BaseModel):
     title: str = "新对话"
 
 
-class ModelConfigUpdateRequest(BaseModel):
-    api_key: Optional[str] = None
-    base_url: Optional[str] = None
-    model: Optional[str] = None
-    mode: Optional[str] = Field(
-        default=None, description="模型提供方模式：deepseek | openai | qwen | compatible"
-    )
-
-
 class MessageFeedbackRequest(BaseModel):
     trace_id: str = Field(..., min_length=1, max_length=128, description="对应助手回复的 trace_id")
     rating: Literal["up", "down"] = Field(default="down", description="反馈类型：up=点赞，down=点踩")

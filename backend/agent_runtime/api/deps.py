@@ -15,6 +15,7 @@ from agent_runtime.framework.core.security import (
     enforce_check,
     resolve_identity_async,
 )
+from agent_runtime.framework.core.security.models import readable_workspace_paths
 
 
 def _get_resolver(req: Request):
@@ -49,3 +50,14 @@ async def require_access_async(
         raise HTTPException(exc.status_code, exc.reason) from exc
     except AccessControlError as exc:
         raise HTTPException(503, str(exc)) from exc
+
+
+async def visible_files(req, scope, thread_id, files):
+    """Filter public workspace rows using the same resource as a direct read."""
+    try:
+        paths = await readable_workspace_paths(
+            req.app.state.runtime.access_controller, scope, thread_id, (f["logical_path"] for f in files)
+        )
+    except AccessControlError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    return [f for f in files if f["logical_path"] in paths]

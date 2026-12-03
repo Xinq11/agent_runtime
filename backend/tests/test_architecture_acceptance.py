@@ -20,8 +20,6 @@ import unittest
 
 from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
-from langgraph.checkpoint.memory import InMemorySaver
-from prometheus_client import CollectorRegistry
 import psycopg
 from psycopg import conninfo, sql
 
@@ -46,20 +44,12 @@ from agent_runtime.api import approvals, chat_stream, state, system, threads
 from agent_runtime.api.main import create_app
 from agent_runtime.framework.core.config import uid
 from agent_runtime.framework.core.runs import RunStateError
-from agent_runtime.infra.oss.minio import MinioObjectStore
 from agent_runtime.infra.pg.postgres import DEFAULT_PG_DSN, PgOssStore
-from agent_runtime.infra.plg.hub import ObservabilityHub
-from tests._pg_harness import TEST_BUCKET, get_test_store, reset_test_db
+from agent_runtime.infra.observability import ObservabilityHub
+from tests._pg_harness import get_test_store, reset_test_db
 
 
-class _QuietObs(ObservabilityHub):
-    def __init__(self, store) -> None:
-        super().__init__(store)
-        self.prom = CollectorRegistry()
-        self.loki_events = []
 
-    async def trace_logs(self, trace_id):
-        return []
 
 
 def _http_client(runtime: AgentRuntimeApp) -> TestClient:
@@ -68,8 +58,9 @@ def _http_client(runtime: AgentRuntimeApp) -> TestClient:
     v1 = APIRouter()
     for sub in (system.router, threads.router, chat_stream.router, approvals.router, state.router):
         v1.include_router(sub)
-    for r in runtime.extension_routers():
-        v1.include_router(r)
+    for extension in runtime.extensions:
+        for r in extension.routers():
+            v1.include_router(r)
     app.include_router(v1, prefix="/api/v1")
     return TestClient(app)
 
@@ -103,9 +94,7 @@ class TestArchitectureAcceptance(unittest.TestCase):
                 cur.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(core_db)))
                 cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(core_db)))
 
-        oss = MinioObjectStore(bucket=TEST_BUCKET)
-        oss.ensure_bucket()
-        core_store = PgOssStore(core_dsn, oss=oss)
+        core_store = PgOssStore(core_dsn, oss=get_test_store().oss)
         core_store.open_pool(min_size=1, max_size=4)
         try:
             core_store.bootstrap()
@@ -173,8 +162,7 @@ class TestArchitectureAcceptance(unittest.TestCase):
                 app = AgentRuntimeApp(
                     model=ScriptedPureModel(),
                     store=core_store,
-                    obs=_QuietObs(core_store),
-                    checkpointer=InMemorySaver(),
+                    obs=ObservabilityHub(core_store),
                     extensions=[PureCustomerPlugin()],
                 )
                 app.bootstrap_extensions()
@@ -192,14 +180,11 @@ class TestArchitectureAcceptance(unittest.TestCase):
                 )
                 self.assertIn("transferred:ORD-1", done1["final_answer"])
                 self.assertEqual(writes, ["ORD-1"])
-                replay = await app.resume_approval(
-                    thread_id="th_core_1", decision=ApprovalDecision(rid1, True, "u_alice"), scope=alice
-                )
-                self.assertEqual(replay["final_answer"], done1["final_answer"])
-                with self.assertRaises(ValueError):
-                    await app.resume_approval(
-                        thread_id="th_core_1", decision=ApprovalDecision(rid1, False, "u_alice"), scope=alice
-                    )
+                for approved in (True, False):
+                    with self.assertRaises(RunStateError):
+                        await app.resume_approval(
+                            thread_id="th_core_1", decision=ApprovalDecision(rid1, approved, "u_alice"), scope=alice
+                        )
                 self.assertEqual(writes, ["ORD-1"])
 
                 # 2. HIGH_RISK pause -> reject -> skips execution
@@ -263,12 +248,11 @@ class TestArchitectureAcceptance(unittest.TestCase):
             ("noop", NoopAccessController()),
         ):
             reset_test_db()
-            obs = _QuietObs(store)
+            obs = ObservabilityHub(store)
             runtime = AgentRuntimeApp(
                 model=SpillThenApproveModel(),
                 store=store,
                 obs=obs,
-                checkpointer=InMemorySaver(),
                 tools=[big_dump, approve_action],
                 access_controller=ac,
             )
@@ -294,7 +278,7 @@ class TestArchitectureAcceptance(unittest.TestCase):
                 client.post("/api/v1/chat/abort", headers=bob_h, json={"run_id": run_id}).status_code, 404, mode_name
             )
             self.assertEqual(
-                client.post(f"/api/v1/approvals/{review_id}/resume", headers=bob_h, json={"thread_id": tid, "approved": True}).status_code,
+                client.post(f"/api/v1/approvals/{review_id}/resume/sse", headers=bob_h, json={"thread_id": tid, "approved": True}).status_code,
                 404,
                 mode_name,
             )
@@ -319,7 +303,7 @@ class TestArchitectureAcceptance(unittest.TestCase):
             self.assertNotIn("knowledge_chunks", st_a.json())
 
             ok_a = client.post(
-                f"/api/v1/approvals/{review_id}/resume",
+                f"/api/v1/approvals/{review_id}/resume/sse",
                 headers=alice_h,
                 json={"thread_id": tid, "approved": True},
             )

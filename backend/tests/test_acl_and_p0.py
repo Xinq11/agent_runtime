@@ -8,7 +8,6 @@ from unittest.mock import patch
 
 from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
-from prometheus_client import CollectorRegistry
 
 from agent_runtime import (
     AccessDecision,
@@ -27,27 +26,17 @@ from agent_runtime import (
 from agent_runtime.api import approvals, state, system, threads
 from agent_runtime.framework.core.config import ModelSettings, uid
 from agent_runtime.infra.llm.provider import ModelNotConfiguredError, OpenAICompatibleProvider
-from agent_runtime.infra.plg.hub import ObservabilityHub
+from agent_runtime.infra.observability import ObservabilityHub
 from tests._pg_harness import EchoTestModel, get_test_store, reset_test_db, validate_test_db_name
 
 
-class _TestTelemetry(ObservabilityHub):
-    def __init__(self, store) -> None:
-        super().__init__(store)
-        self.prom = CollectorRegistry()
-        self.loki_events = []
 
-    async def trace_logs(self, trace_id):
-        return []
 
 
 class BrokenAccessController:
     """Simulates a failing remote policy engine (OPA/IAM timeout) to verify fail-closed."""
 
     def check(self, scope, action, resource):
-        raise RuntimeError("policy_engine_timeout")
-
-    def policy_rev(self, scope) -> int:
         raise RuntimeError("policy_engine_timeout")
 
 
@@ -59,8 +48,9 @@ def _make_http_app(runtime: AgentRuntimeApp, *, resolver=None) -> FastAPI:
     v1 = APIRouter()
     for sub in (system.router, threads.router, approvals.router, state.router):
         v1.include_router(sub)
-    for ext_router in runtime.extension_routers():
-        v1.include_router(ext_router)
+    for extension in runtime.extensions:
+        for ext_router in extension.routers():
+            v1.include_router(ext_router)
     app.include_router(v1, prefix="/api/v1")
     return app
 
@@ -106,60 +96,17 @@ class TestPluggableAclAndP0Fixes(unittest.TestCase):
 
     def test_p0_http_model_config_and_state_gating(self):
         store = get_test_store()
-        obs = _TestTelemetry(store)
+        obs = ObservabilityHub(store)
         model = EchoTestModel()
         model.config = ModelSettings(api_key="sk-test", mode="deepseek", model="deepseek-chat")
 
-        # 1. Default SDK mode: zero role barrier on `/config/model` AND hot-updates ContextBudget
-        default_runtime = AgentRuntimeApp(model=model, store=store, obs=obs)
-        self.assertEqual(default_runtime.budget.max_window_tokens, 65536)
-        default_client = TestClient(_make_http_app(default_runtime))
-        r_qwen = default_client.post(
-            "/api/v1/config/model",
-            json={"mode": "qwen", "model": "qwen-max", "api_key": "sk-qwen"},
-        )
-        self.assertEqual(r_qwen.status_code, 200, r_qwen.text)
-        self.assertEqual(default_runtime.budget.max_window_tokens, 32768)
-        self.assertEqual(default_runtime.compactor.budget.max_window_tokens, 32768)
-
-        r_gpt = default_client.post(
-            "/api/v1/config/model",
-            json={"mode": "openai", "model": "gpt-4o", "api_key": "sk-openai"},
-        )
-        self.assertEqual(r_gpt.status_code, 200, r_gpt.text)
-        self.assertEqual(default_runtime.budget.max_window_tokens, 128000)
-
-        self.assertEqual(
-            default_client.post("/api/v1/config/model", json={"mode": "mock"}).status_code,
-            422,
-        )
-
-        # 2. Customer-supplied custom `AccessController` can still gate `system:update_model`
-        class CustomerModelGateController(NoopAccessController):
-            def check(self, scope, action, resource):
-                if action == "system:update_model" and "ops_admin" not in scope.roles:
-                    return AccessDecision(False, "customer_ops_required", code="forbidden")
-                return super().check(scope, action, resource)
-
-        gated_runtime = AgentRuntimeApp(
-            model=model, store=store, obs=obs, access_controller=CustomerModelGateController()
-        )
-        client = TestClient(_make_http_app(gated_runtime))
-        emp_headers = {"X-User-Id": "u_emp", "X-User-Roles": "employee"}
-        ops_headers = {"X-User-Id": "u_ops", "X-User-Roles": "ops_admin"}
-        self.assertEqual(
-            client.post("/api/v1/config/model", headers=emp_headers, json={"mode": "deepseek"}).status_code,
-            403,
-        )
-        self.assertEqual(
-            client.post(
-                "/api/v1/config/model",
-                headers=ops_headers,
-                json={"mode": "deepseek", "model": "deepseek-chat", "api_key": "sk-ds"},
-            ).status_code,
-            200,
-        )
-
+        runtime = AgentRuntimeApp(model=model, store=store, obs=obs)
+        client = TestClient(_make_http_app(runtime))
+        emp_headers = {"X-User-Id": "u_emp"}
+        public = client.get("/api/v1/meta").json()["model_config"]
+        self.assertTrue(public["has_api_key"])
+        self.assertNotIn("api_key", public)
+        self.assertEqual(client.post("/api/v1/config/model", json={}).status_code, 404)
         r_state = client.get("/api/v1/state", headers=emp_headers)
         self.assertEqual(r_state.status_code, 200)
         self.assertNotIn("knowledge_chunks", r_state.json())
@@ -240,7 +187,7 @@ class TestPluggableAclAndP0Fixes(unittest.TestCase):
             "X-User-Roles": "employee,manager",
         }
         r_self = client.post(
-            f"/api/v1/approvals/{review_id}/resume",
+            f"/api/v1/approvals/{review_id}/resume/sse",
             headers=alice_hdr,
             json={"approved": True, "thread_id": "th_pay", "approver_id": "spoofed_ceo"},
         )
@@ -253,18 +200,18 @@ class TestPluggableAclAndP0Fixes(unittest.TestCase):
             "X-User-Roles": "manager",
         }
         r_ok = client.post(
-            f"/api/v1/approvals/{review_id}/resume",
+            f"/api/v1/approvals/{review_id}/resume/sse",
             headers=boss_hdr,
             json={"approved": True, "thread_id": "th_pay", "approver_id": "spoofed_ceo"},
         )
         self.assertEqual(r_ok.status_code, 200)
-        self.assertEqual(r_ok.json()["status"], "completed")
+        self.assertIn("event: done", r_ok.text)
         self.assertEqual(writes, [(900, "u_alice")])
         ticket = store.get_approval_ticket(review_id)
         self.assertIsNotNone(ticket)
         self.assertEqual(ticket.approver_id, "u_boss")
 
-    def test_phase1_policy_rev_invalidation_and_fail_closed_controller(self):
+    def test_resume_rechecks_tool_permission_and_fails_closed(self):
         async def _run():
             store = get_test_store()
             obs = ObservabilityHub(store)
@@ -285,11 +232,15 @@ class TestPluggableAclAndP0Fixes(unittest.TestCase):
                         return Message("assistant", "", [ToolCall("tc_w", "wire_transfer", {"amount": 500})])
                     return Message("assistant", "done")
 
-            class VersionedController(NoopAccessController):
-                def bump(self) -> None:
-                    self._policy_rev += 1
+            class RevocableController(NoopAccessController):
+                revoked = False
 
-            ac = VersionedController()
+                def check(self, scope, action, resource):
+                    if self.revoked and action == "tool:invoke":
+                        return AccessDecision(False, "revoked")
+                    return super().check(scope, action, resource)
+
+            ac = RevocableController()
             app = AgentRuntimeApp(
                 model=WireModel(), store=store, obs=obs, tools=[wire_transfer], access_controller=ac
             )
@@ -297,7 +248,7 @@ class TestPluggableAclAndP0Fixes(unittest.TestCase):
             paused = await app.run_turn("转账", thread_id="th_rev", scope=scope)
             review_id = paused["__interrupt__"][0]["review_id"]
 
-            ac.bump()
+            ac.revoked = True
             res = await app.resume_approval(
                 thread_id="th_rev",
                 decision=ApprovalDecision(review_id=review_id, approved=True, approver_id="u_alice"),
@@ -453,7 +404,7 @@ class TestPluggableAclAndP0Fixes(unittest.TestCase):
 
     def test_message_feedback_persistence_upsert_isolation_and_delete(self):
         store = get_test_store()
-        obs = _TestTelemetry(store)
+        obs = ObservabilityHub(store)
         runtime = AgentRuntimeApp(model=EchoTestModel(), store=store, obs=obs)
         alice_scope = AuthScope("u_alice", ("employee",))
         ctx = ExecutionContext(
@@ -521,6 +472,48 @@ class TestPluggableAclAndP0Fixes(unittest.TestCase):
         self.assertTrue(r_del.json()["deleted"])
         self.assertEqual(len(client.get("/api/v1/threads/th_fb_1/feedback", headers=alice_h).json()["feedback"]), 0)
 
+    def test_workspace_policy_uses_stored_path_across_http_and_tools(self):
+        from agent_runtime.infra.documents import parse_uploaded_document
+
+        class FilePolicy(NoopAccessController):
+            def check(self, scope, action, resource):
+                if action.startswith("artifact:") and resource.id == "uploads/private.txt":
+                    return AccessDecision(False, "private file")
+                return super().check(scope, action, resource)
+
+        store = get_test_store()
+        runtime = AgentRuntimeApp(store=store, access_controller=FilePolicy())
+        headers = {"X-User-Id": "alice"}
+        tid = "files_by_path"
+        scope = AuthScope("alice")
+        store.create_thread(scope, tid, tid)
+        store.write_workspace_file(tid, "uploads/private.txt", "private", actor_id="alice")
+        endpoint = f"/api/v1/threads/{tid}/files"
+        with TestClient(_make_http_app(runtime), headers=headers) as client:
+            self.assertEqual(client.post(endpoint, files={"file": ("public.txt", b"public")}).status_code, 200)
+            runtime.document_parser = lambda name, raw: parse_uploaded_document("private.txt", raw)
+            self.assertEqual(client.post(endpoint, files={"file": ("renamed.txt", b"new")}).status_code, 403)
+            listed = client.get(endpoint).json()["files"]
+            snapshot = client.get("/api/v1/state", params={"thread_id": tid}).json()
+            for files in (listed, snapshot["workspace_files"]):
+                self.assertEqual([f["logical_path"] for f in files], ["uploads/public.txt"])
+            path = {"path": "uploads/private.txt"}
+            self.assertEqual(client.get(endpoint + "/download", params=path).status_code, 403)
+            self.assertEqual(client.delete(endpoint, params=path).status_code, 403)
+
+        async def check_tools():
+            ctx = ExecutionContext(uid("tr"), tid, scope, uid("req"))
+            listing = await runtime.gateway.execute_one(ToolCall("list", "read", {"path": "."}), ctx)
+            self.assertIn("uploads/public.txt", listing.content)
+            self.assertNotIn("private.txt", listing.content)
+            result = await runtime.gateway.execute_one(
+                ToolCall("write", "write", {"path": "uploads/private.txt", "content": "new"}), ctx
+            )
+            self.assertEqual(result.error_code, "permission_denied")
+            self.assertEqual(store.read_workspace_file(tid, "uploads/private.txt")[0], "private")
+
+        asyncio.run(check_tools())
+
     def test_workspace_file_upload_parse_download_and_security(self):
         import io
         import zipfile
@@ -529,7 +522,7 @@ class TestPluggableAclAndP0Fixes(unittest.TestCase):
         from pypdf import PdfWriter
 
         store = get_test_store()
-        obs = _TestTelemetry(store)
+        obs = ObservabilityHub(store)
         runtime = AgentRuntimeApp(model=EchoTestModel(), store=store, obs=obs)
         client = TestClient(_make_http_app(runtime))
         alice_h = {"X-User-Id": "u_alice", "X-User-Roles": "employee"}

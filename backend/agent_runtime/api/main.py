@@ -8,14 +8,13 @@ Pure Harness SDK default:
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager
 import os
 import time
 from typing import Optional, Sequence
 
 from fastapi import APIRouter, FastAPI, Request
 import httpx
-from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 from agent_runtime import __version__ as SDK_VERSION
 from agent_runtime.api import approvals, chat_stream, state, system, threads
@@ -24,7 +23,7 @@ from agent_runtime.framework.core.protocols import AgentPlugin
 from agent_runtime.framework.core.security import load_access_controller, load_identity_resolver
 from agent_runtime.infra.llm.provider import OpenAICompatibleProvider
 from agent_runtime.infra.pg.postgres import PgOssStore
-from agent_runtime.infra.plg.telemetry import Telemetry
+from agent_runtime.infra.observability import ObservabilityHub
 
 DEFAULT_EXTENSIONS = ""
 
@@ -38,6 +37,7 @@ def _load_configured_extensions() -> list[AgentPlugin]:
 
 def create_app(
     *,
+    observability=None,
     extensions: Optional[Sequence[AgentPlugin]] = None,
 ) -> FastAPI:
     configured_extensions = list(extensions) if extensions is not None else _load_configured_extensions()
@@ -50,16 +50,15 @@ def create_app(
         try:
             await asyncio.to_thread(store.bootstrap)
 
-            async with httpx.AsyncClient(follow_redirects=False) as client, AsyncPostgresSaver.from_conn_string(dsn) as saver:
-                await saver.setup()
-                obs = Telemetry(store, client)
-                model = OpenAICompatibleProvider(client, obs)
+            async with httpx.AsyncClient(follow_redirects=False) as client, AsyncExitStack() as resources:
+                obs = (await resources.enter_async_context(observability(store, client))
+                       if observability else ObservabilityHub(store))
                 access_controller = load_access_controller()
+                model = OpenAICompatibleProvider(client, obs, store=store, access_controller=access_controller)
                 runtime = AgentRuntimeApp(
                     model=model,
                     store=store,
                     obs=obs,
-                    checkpointer=saver,
                     extensions=configured_extensions,
                     access_controller=access_controller,
                 )
@@ -78,22 +77,11 @@ def create_app(
                     mode=model.config.effective,
                     extensions=[e.name for e in configured_extensions],
                 )
-                worker = asyncio.create_task(obs.push()) if obs.loki_url else None
-                recovery = asyncio.create_task(runtime.recover_approval_resumes())
                 try:
                     yield
                 finally:
-                    recovery.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await recovery
                     await runtime.run_service.shutdown()
                     await runtime.compactor.drain()
-                    if worker is not None:
-                        with suppress(asyncio.TimeoutError):
-                            await asyncio.wait_for(obs.queue.join(), 3)
-                        worker.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await worker
         finally:
             await asyncio.to_thread(store.close_pool)
 
@@ -136,7 +124,6 @@ def create_app(
             v1_router.include_router(ext_router)
 
     app.include_router(v1_router, prefix="/api/v1")
-    app.include_router(system.metrics_router)
     return app
 
 

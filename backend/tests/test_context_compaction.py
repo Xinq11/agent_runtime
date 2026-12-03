@@ -39,6 +39,25 @@ class TestContextCompaction(unittest.IsolatedAsyncioTestCase):
             recent=self.store.list_messages("thread", self.store.summary[1]), extras=extras,
         )
 
+    async def test_only_current_visuals_count_toward_the_model_window(self):
+        refs = [{"path": "uploads/page.png"}] * 2
+        self.store.messages = [
+            Message("user", "旧图", msg_id=1, metadata={"trace_id": "old", "visuals": refs}),
+            Message("user", "继续", msg_id=2, metadata={"trace_id": self.ctx.trace_id}),
+        ]
+        inputs, stats = await self.prepare()
+        self.assertFalse(stats["emergency"])
+        self.assertFalse(any(m.metadata.get("visuals") for m in inputs))
+        self.assertEqual(self.store.messages[0].metadata["visuals"], refs)
+        async def snapshot(trace):
+            return await self.compactor.budget_snapshot(
+                "thread", system_prompt="sys", wire_overhead=0, summary_text="", cursor=0,
+                active_trace_id=trace,
+            )
+        current = await snapshot(self.ctx.trace_id)
+        old = await snapshot("old")
+        self.assertEqual(old["active_tokens"] - current["active_tokens"], 2000)
+
     async def test_many_short_turns_below_soft_limit_do_not_compact(self):
         self.store.messages = [Message("user" if i % 2 else "assistant", "ok", msg_id=i)
                                for i in range(1, 41)]

@@ -64,6 +64,14 @@ class PgSessionsMixin:
         )
 
     def record_turn_start(self, thread_id: str, trace_id: str, user_text: str) -> None:
+        metadata = {"trace_id": trace_id}
+        # The chat client sends uploaded paths in a trailing attachment list.
+        _, separator, suffix = user_text.rpartition("[已上传工作区附件: ")
+        if separator and suffix.endswith("]"):
+            images = [path for path in suffix[:-1].split(", ") if path.startswith("uploads/")
+                      and path.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))]
+            if images:
+                metadata["visuals"] = [{"path": path} for path in dict.fromkeys(images)]
         with self.transaction() as cur:
             cur.execute("""UPDATE agent_threads SET title=%s
                            WHERE thread_id=%s AND title='新对话'""",
@@ -77,7 +85,7 @@ class PgSessionsMixin:
             cur.execute("INSERT INTO runtime_traces(trace_id,thread_id) VALUES (%s,%s)", (trace_id, thread_id))
             cur.execute(
                 "INSERT INTO session_messages(thread_id,role,content,metadata) VALUES (%s,'user',%s,%s::jsonb)",
-                (thread_id, user_text, json.dumps({"trace_id": trace_id})),
+                (thread_id, user_text, json.dumps(metadata)),
             )
 
     def save_turn_messages(
@@ -86,32 +94,37 @@ class PgSessionsMixin:
         trace_id: str,
         messages: List[Message],
         *,
-        step_key: Optional[str] = None,
+        step_key: str,
     ) -> None:
         if not messages:
             return
         with self.transaction() as cur:
-            if step_key is not None:
-                cur.execute(
-                    """SELECT 1 FROM session_messages
-                       WHERE thread_id=%s AND metadata->>'trace_id'=%s AND metadata->>'step_key'=%s
-                       LIMIT 1""",
-                    (thread_id, trace_id, step_key),
-                )
-            else:
-                cur.execute(
-                    """SELECT 1 FROM session_messages
-                       WHERE thread_id=%s AND metadata->>'trace_id'=%s
-                         AND metadata->>'step_key' IS NULL AND role='assistant'
-                       LIMIT 1""",
-                    (thread_id, trace_id),
-                )
+            cur.execute("SELECT status FROM agent_runs WHERE thread_id=%s AND trace_id=%s FOR UPDATE",
+                        (thread_id, trace_id))
+            run = cur.fetchone()
+            if run and run[0] != "running":
+                # An abort can commit before the worker flushes already finished siblings.
+                if run[0] == "cancelled":
+                    for m in messages:
+                        if m.role == "tool":
+                            cur.execute(
+                                """UPDATE session_messages SET content=%s, metadata=%s::jsonb
+                                   WHERE thread_id=%s AND role='tool' AND tool_call_id=%s
+                                     AND metadata->>'trace_id'=%s AND metadata->>'cancelled'='true'
+                                     AND metadata->>'step_key'=%s""",
+                                (m.content, json.dumps({**m.metadata, "trace_id": trace_id, "step_key": step_key}),
+                                 thread_id, m.tool_call_id, trace_id, step_key),
+                            )
+                return
+            cur.execute(
+                """SELECT 1 FROM session_messages
+                   WHERE thread_id=%s AND metadata->>'trace_id'=%s AND metadata->>'step_key'=%s LIMIT 1""",
+                (thread_id, trace_id, step_key),
+            )
             if cur.fetchone():
                 return
             for m in messages:
-                meta = {**m.metadata, "trace_id": trace_id}
-                if step_key is not None:
-                    meta["step_key"] = step_key
+                meta = {**m.metadata, "trace_id": trace_id, "step_key": step_key}
                 cur.execute(
                     """INSERT INTO session_messages(thread_id,role,content,tool_calls,tool_call_id,name,metadata)
                        VALUES (%s,%s,%s,%s::jsonb,%s,%s,%s::jsonb)""",
@@ -200,9 +213,6 @@ class PgSessionsMixin:
             if not cur.fetchone():
                 return False
 
-            cur.execute("SELECT run_id FROM agent_runs WHERE thread_id=%s", (thread_id,))
-            checkpoint_keys = [thread_id, *(r[0] for r in cur.fetchall() if r[0])]
-
             cur.execute("SELECT oss_key FROM tool_outputs WHERE thread_id=%s", (thread_id,))
             oss_keys.update(r[0] for r in cur.fetchall() if r[0])
 
@@ -216,13 +226,6 @@ class PgSessionsMixin:
                 "DELETE FROM agent_spans WHERE trace_id IN (SELECT trace_id FROM runtime_traces WHERE thread_id=%s)",
                 (thread_id,),
             )
-            cur.execute(
-                """DELETE FROM tool_runs r
-                   WHERE r.thread_id=%s
-                      OR EXISTS (SELECT 1 FROM tool_approvals a WHERE a.op_key=r.op_key AND a.thread_id=%s)
-                      OR EXISTS (SELECT 1 FROM tool_outputs o WHERE o.ref_id=r.result_ref AND o.thread_id=%s)""",
-                (thread_id, thread_id, thread_id),
-            )
             cur.execute("DELETE FROM tool_outputs WHERE thread_id=%s", (thread_id,))
             cur.execute("DELETE FROM tool_approvals WHERE thread_id=%s", (thread_id,))
             cur.execute("DELETE FROM agent_runs WHERE thread_id=%s", (thread_id,))
@@ -231,10 +234,6 @@ class PgSessionsMixin:
             cur.execute("DELETE FROM runtime_traces WHERE thread_id=%s", (thread_id,))
             cur.execute("DELETE FROM session_summaries WHERE thread_id=%s", (thread_id,))
             cur.execute("DELETE FROM session_messages WHERE thread_id=%s", (thread_id,))
-            for tbl in ("checkpoint_writes", "checkpoint_blobs", "checkpoints"):
-                cur.execute("SELECT to_regclass(%s)", (tbl,))
-                if cur.fetchone()[0]:
-                    cur.execute(f"DELETE FROM {tbl} WHERE thread_id = ANY(%s)", (checkpoint_keys,))
             cur.execute(
                 "DELETE FROM agent_threads WHERE thread_id=%s AND actor_id=%s",
                 (thread_id, scope.user_id),
@@ -272,8 +271,6 @@ class PgSessionsMixin:
                 "spans": [],
                 "summary": {"covered_up_to_msg_id": 0, "text": ""},
                 "approvals": [],
-                "tool_runs": [],
-                "tool_outputs": [],
                 "workspace_files": [],
             }
 
@@ -286,24 +283,15 @@ class PgSessionsMixin:
         summary, cursor = self.get_summary(resolved_tid)
         args = (scope.user_id, resolved_tid)
         approvals = self.rows(
-            """SELECT review_id,thread_id,actor_id,run_id,op_key,tool_name,args_hash,policy_rev,
+            """SELECT review_id,thread_id,actor_id,run_id,op_key,tool_name,args_hash,
                summary,EXTRACT(EPOCH FROM expires_at)::float8 AS expires_at,decision,approver_id,
                EXTRACT(EPOCH FROM consumed_at)::float8 AS consumed_at FROM tool_approvals
-               WHERE actor_id=%s AND thread_id=%s ORDER BY expires_at DESC LIMIT 50""",
-            args,
-        )
-        runs = self.rows(
-            """SELECT r.* FROM tool_runs r WHERE actor_id=%s
-               AND (r.thread_id=%s OR EXISTS (
-                   SELECT 1 FROM tool_approvals a WHERE a.op_key=r.op_key AND a.thread_id=%s
-               ))
-               ORDER BY lease_until DESC LIMIT 50""",
-            (scope.user_id, resolved_tid, resolved_tid),
-        )
-        outputs = self.rows(
-            """SELECT ref_id,resource_owner,tool_name,total_chars,oss_key,left(preview,200) AS preview
-               FROM tool_outputs WHERE resource_owner=%s AND thread_id=%s
-               AND expires_at>now() ORDER BY expires_at DESC LIMIT 50""",
+               WHERE actor_id=%s AND thread_id=%s
+                 AND (decision <> 'pending' OR EXISTS (
+                     SELECT 1 FROM agent_runs r WHERE r.run_id=tool_approvals.run_id
+                       AND r.status='paused' AND (r.resume_review_id IS NULL OR r.resume_review_id=tool_approvals.review_id)
+                 ))
+               ORDER BY (decision='pending') DESC, expires_at DESC LIMIT 50""",
             args,
         )
         workspace_files = [asdict(f) for f in self.list_workspace_files(resolved_tid)]
@@ -314,8 +302,6 @@ class PgSessionsMixin:
             "spans": [asdict(s) for s in self.list_spans(target)] if target else [],
             "summary": {"covered_up_to_msg_id": cursor, "text": summary},
             "approvals": approvals,
-            "tool_runs": runs,
-            "tool_outputs": outputs,
             "workspace_files": workspace_files,
         }
 

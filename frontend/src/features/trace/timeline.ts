@@ -1,11 +1,11 @@
 import { SpanRecord } from "../../shared/types/runtime";
 
-export interface GapSegment {
+interface GapSegment {
   startMs: number;
   endMs: number;
 }
 
-export interface WaterfallRow {
+interface WaterfallRow {
   sp: SpanRecord;
   depth: number;
   sharePct: number;
@@ -13,9 +13,8 @@ export interface WaterfallRow {
   isSubOfParent: boolean;
 }
 
-export interface WaterfallGapRow {
+interface WaterfallGapRow {
   durationMs: number;
-  sharePct: number;
   shareLabel: string;
   segments: GapSegment[];
 }
@@ -40,7 +39,7 @@ export function formatMs(ms: number): string {
 /**
  * Largest-remainder (Hamilton) allocation in tenths of a percent (sum === 1000 => 100.0%).
  */
-export function allocatePercentagesTenths(weights: number[]): number[] {
+function allocatePercentagesTenths(weights: number[]): number[] {
   const safe = weights.map((w) => (Number.isFinite(w) && w > 0 ? w : 0));
   const total = safe.reduce((acc, v) => acc + v, 0);
   if (total <= 0) return safe.map(() => 0);
@@ -60,7 +59,7 @@ export function allocatePercentagesTenths(weights: number[]): number[] {
   return floors;
 }
 
-export function computeTimelineGaps(
+function computeTimelineGaps(
   minStart: number,
   maxEnd: number,
   spans: SpanRecord[]
@@ -107,7 +106,6 @@ export function compactAttrSummary(attrs: Record<string, unknown>): string[] {
     pills.push(`calls:${attrs.tool_calls.join(",")}`);
   }
   if (attrs.truncated) pills.push("OSS truncated");
-  if (attrs.compacted) pills.push("compacted");
   if (typeof attrs.error_code === "string" && attrs.error_code) pills.push(`err:${attrs.error_code}`);
   return pills.slice(0, 3);
 }
@@ -191,7 +189,6 @@ export function buildWaterfallModel(spans: SpanRecord[]): WaterfallModel {
   const gapRow = includeGap
     ? {
         durationMs: gapMs,
-        sharePct: tenths[topStages.length] / 10,
         shareLabel: `${(tenths[topStages.length] / 10).toFixed(1)}%`,
         segments: gapSegments,
       }

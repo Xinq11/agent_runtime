@@ -102,7 +102,7 @@ ProgressCallback = Callable[[SSEEvent], Awaitable[None]]
 
 @dataclass
 class ExecutionContext:
-    """Per-request runtime context propagated across LangGraph nodes, tools, and sub-agents."""
+    """Per-request identity, cancellation, and middleware state."""
 
     trace_id: str
     thread_id: str
@@ -116,11 +116,12 @@ class ExecutionContext:
     depth: int = 0
     max_depth: int = 1
     parent_span_id: Optional[str] = None
-    policy_rev: int = 1
     on_event: Optional[ProgressCallback] = None
     is_cancelled: Optional[Callable[[], bool]] = None
     # Provider-reported input usage for the current model attempt, when available.
     prompt_tokens: Optional[int] = None
+    # Derived sub-agents and resumed phases get a fresh context with their own permissions.
+    prepared_input: Optional[Tuple[str, str, Tuple[str, ...]]] = field(default=None, init=False, repr=False, compare=False)
 
     def check_cancelled(self) -> bool:
         return bool(self.is_cancelled and self.is_cancelled())
@@ -152,7 +153,6 @@ class ExecutionContext:
             depth=self.depth + 1,
             max_depth=self.max_depth,
             parent_span_id=parent_span_id,
-            policy_rev=self.policy_rev,
             on_event=self.on_event,
             is_cancelled=self.is_cancelled,
         )

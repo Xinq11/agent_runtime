@@ -1,7 +1,5 @@
-export type ModelMode = "deepseek" | "openai" | "qwen" | "compatible";
-
 export interface ModelConfig {
-  mode: ModelMode;
+  mode: string;
   model: string;
   base_url: string;
   has_api_key: boolean;
@@ -12,8 +10,6 @@ export interface ThreadSummary {
   title: string;
   created_at?: string;
   message_count?: number;
-  covered_up_to_msg_id?: number;
-  summary_text?: string;
 }
 
 export interface ApprovalTicket {
@@ -24,7 +20,6 @@ export interface ApprovalTicket {
   op_key: string;
   tool_name: string;
   args_hash: string;
-  policy_rev: number;
   summary: Record<string, unknown>;
   expires_at: number;
   decision: "pending" | "approved" | "rejected";
@@ -73,13 +68,14 @@ export interface SpanRecord {
   attributes: Record<string, unknown>;
 }
 
-export interface QuickPromptSpec {
+interface QuickPromptSpec {
   title: string;
   hint: string;
   prompt: string;
 }
 
 export interface AppMeta {
+  model_config?: ModelConfig | null;
   app_name: string;
   subtitle: string;
   plugin_name: string;
@@ -103,7 +99,7 @@ export interface WorkspaceFileSummary {
   updated_by?: string;
 }
 
-export interface ContextBudgetSnapshot {
+interface ContextBudgetSnapshot {
   max_window_tokens: number;
   max_input_tokens: number;
   fixed_tokens: number;
@@ -126,6 +122,7 @@ export interface RuntimeStateSnapshot {
     text: string;
   };
   context_budget?: ContextBudgetSnapshot;
+  requested_run_id?: string | null;
   active_run?: {
     run_id: string;
     thread_id: string;
@@ -133,17 +130,6 @@ export interface RuntimeStateSnapshot {
     status: string;
   } | null;
   approvals: ApprovalTicket[];
-  tool_runs: Array<Record<string, unknown>>;
-  tool_outputs: Array<{
-    ref_id: string;
-    thread_id?: string;
-    resource_owner?: string;
-    tool_name: string;
-    total_chars: number;
-    oss_key?: string | null;
-    preview: string;
-    expires_at?: string;
-  }>;
   workspace_files?: WorkspaceFileSummary[];
-  loki_logs: Array<Record<string, unknown>>;
+  events: Array<Record<string, unknown>>;
 }

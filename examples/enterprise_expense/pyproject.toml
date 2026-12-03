@@ -5,8 +5,8 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agent-runtime-enterprise-expense"
 version = "1.0.0"
-requires-python = ">=3.9"
-dependencies = ["agent-runtime>=1,<2"]
+requires-python = ">=3.10"
+dependencies = ["agent-runtime[server]>=1,<2", "prometheus-client>=0.21,<1"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

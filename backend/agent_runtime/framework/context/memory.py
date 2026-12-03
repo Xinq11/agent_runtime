@@ -26,6 +26,8 @@ MODEL_CONTEXT_WINDOWS = {
     "gpt-4o-mini": 128000,
     "gpt-4.1": 128000,
     "gpt-4.1-mini": 128000,
+    "qwen3-vl-": 256000,
+    "qwen-vl-": 32768,
     "qwen-plus": 128000,
     "qwen-max": 32768,
     "qwen-turbo": 128000,
@@ -80,6 +82,7 @@ class ContextBudget:
 
 def _msg_tokens(msg: Message) -> int:
     cost = 4 + estimate_tokens(msg.content) + estimate_tokens(msg.tool_call_id or "")
+    cost += 1000 * len(msg.metadata.get("visuals", ()))
     for call in msg.tool_calls:
         cost += 8 + estimate_tokens(call.name + call.id + json.dumps(call.args, ensure_ascii=False))
     if msg.tool_calls:

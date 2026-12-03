@@ -1,19 +1,9 @@
-"""LangGraph (`StateGraph` + `InMemorySaver` + `PgOssStore`) node-replay & idempotency test suite.
-
-Verifies the node-replay invariants of LangGraph + `PgOssStore`:
-  1. `langgraph.types.interrupt()` + `Command(resume=...)` replays `tools_node` from the top
-     without double-executing preceding WRITE tools in the same batch (`op_key` idempotency in PG)
-     and without duplicating step-persisted messages in `session_messages`.
-  2. Aborting while paused on an interrupt prevents stale approval resume from executing the tool.
-"""
-
 from __future__ import annotations
 
 import asyncio
 from typing import Any, Dict, List
 import unittest
 
-from langgraph.checkpoint.memory import InMemorySaver
 
 from agent_runtime import (
     AgentRuntimeApp,
@@ -34,14 +24,12 @@ except ImportError:
     from _pg_harness import get_test_store, reset_test_db
 
 
-class TestRealLangGraphEngine(unittest.TestCase):
+class TestNativeAgentLoop(unittest.TestCase):
     def setUp(self):
         reset_test_db()
 
-    def test_real_langgraph_mixed_write_and_high_risk_replay_idempotency(self):
-        """In one batch `[write_tool, high_risk_tool]`, resuming `high_risk_tool` replays `tools_node`
-        under LangGraph — `write_tool` MUST hit PG `op_key` cache and NOT execute a second time!
-        """
+    def test_native_resume_preserves_completed_write(self):
+        """Resuming the paused batch executes only its pending high-risk tool."""
         write_side_effects: List[str] = []
         high_risk_side_effects: List[str] = []
 
@@ -78,7 +66,6 @@ class TestRealLangGraphEngine(unittest.TestCase):
             app = AgentRuntimeApp(
                 store=get_test_store(),
                 model=BatchReplayModel(),
-                checkpointer=InMemorySaver(),
                 tools=[log_draft, wire_transfer],
             )
 
@@ -107,7 +94,6 @@ class TestRealLangGraphEngine(unittest.TestCase):
             self.assertNotIn("__interrupt__", resumed)
             self.assertIn("转账已完成", resumed["final_answer"])
 
-            # CRITICAL: `log_draft` must STILL have executed only ONCE despite LangGraph node replay!
             self.assertEqual(write_side_effects, ["准备付款50000"])
             self.assertEqual(len(high_risk_side_effects), 1)
             self.assertTrue(high_risk_side_effects[0].endswith(ticket["op_key"]))
@@ -120,8 +106,8 @@ class TestRealLangGraphEngine(unittest.TestCase):
 
         asyncio.run(_run())
 
-    def test_real_langgraph_abort_while_paused_blocks_resume(self):
-        """LangGraph checkpoint + PG `RunService` abort prevents stale resume from executing tool."""
+    def test_native_abort_while_paused_blocks_resume(self):
+        """A cancelled run rejects a later approval without executing the tool."""
         executed: List[int] = []
 
         @tool(risk_level=RiskLevel.HIGH_RISK)
@@ -146,7 +132,6 @@ class TestRealLangGraphEngine(unittest.TestCase):
             app = AgentRuntimeApp(
                 store=get_test_store(),
                 model=SingleHighRiskModel(),
-                checkpointer=InMemorySaver(),
                 tools=[drop_table],
             )
             scope = AuthScope("u_alice", ("employee",))

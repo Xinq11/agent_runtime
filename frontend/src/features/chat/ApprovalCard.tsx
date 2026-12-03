@@ -6,6 +6,7 @@ interface ApprovalCardProps {
   itemId: string;
   ticket: ApprovalTicket;
   status?: ChatTurnItem["approvalStatus"];
+  onAbort?: () => void;
   onDecision: (itemId: string, ticket: ApprovalTicket, approved: boolean) => void;
 }
 
@@ -14,6 +15,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
   ticket,
   status,
   onDecision,
+  onAbort,
 }) => {
   return (
     <div
@@ -23,7 +25,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
       <div className="flex items-start justify-between gap-2">
         <div className="flex items-center gap-2 font-semibold text-[13.5px]">
           <ShieldAlert size={16} style={{ color: "var(--warn)" }} />
-          <span>高危写操作已触发 LangGraph interrupt()，等待人工审批</span>
+          <span>高危写操作等待审批</span>
         </div>
         <span
           className="font-mono text-[11px] px-2 py-0.5 rounded"
@@ -58,6 +60,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
           </span>
         ) : (
           <div className="flex items-center gap-2">
+            <button disabled={status === "submitting"} onClick={onAbort}>取消任务</button>
             <button
               disabled={status === "submitting"}
               onClick={() => onDecision(itemId, ticket, false)}

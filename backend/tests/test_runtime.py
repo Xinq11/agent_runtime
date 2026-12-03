@@ -25,7 +25,6 @@ from agent_runtime import (
 from agent_runtime.framework.context.memory import ContextBudget, assemble_before_model
 from agent_runtime.framework.core.config import uid
 from agent_runtime.framework.tools.gateway import compute_op_key
-from agent_runtime.infra.plg.hub import ObservabilityHub
 
 try:
     from tests._pg_harness import EchoTestModel, get_test_store, reset_test_db
@@ -113,7 +112,6 @@ class TestAgentRuntimeSDK(unittest.TestCase):
                 model=EchoTestModel(),
                 store=get_test_store(),
                 rag_provider=rag_provider,
-                rag_mode="both",
             )
             emp = AuthScope(user_id="u1", roles=("employee",))
             exec_user = AuthScope(user_id="u2", roles=("exec",))
@@ -121,7 +119,7 @@ class TestAgentRuntimeSDK(unittest.TestCase):
             # Auto-inject invokes provider on turn
             res = await app.run_turn("住宿标准是什么", thread_id="th_rag_1", scope=emp)
             self.assertTrue(res["final_answer"])
-            self.assertIn("住宿标准是什么", rag_provider.seen_queries)
+            self.assertEqual(rag_provider.seen_queries, [])
 
             # Customer ACL: employee gets [NO_HIT] for exec-only doc; exec gets grounded [1] citation
             ctx_emp = ExecutionContext(uid("tr"), "th_rag_1", emp, uid("req"))
@@ -214,6 +212,7 @@ class TestAgentRuntimeSDK(unittest.TestCase):
                 request_id="req_same_turn",
                 auth_scope=AuthScope("u_alice", ("employee",)),
             )
+            app.store.create_thread(ctx.auth_scope, ctx.thread_id, "工作区读写")
             c1 = ToolCall("tc_w1", "write", {"path": "reports/a.md", "content": "# Report A"})
             c2 = ToolCall("tc_w2", "write", {"path": "reports/b.md", "content": "# Report B"})
             self.assertNotEqual(compute_op_key(ctx, c1), compute_op_key(ctx, c2))

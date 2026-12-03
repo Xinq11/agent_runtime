@@ -15,6 +15,20 @@ from agent_runtime.framework.context.memory import (
 from agent_runtime.framework.core.contracts import Message, estimate_tokens
 
 
+def _request_messages(messages, trace_id):
+    """Keep durable attachment references, materializing only this request's visuals."""
+    result = []
+    for message in messages:
+        if message.metadata.get("visuals"):
+            source = message.metadata.get("trace_id", trace_id if message.msg_id is None else None)
+            if not trace_id or source != trace_id:
+                metadata = dict(message.metadata)
+                metadata.pop("visuals")
+                message = replace(message, metadata=metadata)
+        result.append(message)
+    return result
+
+
 def _split_history(messages: List[Message], tail_tokens: int) -> int:
     """Start the retained suffix on a user turn; always keep the newest turn."""
     cut = len(messages)
@@ -175,6 +189,7 @@ class SessionCompactor:
 
     async def _after_turn(self, ctx, fixed_tokens):
         summary, cursor, messages = await self.load(ctx.thread_id)
+        messages = _request_messages(messages, None)
         h = self.budget.history_budget(fixed_tokens)
         if estimate_tokens(summary) + sum(map(_msg_tokens, messages)) <= self.budget.compact_trigger_ratio * h:
             return
@@ -197,12 +212,6 @@ class SessionCompactor:
         elapsed = max(0.0, time.monotonic() - t0)
         outcome = "fallback" if used_fallback else "ok"
         if self.obs is not None:
-            dur = getattr(self.obs, "compaction_duration", None)
-            if dur is not None:
-                dur.labels(trigger).observe(elapsed)
-            cnt = getattr(self.obs, "compactions", None)
-            if cnt is not None:
-                cnt.labels(trigger, outcome).inc()
             log_fn = getattr(self.obs, "log_event", None)
             if log_fn is not None:
                 log_fn(
@@ -225,6 +234,7 @@ class SessionCompactor:
         wire_overhead: int,
         summary_text: str,
         cursor: int,
+        active_trace_id: Optional[str] = None,
     ) -> dict:
         """Compute live token-budget metrics using the same accounting as `prepare()`."""
         budget = self.budget
@@ -234,7 +244,7 @@ class SessionCompactor:
         summary_tokens = estimate_tokens(summary_text) if summary_text.strip() else 0
         read = getattr(self.store, "list_context_messages", self.store.list_messages)
         active_messages = await asyncio.to_thread(read, thread_id, cursor) if thread_id else []
-        active_tokens = sum(_msg_tokens(m) for m in active_messages)
+        active_tokens = sum(_msg_tokens(m) for m in _request_messages(active_messages, active_trace_id))
         history_used_tokens = summary_tokens + active_tokens
         return {
             "max_window_tokens": budget.max_window_tokens,
@@ -252,6 +262,7 @@ class SessionCompactor:
     async def prepare(self, ctx, *, system_prompt, wire_overhead, summary, cursor, recent, extras):
         """On overflow: reuse pending work, drop extras, fold old tool previews, then summarize."""
         budget = self.budget
+        recent = _request_messages(recent, ctx.trace_id)
         last_user_idx = next(
             (i for i in range(len(recent) - 1, -1, -1) if recent[i].role == "user"),
             len(recent),

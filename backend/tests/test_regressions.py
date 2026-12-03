@@ -29,7 +29,7 @@ from agent_runtime import (
 )
 from agent_runtime.framework.context.memory import ContextBudget, assemble_before_model
 from agent_runtime.framework.core.config import uid
-from agent_runtime.framework.core.sse import RunEventBroker, RunEventStream
+from agent_runtime.framework.core.sse import RunEventBroker
 from agent_runtime.infra.pg.postgres import PgOssStore
 
 try:
@@ -73,17 +73,15 @@ class TestProductionRegressions(unittest.TestCase):
         async def _run():
             broker = RunEventBroker()
             stream = broker.open("run_stall_1")
-            stalled_q: asyncio.Queue = asyncio.Queue(4)
-            stream._subscribers.add(stalled_q)
-
-            async def _burst():
-                for i in range(100):
-                    broker.publish(SSEEvent("token", {"text": f"chunk-{i}"}, run_id="run_stall_1"))
-
-            # Even with nobody reading `stalled_q`, publishing 100 events resolves immediately
-            await asyncio.wait_for(_burst(), timeout=2.0)
-            self.assertEqual(stream.seq, 100)
-            self.assertNotIn(stalled_q, stream._subscribers)
+            for i in range(stream.queue.maxsize + 20):
+                broker.publish(SSEEvent("token", {"text": str(i)}, run_id="run_stall_1"))
+            self.assertTrue(stream.closed)
+            async def drain():
+                return [event async for event in stream.subscribe()]
+            events = await asyncio.wait_for(drain(), timeout=2)
+            self.assertEqual(len(events), stream.queue.maxsize - 1)
+            self.assertTrue(all(event.run_id == "run_stall_1" for event in events))
+            broker.close("run_stall_1")
 
         asyncio.run(_run())
 
@@ -527,29 +525,7 @@ class TestProductionRegressions(unittest.TestCase):
 
         asyncio.run(_run())
 
-    def test_dsml_stream_guard_final_step_tool_choice_and_pagination_headers(self):
-        from agent_runtime.framework.core.workflow import graph_config
-        from agent_runtime.infra.llm.provider import DsmlStreamGuard, strip_dsml_markup
-
-        # 1. Streaming DSML guard handles split markers (full-width & ASCII) without breaking normal `<`
-        g1 = DsmlStreamGuard()
-        out_chunks = [
-            g1.feed("汇总结论：a < b 且正常输出。"),
-            g1.feed("\n<"),
-            g1.feed("｜DS"),
-            g1.feed("ML｜ calls> <｜DSML｜ invoke name=\"read_tool_output\">"),
-            g1.feed("</｜DSML｜ calls>"),
-            g1.flush(),
-        ]
-        self.assertTrue(g1.triggered)
-        self.assertEqual("".join(out_chunks).strip(), "汇总结论：a < b 且正常输出。")
-        self.assertEqual(strip_dsml_markup("ok <|DSML| invoke>bad"), "ok")
-
-        g2 = DsmlStreamGuard()
-        self.assertEqual(g2.feed("x <") + g2.flush(), "x <")
-        self.assertFalse(g2.triggered)
-
-        # 2. Final step keeps identical tool_specs + passes tool_choice="none" + appends notice on tool msg
+    def test_final_step_tool_choice_and_pagination_headers(self):
         seen_calls = []
 
         class FinalStepInspectModel:
@@ -567,11 +543,7 @@ class TestProductionRegressions(unittest.TestCase):
                         "",
                         [ToolCall("tc_big", "emit_big", {})],
                     )
-                # Even if model still leaks DSML on final step, workflow strips it cleanly
-                return Message(
-                    "assistant",
-                    '基于前文预览先汇报结论。\n<｜DSML｜ calls><｜DSML｜ invoke name="read_tool_output">',
-                )
+                return Message("assistant", "基于前文预览先汇报结论。")
 
         @tool(risk_level=RiskLevel.READ)
         async def emit_big() -> str:
@@ -586,10 +558,9 @@ class TestProductionRegressions(unittest.TestCase):
                 max_steps=2,
             )
             self.assertEqual(app.max_steps, 2)
-            self.assertGreaterEqual(graph_config("th_dsml", max_steps=15)["recursion_limit"], 64)
 
             scope = AuthScope("u_alice", ("employee",))
-            res = await app.run_turn("拉取大结果", thread_id="th_dsml", scope=scope)
+            res = await app.run_turn("拉取大结果", thread_id="th_final_step", scope=scope)
             self.assertEqual(len(seen_calls), 2)
             # Identical tool list kept across Step 1 and Step 2 (Prefix Cache intact)
             self.assertEqual(seen_calls[0]["tool_names"], seen_calls[1]["tool_names"])
@@ -602,13 +573,11 @@ class TestProductionRegressions(unittest.TestCase):
             # Truncation hint includes exact range and next offset
             self.assertIn("chars=0..", step2_last.content)
             self.assertIn("limit=4000", step2_last.content)
-            # Leaked DSML stripped from final answer
             self.assertEqual(res["final_answer"], "基于前文预览先汇报结论。")
-            self.assertNotIn("DSML", res["final_answer"])
 
             # 3. Verify read_tool_output pagination headers (4000 default, 8000 cap, has_more/next_offset/EOF)
-            ref_id = store.rows("SELECT ref_id FROM tool_outputs WHERE thread_id=%s", ("th_dsml",))[0]["ref_id"]
-            ctx = ExecutionContext(uid("tr"), "th_dsml", scope, uid("req"))
+            ref_id = store.rows("SELECT ref_id FROM tool_outputs WHERE thread_id=%s", ("th_final_step",))[0]["ref_id"]
+            ctx = ExecutionContext(uid("tr"), "th_final_step", scope, uid("req"))
             page1 = await app.gateway.execute_one(
                 ToolCall("tc_p1", "read_tool_output", {"ref_id": ref_id, "offset": 0, "limit": 4000}),
                 ctx,
@@ -636,7 +605,7 @@ class TestProductionRegressions(unittest.TestCase):
     def test_p0_p1_p2_approval_error_recovery_sse_subagent_workspace_and_cleanup(self):
         """Verify P0-2 (failed post-approval LLM unlocks thread), P0-3 (streaming approval SSE),
         P1 (read/get_skill bypass truncation + subagent workspace read + malformed JSON self-heal),
-        and P2 (WRITE tool_runs thread_id + expired output reaping).
+        and P2 (workspace cleanup and expired output reaping).
         """
         from agent_runtime import ApprovalDecision, SkillMeta, SubAgentProfile
         from agent_runtime.api.approvals import resume_approval_sse
@@ -772,9 +741,9 @@ class TestProductionRegressions(unittest.TestCase):
             )
             self.assertTrue(w_res.ok)
 
-            # P2 check: ordinary WRITE tool `write` recorded `thread_id` in `tool_runs` & shows in state snapshot
+            # A successful write is visible in the thread workspace snapshot.
             snap = store.get_thread_state_snapshot(scope, "th_ws_sub")
-            self.assertTrue(any(r["tool_name"] == "write" for r in snap["tool_runs"]))
+            self.assertTrue(any(f["logical_path"] == "docs/spec.md" for f in snap["workspace_files"]))
 
             # Direct `read` of 2000+ char file is NOT mutilated to 450 tokens nor spilled into `tool_outputs`
             r_doc = await app_p1.gateway.execute_one(
@@ -828,7 +797,7 @@ class TestProductionRegressions(unittest.TestCase):
                 self.assertEqual(healed["final_answer"], "参数已自动修正完成")
                 self.assertEqual(seen_models, ["gpt-4o", "gpt-4o"])
 
-            # --- 5. P2: Expired tool outputs reaped & `delete_thread` cleans ordinary WRITE `tool_runs` ---
+            # --- 5. P2: Expired tool outputs are reaped and thread deletion removes workspace rows ---
             store.record_turn_start("th_ws_sub", ctx_ws.trace_id, "seed trace")
             expired_blob = store.save_tool_output(ctx_ws, "big_tool", "DATA" * 500, "DATA", ttl_sec=1)
             with store.transaction() as cur:
@@ -844,17 +813,13 @@ class TestProductionRegressions(unittest.TestCase):
 
             self.assertTrue(store.delete_thread(scope, "th_ws_sub"))
             self.assertEqual(
-                store.rows("SELECT 1 FROM tool_runs WHERE thread_id='th_ws_sub'"), []
+                store.rows("SELECT 1 FROM workspace_files WHERE thread_id='th_ws_sub'"), []
             )
 
         asyncio.run(_run())
 
-    def test_same_batch_multi_high_risk_approvals_no_read_replay_and_optional_loki(self):
-        """Verify same-step `[read, high_risk_1, high_risk_2]` never replays `read` or shifts `interrupt()` IDs,
-        plus optional `LOKI_URL` safe no-op and Prometheus custom `error_code` cardinality capping.
-        """
-        from agent_runtime import ApprovalDecision, ToolResult
-        from agent_runtime.infra.plg.telemetry import Telemetry
+    def test_same_batch_multi_high_risk_approvals_preserve_completed_read(self):
+        from agent_runtime import ApprovalDecision
 
         async def _run():
             store = get_test_store()
@@ -871,10 +836,6 @@ class TestProductionRegressions(unittest.TestCase):
             async def batch_payout(vendor: str, amount: int) -> str:
                 payout_executions.append((vendor, amount))
                 return f"PAID:{vendor}:{amount}"
-
-            @tool(risk_level=RiskLevel.READ)
-            async def dynamic_code_fail() -> ToolResult:
-                return ToolResult("", "dynamic_code_fail", "boom", ok=False, error_code="ORDER_ERR_987654")
 
             class MultiHighRiskBatchModel:
                 async def generate(self, *, messages, tool_specs, ctx, **kwargs):
@@ -894,18 +855,10 @@ class TestProductionRegressions(unittest.TestCase):
                         "结果汇总：" + " | ".join(f"{m.tool_call_id}={m.content}" for m in tool_msgs),
                     )
 
-            obs = Telemetry(store, None, loki_url="")
-            # Telemetry with empty LOKI_URL must exit push() immediately and serve local trace_logs cleanly
-            await asyncio.wait_for(obs.push(), timeout=1.0)
-            obs.log_event("custom_test_event", "tr_local_only", "th_local")
-            local_logs = await obs.trace_logs("tr_local_only")
-            self.assertEqual(len(local_logs), 1)
-
             app = AgentRuntimeApp(
                 store=store,
                 model=MultiHighRiskBatchModel(),
-                obs=obs,
-                tools=[expensive_read, batch_payout, dynamic_code_fail],
+                tools=[expensive_read, batch_payout],
             )
 
             # 1. Initial turn runs `expensive_read` ONCE, then pauses on `tc_hr1`
@@ -965,20 +918,6 @@ class TestProductionRegressions(unittest.TestCase):
             self.assertEqual(payout_executions, [("供应商A", 1000), ("供应商B", 2000)])
             self.assertIn("tc_hr1=PAID:供应商A:1000", done_both["final_answer"])
             self.assertIn("tc_hr2=PAID:供应商B:2000", done_both["final_answer"])
-
-            # 5. Verify Prometheus tool status label caps arbitrary dynamic error codes to `custom_error`
-            ctx_m = ExecutionContext(uid("tr"), "th_batch_hr", scope, uid("req"))
-            r_dyn = await app.gateway.execute_one(ToolCall("tc_dyn", "dynamic_code_fail", {}), ctx_m)
-            self.assertFalse(r_dyn.ok)
-            sample_val = obs.prom.get_sample_value(
-                "agent_tool_calls_total", {"tool": "dynamic_code_fail", "status": "custom_error"}
-            )
-            self.assertEqual(sample_val, 1.0)
-            self.assertIsNone(
-                obs.prom.get_sample_value(
-                    "agent_tool_calls_total", {"tool": "dynamic_code_fail", "status": "ORDER_ERR_987654"}
-                )
-            )
 
         asyncio.run(_run())
 

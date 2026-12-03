@@ -6,7 +6,6 @@ import {
   MessageSquare,
   Moon,
   Plus,
-  Settings,
   Sun,
   Trash2,
   X,
@@ -40,7 +39,6 @@ interface SidebarProps {
   onNewThread: () => void;
   onDeleteThread: (id: string) => Promise<void>;
   modelConfig: ModelConfig;
-  onOpenSettings: () => void;
   dark: boolean;
   onToggleTheme: () => void;
 }
@@ -54,7 +52,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onNewThread,
   onDeleteThread,
   modelConfig,
-  onOpenSettings,
   dark,
   onToggleTheme,
 }) => {
@@ -268,11 +265,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       </div>
 
-      {/* Bottom: Model Settings */}
+      {/* Active server model */}
       <div className="p-3 border-t space-y-2" style={{ borderColor: "var(--border)" }}>
-        <button
-          onClick={onOpenSettings}
-          className="interactive-btn w-full flex items-center justify-between px-3 py-2 rounded-lg border text-left"
+        <div
+          className="w-full flex items-center justify-between px-3 py-2 rounded-lg border text-left"
           style={{
             background: "var(--surface)",
             borderColor: "var(--border)",
@@ -294,11 +290,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
               className="text-[11px] truncate mt-0.5"
               style={{ color: "var(--ink-muted)" }}
             >
-              {modelConfig.has_api_key ? `${modelConfig.mode} 已接入` : "点击配置模型 API Key"}
+              {modelConfig.has_api_key ? `${modelConfig.mode} 已接入` : "请在服务端配置 LLM_API_KEY"}
             </div>
           </div>
-          <Settings size={14} style={{ color: "var(--ink-muted)" }} />
-        </button>
+        </div>
       </div>
     </aside>
   );

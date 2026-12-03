@@ -8,6 +8,7 @@ interface ComposerProps {
   modelConfig: ModelConfig;
   onSend: (text: string) => void;
   onAbort?: () => void;
+  onRemoveFile: (path: string) => Promise<void>;
   onUploadFile?: (file: File) => Promise<WorkspaceFileSummary>;
 }
 
@@ -24,6 +25,7 @@ export const Composer: React.FC<ComposerProps> = ({
   onSend,
   onAbort,
   onUploadFile,
+  onRemoveFile,
 }) => {
   const [input, setInput] = useState("");
   const [attachments, setAttachments] = useState<WorkspaceFileSummary[]>([]);
@@ -106,9 +108,18 @@ export const Composer: React.FC<ComposerProps> = ({
                   <button
                     type="button"
                     aria-label={`移除附件 ${name}`}
-                    onClick={() =>
-                      setAttachments((prev) => prev.filter((x) => x.logical_path !== p))
-                    }
+                    disabled={loading || uploading}
+                    onClick={async () => {
+                      setUploading(true);
+                      try {
+                        await onRemoveFile(p);
+                        setAttachments((prev) => prev.filter((x) => x.logical_path !== p));
+                      } catch (err) {
+                        setUploadError(err instanceof Error ? err.message : "删除附件失败");
+                      } finally {
+                        setUploading(false);
+                      }
+                    }}
                     className="p-0.5 rounded hover:opacity-80"
                     style={{ color: "var(--ink-muted)" }}
                   >
@@ -159,7 +170,7 @@ export const Composer: React.FC<ComposerProps> = ({
           ref={fileInputRef}
           type="file"
           multiple
-          accept=".md,.markdown,.txt,.csv,.tsv,.json,.yaml,.yml,.log,.sql,.pdf,.docx,.xlsx"
+          accept=".png,.jpg,.jpeg,.webp,.md,.markdown,.txt,.csv,.tsv,.json,.yaml,.yml,.log,.sql,.pdf,.docx,.xlsx"
           onChange={handleFilesSelected}
           className="hidden"
         />
@@ -171,7 +182,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 type="button"
                 disabled={uploading || loading}
                 onClick={() => fileInputRef.current?.click()}
-                title="上传附件（支持文本/CSV/JSON/Markdown 与 PDF/Word/Excel，≤10MB）"
+                title="上传附件（支持 PNG/JPEG/WebP、文本、CSV、JSON、Markdown、PDF、Word 和 Excel，≤10MB）"
                 className="interactive-btn inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11.5px] shrink-0 disabled:opacity-40"
                 style={{
                   background: "var(--bg)",

@@ -1,4 +1,4 @@
-"""Shared PostgreSQL + MinIO test harness using an isolated `agent_runtime_test` DB.
+"""Shared PostgreSQL + local files test harness using an isolated `agent_runtime_test` DB.
 
 Core `bootstrap()` creates ONLY core execution tables; extension tables are truncated
 dynamically via `to_regclass` so tests work with or without RAG/Skills schemas installed.
@@ -7,14 +7,14 @@ dynamically via `to_regclass` so tests work with or without RAG/Skills schemas i
 from __future__ import annotations
 
 import os
-from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Optional
 
 import psycopg
 from psycopg import conninfo, sql
 
 from agent_runtime.framework.core.contracts import ExecutionContext, Message
-from agent_runtime.infra.oss.minio import MinioObjectStore
+from agent_runtime.infra.files import LocalFileStore
 from agent_runtime.infra.pg.postgres import DEFAULT_PG_DSN, PgOssStore
 
 
@@ -35,7 +35,7 @@ class EchoTestModel:
 
 
 TEST_DB_NAME = os.getenv("AGENT_TEST_DB", "agent_runtime_test")
-TEST_BUCKET = os.getenv("AGENT_TEST_BUCKET", "agent-artifacts-test")
+_TEST_FILES = TemporaryDirectory(prefix="agent-runtime-test-")
 _PROTECTED_DBS = frozenset({"agent_runtime", "postgres", "template0", "template1"})
 
 _ALL_KNOWN_TABLES = (
@@ -45,7 +45,6 @@ _ALL_KNOWN_TABLES = (
     "message_feedback",
     "tool_approvals",
     "tool_outputs",
-    "tool_runs",
     "agent_spans",
     "runtime_traces",
     "agent_runs",
@@ -71,7 +70,7 @@ _ORIGINAL_PG_DBNAME: Optional[str] = None
 
 
 def get_test_store() -> PgOssStore:
-    """Create/migrate isolated `agent_runtime_test` DB & bucket once, returning a pooled `PgOssStore`."""
+    """Create/migrate isolated `agent_runtime_test` DB and temporary file store once, returning a pooled `PgOssStore`."""
     global _SHARED_STORE, _ORIGINAL_PG_DBNAME
     if _SHARED_STORE is not None:
         return _SHARED_STORE
@@ -92,10 +91,9 @@ def get_test_store() -> PgOssStore:
                 cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(db_name)))
 
     os.environ["PG_DSN"] = test_dsn
-    os.environ.setdefault("GRAFANA_PG_PASSWORD", "traces_demo")
 
-    oss = MinioObjectStore(bucket=TEST_BUCKET)
-    oss.ensure_bucket()
+    os.environ["AGENT_DATA_DIR"] = _TEST_FILES.name
+    oss = LocalFileStore(_TEST_FILES.name)
 
     store = PgOssStore(test_dsn, oss=oss)
     store.open_pool(min_size=1, max_size=8)

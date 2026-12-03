@@ -5,16 +5,11 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agent-runtime"
 version = "1.0.0"
-description = "Internal plug-and-play general Agent Harness SDK (LangGraph 1.x + PG + MinIO OSS + PLG + HTTP/SSE v1)"
+description = "Agent runtime SDK with a native async loop, PostgreSQL, local files and HTTP/SSE"
 requires-python = ">=3.10"
 dependencies = [
     "psycopg[binary,pool]>=3.2,<4",
-    "langgraph>=1.0,<2",
-    "langgraph-checkpoint-postgres>=3,<4",
-    "langchain-core>=1,<2",
     "httpx>=0.27,<1",
-    "boto3>=1.35,<2",
-    "prometheus-client>=0.21,<1",
 ]
 
 [project.optional-dependencies]
@@ -24,6 +19,8 @@ server = [
     "python-multipart>=0.0.20,<1",
 ]
 docs = [
+    "Pillow>=10",
+    "pypdfium2>=4,<6",
     "pypdf>=4.3,<7",
     "python-docx>=1.1,<2",
     "openpyxl>=3.1,<4",

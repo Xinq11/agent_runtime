@@ -24,10 +24,8 @@ from agent_runtime.framework.core.contracts.runtime import (
     ApprovalDecision,
     ApprovalTicket,
     ModelNotConfiguredError,
-    ReconcileResult,
     RunRecord,
     SpanRecord,
-    ToolRunRecord,
     TruncatedToolRequest,
 )
 
@@ -40,7 +38,6 @@ __all__ = [
     "Message",
     "ModelNotConfiguredError",
     "ProgressCallback",
-    "ReconcileResult",
     "RiskLevel",
     "RunRecord",
     "SpanRecord",
@@ -48,7 +45,6 @@ __all__ = [
     "ToolCall",
     "ToolOutputBlob",
     "ToolResult",
-    "ToolRunRecord",
     "TruncatedToolRequest",
     "WorkspaceFileRecord",
     "canonical_hash",

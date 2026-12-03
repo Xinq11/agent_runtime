@@ -1,4 +1,4 @@
-"""Thin core `PgOssStore` facade composing PostgreSQL + MinIO OSS kernel repositories.
+"""Thin core `PgOssStore` facade composing PostgreSQL + local file kernel repositories.
 
 Zero RAG, Skills, or Ops coupling — extensions own their own schemas and repositories.
 """
@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 from typing import Optional
 
-from agent_runtime.infra.oss.minio import MinioObjectStore
+from agent_runtime.infra.files import LocalFileStore
 from agent_runtime.infra.pg.approvals import PgApprovalsMixin
 from agent_runtime.infra.pg.artifacts import PgArtifactsMixin
 from agent_runtime.infra.pg.base import PgBase
@@ -25,11 +25,11 @@ class PgOssStore(
     PgApprovalsMixin,
     PgArtifactsMixin,
 ):
-    """Unified core PostgreSQL + MinIO OSS store facade."""
+    """Unified core PostgreSQL + local file store facade."""
 
-    def __init__(self, dsn: Optional[str] = None, oss: Optional[MinioObjectStore] = None):
+    def __init__(self, dsn: Optional[str] = None, oss: Optional[LocalFileStore] = None):
         super().__init__(dsn or os.getenv("PG_DSN", DEFAULT_PG_DSN))
-        self.oss = oss or MinioObjectStore()
+        self.oss = oss or LocalFileStore()
 
 
 __all__ = ["PgOssStore"]

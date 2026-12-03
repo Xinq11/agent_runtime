@@ -5,10 +5,8 @@ from __future__ import annotations
 from contextlib import contextmanager
 from importlib.resources import files
 import json
-import os
 from typing import Any, List, Optional
 
-from psycopg import sql
 from psycopg.rows import dict_row
 
 from agent_runtime.framework.core.contracts import SpanRecord
@@ -91,6 +89,7 @@ class PgBase:
     def bootstrap(self) -> None:
         sql_pkg = files("agent_runtime.infra.pg").joinpath("sql")
         with self.transaction() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext('agent_runtime.schema_migrations'))")
             cur.execute(
                 """CREATE TABLE IF NOT EXISTS schema_migrations (
                        version text PRIMARY KEY,
@@ -99,7 +98,7 @@ class PgBase:
             )
             cur.execute("SELECT version FROM schema_migrations")
             applied = {row[0] for row in cur.fetchall()}
-            for fname in ("001_init_pg_schema.sql",):
+            for fname in ("001_init_pg_schema.sql", "002_native_runs.sql", "003_remove_legacy_tool_runs.sql"):
                 if fname in applied:
                     continue
                 mig = sql_pkg.joinpath(fname)
@@ -110,17 +109,4 @@ class PgBase:
                     "INSERT INTO schema_migrations(version) VALUES (%s) ON CONFLICT DO NOTHING",
                     (fname,),
                 )
-            grafana_pw = os.getenv("GRAFANA_PG_PASSWORD", "").strip()
-            if grafana_pw:
-                cur.execute(
-                    """SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='grafana_reader')
-                              AND EXISTS(SELECT 1 FROM pg_roles WHERE rolname=current_user
-                                         AND (rolsuper OR rolcreaterole))"""
-                )
-                if cur.fetchone()[0]:
-                    cur.execute(
-                        sql.SQL("ALTER ROLE grafana_reader PASSWORD {}").format(
-                            sql.Literal(grafana_pw)
-                        )
-                    )
-        self.oss.head_bucket()
+        self.oss.check_available()

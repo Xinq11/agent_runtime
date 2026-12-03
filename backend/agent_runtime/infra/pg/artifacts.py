@@ -1,4 +1,4 @@
-"""PostgreSQL + OSS repository mixin for tool-output spills and versioned workspace files."""
+"""PostgreSQL and local-file repository mixin for tool-output spills and versioned workspace files."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ def _default_output_ttl_sec() -> int:
 
 
 class PgArtifactsMixin:
-    """OSS-backed tool outputs and atomic-versioned cloud workspace files."""
+    """Tool output files and versioned workspace attachments."""
 
     def save_tool_output(self, ctx, tool_name, full_text, preview, ttl_sec: Optional[int] = None) -> ToolOutputBlob:
         effective_ttl = _default_output_ttl_sec() if ttl_sec is None else max(1, int(ttl_sec))
@@ -27,23 +27,27 @@ class PgArtifactsMixin:
         obj = f"outputs/{ref}.txt"
         self.oss.put_text(obj, full_text)
         expires = time.time() + effective_ttl
-        with self.transaction() as cur:
-            cur.execute(
-                """INSERT INTO tool_outputs(ref_id,resource_owner,tool_name,
-                      preview,total_chars,expires_at,oss_key,thread_id)
-                   VALUES (%s,%s,%s,%s,%s,to_timestamp(%s),%s,
-                           (SELECT thread_id FROM runtime_traces WHERE trace_id=%s))""",
-                (
-                    ref,
-                    ctx.auth_scope.user_id,
-                    tool_name,
-                    preview,
-                    len(full_text),
-                    expires,
-                    obj,
-                    ctx.trace_id,
-                ),
-            )
+        try:
+            with self.transaction() as cur:
+                cur.execute(
+                    """INSERT INTO tool_outputs(ref_id,resource_owner,tool_name,
+                          preview,total_chars,expires_at,oss_key,thread_id)
+                       VALUES (%s,%s,%s,%s,%s,to_timestamp(%s),%s,
+                               (SELECT thread_id FROM runtime_traces WHERE trace_id=%s))""",
+                    (
+                        ref,
+                        ctx.auth_scope.user_id,
+                        tool_name,
+                        preview,
+                        len(full_text),
+                        expires,
+                        obj,
+                        ctx.trace_id,
+                    ),
+                )
+        except Exception:
+            self.oss.delete_object(obj)
+            raise
         return ToolOutputBlob(
             ref,
             ctx.auth_scope.user_id,
@@ -55,7 +59,7 @@ class PgArtifactsMixin:
         )
 
     def reap_expired_outputs(self, *, limit: int = 200) -> int:
-        """Delete expired `tool_outputs` rows and reclaim their MinIO objects."""
+        """Delete expired `tool_outputs` rows and reclaim their local files."""
         oss_keys: List[str] = []
         with self.transaction() as cur:
             cur.execute(
@@ -70,7 +74,6 @@ class PgArtifactsMixin:
                 return 0
             ref_ids = [r[0] for r in expired]
             oss_keys = [r[1] for r in expired if r[1]]
-            cur.execute("UPDATE tool_runs SET result_ref=NULL WHERE result_ref = ANY(%s)", (ref_ids,))
             cur.execute("DELETE FROM tool_outputs WHERE ref_id = ANY(%s)", (ref_ids,))
         oss = getattr(self, "oss", None)
         if oss is not None and hasattr(oss, "delete_object"):
@@ -141,7 +144,7 @@ class PgArtifactsMixin:
         content_type: str = "application/octet-stream",
         max_files_per_thread: int = 50,
     ) -> WorkspaceFileRecord:
-        # Pre-check per-thread file quota BEFORE uploading objects to MinIO to avoid orphans
+        # Check the per-thread quota before writing files to disk
         with self.transaction() as cur:
             cur.execute(
                 "SELECT 1 FROM workspace_files WHERE thread_id=%s AND logical_path=%s",
@@ -154,17 +157,17 @@ class PgArtifactsMixin:
 
         digest = hashlib.sha256(raw_bytes).hexdigest()
         oss_key = f"workspaces/{thread_id}/{uid('wf')}/{logical_path}"
-        self.oss.put_bytes(oss_key, raw_bytes, content_type=content_type)
-        if is_binary:
-            extracted_oss_key = f"{oss_key}.extracted.txt"
-            self.oss.put_text(extracted_oss_key, extracted_text, content_type="text/plain; charset=utf-8")
-        else:
-            extracted_oss_key = oss_key
+        extracted_oss_key = f"{oss_key}.extracted.txt" if is_binary else oss_key
+        if is_binary and content_type == "application/pdf":
+            extracted_oss_key = f"{oss_key}.layout.txt"
         extracted_chars = len(extracted_text)
-
         superseded_keys: set[str] = set()
         try:
+            self.oss.put_bytes(oss_key, raw_bytes)
+            if is_binary:
+                self.oss.put_text(extracted_oss_key, extracted_text)
             with self.transaction() as cur:
+                cur.execute("SELECT thread_id FROM agent_threads WHERE thread_id=%s FOR UPDATE", (thread_id,))
                 cur.execute(
                     "SELECT oss_key, extracted_oss_key FROM workspace_files WHERE thread_id=%s AND logical_path=%s FOR UPDATE",
                     (thread_id, logical_path),
@@ -236,7 +239,18 @@ class PgArtifactsMixin:
             return None, None, "file_not_found"
         rec = WorkspaceFileRecord(**rows[0])
         text_key = rec.extracted_oss_key or rec.oss_key
-        return self.oss.get_text(text_key), rec, None
+        content = self.oss.get_text(text_key)
+        if (rec.content_type == "application/pdf" and text_key.endswith(".extracted.txt")
+                and content.startswith("[Page 1/")):
+            from agent_runtime.infra.documents import extract_pdf_text
+
+            content = extract_pdf_text(self.oss.get_bytes(rec.oss_key))
+        return content, rec, None
+
+    def workspace_pdf_page_count(self, record: WorkspaceFileRecord) -> int:
+        from agent_runtime.infra.vision import pdf_page_count
+
+        return pdf_page_count(self.oss.get_bytes(record.oss_key))
 
     def read_workspace_bytes(
         self, thread_id: str, logical_path: str
@@ -260,3 +274,15 @@ class PgArtifactsMixin:
             (thread_id,),
         )
         return [WorkspaceFileRecord(**r) for r in rows]
+
+    def delete_workspace_file(self, thread_id: str, logical_path: str) -> None:
+        with self.transaction() as cur:
+            cur.execute(
+                "DELETE FROM workspace_files WHERE thread_id=%s AND logical_path=%s RETURNING oss_key, extracted_oss_key",
+                (thread_id, logical_path),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise LookupError("文件不存在")
+        for key in set(filter(None, row)):
+            self.oss.delete_object(key)

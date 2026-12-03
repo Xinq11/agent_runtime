@@ -49,21 +49,22 @@ class MiddlewareChain:
     ) -> Tuple[List[Message], List[str]]:
         """Transform latest user message in a shallow copy and collect budgeted `extra_context` blocks."""
         recent = list(messages)
-        latest_user_text = ""
-        last_user_idx = next(
-            (i for i in range(len(recent) - 1, -1, -1) if recent[i].role == "user"),
-            None,
-        )
-        if last_user_idx is not None:
-            raw_user = recent[last_user_idx].content or ""
-            transformed = await self.run_transform_user_input(raw_user, ctx)
-            if transformed != raw_user:
-                recent[last_user_idx] = replace(recent[last_user_idx], content=transformed)
-            latest_user_text = (recent[last_user_idx].content or "").strip()
-        extra_contexts = (
-            await self.run_extra_context(latest_user_text, ctx) if latest_user_text else []
-        )
-        return recent, extra_contexts
+        last_user_idx = next((i for i in reversed(range(len(recent))) if recent[i].role == "user"), None)
+        if last_user_idx is None:
+            return recent, []
+
+        original = recent[last_user_idx].content or ""
+        prepared = ctx.prepared_input
+        if prepared is None or prepared[0] != original:
+            transformed = await self.run_transform_user_input(original, ctx)
+            text = transformed.strip()
+            extras = await self.run_extra_context(text, ctx) if text else []
+            prepared = (original, transformed, tuple(extras))
+            ctx.prepared_input = prepared
+        _, transformed, extras = prepared
+        if transformed != original:
+            recent[last_user_idx] = replace(recent[last_user_idx], content=transformed)
+        return recent, list(extras)
 
     async def run_on_before_model(
         self, messages: Sequence[Message], ctx: ExecutionContext

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 import json
-import logging
 import os
 import time
 from typing import Any, Optional, Sequence
@@ -21,13 +20,10 @@ from agent_runtime.framework.core.contracts import (
     TruncatedToolRequest,
 )
 from agent_runtime.framework.core.model_step import (
-    DsmlStreamGuard,
-    strip_dsml_markup,
     wire_message,
     wire_spec,
 )
 
-log = logging.getLogger("agent-runtime.llm")
 
 _RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 _MAX_RETRY_AFTER_SEC = 10.0
@@ -41,12 +37,16 @@ class OpenAICompatibleProvider:
         client: Optional[httpx.AsyncClient],
         obs: Any,
         *,
+        store=None,
+        access_controller=None,
         settings: Optional[ModelSettings] = None,
         max_retries: Optional[int] = None,
         retry_base_delay_sec: float = 0.5,
         timeout_sec: Optional[float] = None,
     ) -> None:
-        self.config = settings or ModelSettings(os.getenv("DEEPSEEK_API_KEY", ""))
+        self.config = settings or ModelSettings(os.getenv("LLM_API_KEY", ""))
+        self.store = store
+        self.access_controller = access_controller
         self.client = client
         self.obs = obs
         self.max_retries = (
@@ -69,31 +69,9 @@ class OpenAICompatibleProvider:
         async with httpx.AsyncClient(follow_redirects=False) as temp_client:
             yield temp_client
 
-    def _observe_ttft(self, mode: str, elapsed_sec: float) -> None:
-        ttft = getattr(self.obs, "ttft", None)
-        if ttft is not None:
-            ttft.labels(mode).observe(elapsed_sec)
-
-    def _inc_tokens(self, kind: str, mode: str, count: int) -> None:
-        tokens = getattr(self.obs, "tokens", None)
-        if tokens is not None and count:
-            tokens.labels(kind, mode).inc(count)
-
-    def _observe_cache_ratio(self, mode: str, prompt_tokens: int, cache_read: int) -> None:
-        if prompt_tokens <= 0:
-            return
-        ratio = max(0.0, min(1.0, float(cache_read) / float(prompt_tokens)))
-        metric = getattr(self.obs, "prompt_cache_hit_ratio", None)
-        if metric is not None:
-            metric.labels(mode).observe(ratio)
-
-    def _record_retry(self, mode: str, reason: str, attempt: int, ctx: ExecutionContext) -> None:
-        metric = getattr(self.obs, "llm_retries", None)
-        if metric is not None:
-            metric.labels(mode, reason).inc()
-        log_fn = getattr(self.obs, "log_event", None)
-        if log_fn is not None:
-            log_fn("llm_retry", ctx.trace_id, ctx.thread_id, mode=mode, reason=reason, attempt=attempt)
+    def _log(self, event, ctx, **fields):
+        if self.obs is not None:
+            self.obs.log_event(event, ctx.trace_id, ctx.thread_id, **fields)
 
     def _retry_delay(self, attempt: int, response: Optional[httpx.Response] = None) -> float:
         if response is not None:
@@ -104,6 +82,49 @@ class OpenAICompatibleProvider:
                 except ValueError:
                     pass
         return min(_MAX_RETRY_AFTER_SEC, self.retry_base_delay_sec * (2 ** attempt))
+
+    async def _wire_messages(self, messages, ctx):
+        from agent_runtime.framework.core.security import ResourceRef, enforce_check
+        from agent_runtime.infra.vision import image_data_url
+
+        result = []
+        pending_images = []
+        for message in messages:
+            if message.role != "tool" and pending_images:
+                result.append({"role": "user", "content": pending_images})
+                pending_images = []
+            wire = wire_message(message)
+            result.append(wire)
+            if message.metadata.get("trace_id", ctx.trace_id) != ctx.trace_id:
+                continue
+            blocks = []
+            for ref in message.metadata.get("visuals", ()):
+                path = ref["path"]
+                if self.access_controller:
+                    await enforce_check(self.access_controller, ctx.auth_scope, "artifact:read",
+                                        ResourceRef("artifact", id=path, attrs={"thread_id": ctx.thread_id}))
+                raw, record, error = await asyncio.to_thread(self.store.read_workspace_bytes, ctx.thread_id, path)
+                if error:
+                    blocks.append({"type": "text", "text": f"[附件已不可用: {path}]"})
+                    continue
+                if ref.get("sha256") and ref["sha256"] != record.sha256:
+                    blocks.append({"type": "text", "text": f"[附件已更新，请重新读取 {path}]"})
+                    continue
+                try:
+                    url = await asyncio.to_thread(image_data_url, raw, page=ref.get("page"))
+                except (ValueError, OSError) as exc:
+                    blocks.append({"type": "text", "text": f"[附件读取失败: {path}，{exc}]"})
+                    continue
+                if "page" in ref:
+                    blocks.append({"type": "text", "text": f"{path} 第 {ref['page']} 页原图"})
+                blocks.append({"type": "image_url", "image_url": {"url": url}})
+            if blocks and message.role == "user":
+                wire["content"] = [{"type": "text", "text": message.content}, *blocks]
+            elif message.role == "tool":
+                pending_images.extend(blocks)
+        if pending_images:
+            result.append({"role": "user", "content": pending_images})
+        return result
 
     async def generate(
         self,
@@ -116,14 +137,14 @@ class OpenAICompatibleProvider:
         cfg = self.config
         if not cfg.api_key:
             raise ModelNotConfiguredError(
-                "未配置模型 API Key，请在 .env 设置 DEEPSEEK_API_KEY 或点击左下角设置填写密钥后再对话。"
+                "未配置模型 API Key，请在 .env 设置 LLM_API_KEY后再对话。"
             )
 
         mode = cfg.effective
         effective_model = ctx.model_name or cfg.model
         payload: dict = {
             "model": effective_model,
-            "messages": [wire_message(m) for m in messages],
+            "messages": await self._wire_messages(messages, ctx),
             "stream": True,
             "stream_options": {"include_usage": True},
         }
@@ -138,7 +159,6 @@ class OpenAICompatibleProvider:
                 raise asyncio.CancelledError("Run cancelled before LLM request")
             start = time.monotonic()
             content, reasoning, fragments = [], [], {}
-            dsml_guard = DsmlStreamGuard()
             first, emitted_any = True, False
             finish_reason = None
             try:
@@ -175,22 +195,17 @@ class OpenAICompatibleProvider:
                                     )
                                     or 0
                                 )
-                                for kind, count in (
-                                    ("in", prompt_tokens),
-                                    ("out", completion_tokens),
-                                    ("cache_read", cache_read),
-                                ):
-                                    self._inc_tokens(kind, mode, count)
-                                self._observe_cache_ratio(mode, prompt_tokens, cache_read)
+                                self._log("llm_usage", ctx, mode=mode, input_tokens=prompt_tokens,
+                                          output_tokens=completion_tokens, cache_tokens=cache_read)
                             for choice in packet.get("choices", []):
                                 delta = choice.get("delta") or {}
                                 if first and any(delta.get(k) for k in ("content", "reasoning_content", "tool_calls")):
-                                    self._observe_ttft(mode, time.monotonic() - start)
+                                    self._log("llm_first_token", ctx, mode=mode, elapsed_sec=time.monotonic() - start)
                                     first = False
                                 if delta.get("reasoning_content"):
                                     reasoning.append(delta["reasoning_content"])
                                 if delta.get("content"):
-                                    safe_piece = dsml_guard.feed(delta["content"])
+                                    safe_piece = delta["content"]
                                     if safe_piece:
                                         content.append(safe_piece)
                                         emitted_any = True
@@ -212,7 +227,7 @@ class OpenAICompatibleProvider:
                     and attempt < self.max_retries
                 ):
                     reason = f"http_{status_code}"
-                    self._record_retry(mode, reason, attempt + 1, ctx)
+                    self._log("llm_retry", ctx, mode=mode, reason=reason, attempt=attempt + 1)
                     delay = self._retry_delay(attempt, exc.response)
                     if delay > 0:
                         await asyncio.sleep(delay)
@@ -221,21 +236,12 @@ class OpenAICompatibleProvider:
             except (httpx.TimeoutException, httpx.NetworkError) as exc:
                 if not emitted_any and attempt < self.max_retries:
                     reason = "timeout" if isinstance(exc, httpx.TimeoutException) else "network"
-                    self._record_retry(mode, reason, attempt + 1, ctx)
+                    self._log("llm_retry", ctx, mode=mode, reason=reason, attempt=attempt + 1)
                     delay = self._retry_delay(attempt)
                     if delay > 0:
                         await asyncio.sleep(delay)
                     continue
                 raise
-
-            tail_piece = dsml_guard.flush()
-            if tail_piece:
-                content.append(tail_piece)
-                if ctx.depth == 0:
-                    await ctx.emit("token", {"text": tail_piece})
-
-            if dsml_guard.triggered:
-                log.warning("Intercepted leaked DSML markup in model stream for trace=%s", ctx.trace_id)
 
             if finish_reason == "length" and fragments and not content:
                 raise TruncatedToolRequest("incomplete model response: tool calls exceeded output limit")
@@ -249,7 +255,7 @@ class OpenAICompatibleProvider:
                 except json.JSONDecodeError as exc:
                     parsed_args = {"__invalid_json__": raw_args[:500], "__json_error__": exc.msg}
                 calls.append(ToolCall(c["id"], c["name"], parsed_args))
-            final_text = "".join(content).rstrip() if dsml_guard.triggered else "".join(content)
+            final_text = "".join(content)
             return Message(
                 "assistant",
                 final_text,

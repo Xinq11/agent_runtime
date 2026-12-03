@@ -9,9 +9,10 @@ from dataclasses import asdict
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response
 
-from agent_runtime.api.deps import caller_scope_async
+from agent_runtime.api.deps import caller_scope_async, require_access_async, visible_files
 from agent_runtime.api.schemas import CreateThreadRequest, MessageFeedbackRequest
-from agent_runtime.framework.core.config import uid
+from agent_runtime.framework.core.config import call_sync_or_async, uid
+from agent_runtime.framework.core.security.models import workspace_resource
 from agent_runtime.framework.core.runs import RunNotFoundError
 from agent_runtime.framework.tools.builtins import normalize_logical_path
 from agent_runtime.infra.documents import (
@@ -155,16 +156,18 @@ def _public_workspace_file(rec) -> dict:
 @router.get("/threads/{thread_id}/files", summary="列出当前会话工作区文件（含上传附件与生成报告）")
 async def list_thread_files(thread_id: str, req: Request):
     scope = await caller_scope_async(req)
+    await require_access_async(req, scope, "artifact:read", workspace_resource(thread_id, thread_id))
     store = req.app.state.runtime.store
     try:
         await asyncio.to_thread(store.own_thread, scope, thread_id)
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
     files = await asyncio.to_thread(store.list_workspace_files, thread_id)
-    return {"thread_id": thread_id, "files": [_public_workspace_file(f) for f in files]}
+    rows = await visible_files(req, scope, thread_id, [_public_workspace_file(f) for f in files])
+    return {"thread_id": thread_id, "files": rows}
 
 
-@router.post("/threads/{thread_id}/files", summary="上传附件到当前会话工作区（支持文本与 PDF/Word/Excel）")
+@router.post("/threads/{thread_id}/files", summary="上传附件到当前会话工作区（支持图片、文本与 PDF/Word/Excel）")
 async def upload_thread_file(thread_id: str, req: Request, file: UploadFile = File(...)):
     scope = await caller_scope_async(req)
     raw = await file.read(MAX_ATTACHMENT_BYTES + 1)
@@ -173,11 +176,18 @@ async def upload_thread_file(thread_id: str, req: Request, file: UploadFile = Fi
             413, f"文件超过大小上限（最大支持 {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MiB）"
         )
     try:
-        parsed = await asyncio.to_thread(parse_uploaded_document, file.filename or "attachment.txt", raw)
+        parser = req.app.state.runtime.document_parser or parse_uploaded_document
+        parsed = await call_sync_or_async(parser, file.filename or "attachment.txt", raw)
     except DocumentValidationError as exc:
         raise HTTPException(exc.status_code, exc.message) from exc
 
-    logical_path = normalize_logical_path(f"uploads/{parsed.filename}")
+    try:
+        logical_path = normalize_logical_path(f"uploads/{parsed.filename}")
+        if not logical_path.startswith("uploads/"):
+            raise ValueError("附件路径必须位于 uploads 目录中")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    await require_access_async(req, scope, "artifact:write", workspace_resource(thread_id, logical_path))
     runtime = req.app.state.runtime
     store = runtime.store
     try:
@@ -229,6 +239,7 @@ async def download_thread_file(thread_id: str, req: Request, path: str = Query(.
     if norm_path == ".":
         raise HTTPException(400, "不能下载目录根路径")
 
+    await require_access_async(req, scope, "artifact:read", workspace_resource(thread_id, norm_path))
     raw_bytes, rec, err = await asyncio.to_thread(store.read_workspace_bytes, thread_id, norm_path)
     if err or raw_bytes is None or rec is None:
         raise HTTPException(404, "文件不存在")
@@ -244,3 +255,19 @@ async def download_thread_file(thread_id: str, req: Request, path: str = Query(.
             "Cache-Control": "private, no-store",
         },
     )
+
+
+@router.delete("/threads/{thread_id}/files", summary="删除工作区文件")
+async def delete_thread_file(thread_id: str, req: Request, path: str = Query(..., min_length=1)):
+    scope = await caller_scope_async(req)
+    store = req.app.state.runtime.store
+    try:
+        await asyncio.to_thread(store.own_thread, scope, thread_id)
+        norm_path = normalize_logical_path(path)
+        await require_access_async(req, scope, "artifact:write", workspace_resource(thread_id, norm_path))
+        await asyncio.to_thread(store.delete_workspace_file, thread_id, norm_path)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return {"ok": True}

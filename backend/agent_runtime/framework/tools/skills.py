@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
 import json
-from typing import Any, Optional, Sequence, Tuple
+from typing import Any, Optional, Sequence
 
 from agent_runtime.framework.core.config import call_sync_or_async as _call_provider
 from agent_runtime.framework.core.contracts import ExecutionContext, RiskLevel, ToolResult
@@ -14,18 +13,7 @@ from agent_runtime.framework.tools.registry import ToolRegistry, ToolSpec
 
 
 def _serialize_skills(items: Sequence[SkillMeta]) -> str:
-    return json.dumps(
-        [
-            {
-                "slug": s.slug,
-                "description": s.description,
-                "tags": list(s.tags),
-                "resources": list(s.resources),
-            }
-            for s in items
-        ],
-        ensure_ascii=False,
-    )
+    return json.dumps([s.to_dict() for s in items], ensure_ascii=False)
 
 
 class SkillCatalogMiddleware(AgentMiddleware):
@@ -45,7 +33,6 @@ class SkillCatalogMiddleware(AgentMiddleware):
         self._access_controller = access_controller
         self._inline_limit = max(0, int(inline_limit))
         self._max_inline_chars = max(256, int(max_inline_chars))
-        self._turn_cache: "OrderedDict[Tuple[str, Any], Optional[str]]" = OrderedDict()
 
     async def extra_context(self, latest_user_text: str, ctx: ExecutionContext) -> Optional[str]:
         if self._inline_limit == 0:
@@ -59,15 +46,8 @@ class SkillCatalogMiddleware(AgentMiddleware):
         if not await can_list_tool(self._access_controller, ctx.auth_scope, "get_skill"):
             return None
 
-        cache_key = (ctx.trace_id, ctx.auth_scope)
-        if ctx.trace_id and cache_key in self._turn_cache:
-            self._turn_cache.move_to_end(cache_key)
-            return self._turn_cache[cache_key]
-
         items: Sequence[SkillMeta] = await _call_provider(self._provider.list_skills, ctx.auth_scope, "")
         if not items:
-            if ctx.trace_id:
-                self._turn_cache[cache_key] = None
             return None
 
         # Deterministic sort by slug (no timestamps or query-dependent text -> Prefix Cache friendly)
@@ -78,10 +58,6 @@ class SkillCatalogMiddleware(AgentMiddleware):
                 f"当前权限下共有 {len(ordered)} 个可用技能，涉及对应专业 SOP 或模板时，"
                 "请先调用 `list_skills` 检索，再按需调用 `get_skill(slug)` 读取正文。"
             )
-            if ctx.trace_id:
-                self._turn_cache[cache_key] = rendered
-                while len(self._turn_cache) > 64:
-                    self._turn_cache.popitem(last=False)
             return rendered
 
         lines = [
@@ -104,10 +80,6 @@ class SkillCatalogMiddleware(AgentMiddleware):
             used += len(entry) + 1
             shown += 1
         rendered = "\n".join(lines)
-        if ctx.trace_id:
-            self._turn_cache[cache_key] = rendered
-            while len(self._turn_cache) > 64:
-                self._turn_cache.popitem(last=False)
         return rendered
 
 
@@ -148,10 +120,15 @@ def register_skill_tools(
         if content is None:
             return ToolResult("", "get_skill", f"[skill_not_found] {slug}", ok=False, error_code="skill_not_found")
         body = str(content)
-        if len(body) > 16000:
-            body = body[:16000] + f"\n\n[已截断：技能正文共 {len(content)} 字符，仅展示前 16000 字符]"
-        header = f"[skill={slug}" + (f" resource={resource}]" if resource else "]")
-        return f"{header}\n{body}"
+        offset = args.get("offset", 0)
+        limit = args.get("limit", 4000)
+        if type(offset) is not int or offset < 0 or type(limit) is not int or limit < 1:
+            return ToolResult("", "get_skill", "[invalid_args] 无效的分页参数", ok=False, error_code="invalid_args")
+        end = min(len(body), offset + min(limit, 8000))
+        header = f"[skill={slug}" + (f" resource={resource}" if resource else "")
+        if end < len(body):
+            header += f" next_offset={end}"
+        return f"{header}]\n{body[offset:end]}"
 
     registry.register(
         ToolSpec(
@@ -179,6 +156,8 @@ def register_skill_tools(
                 "type": "object",
                 "properties": {
                     "slug": {"type": "string"},
+                    "offset": {"type": "integer", "minimum": 0},
+                    "limit": {"type": "integer", "minimum": 1},
                     "resource": {"type": "string", "default": ""},
                 },
                 "required": ["slug"],

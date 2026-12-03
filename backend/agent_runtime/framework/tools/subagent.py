@@ -1,10 +1,4 @@
-"""Agent as Tool: lightweight read-only Sub-Agent runner sharing core Harness primitives.
-
-Kept intentionally outside LangGraph's checkpointer so ephemeral read-only sub-agents
-never bloat checkpoint storage while reusing the exact same `filter_visible_tools`,
-`assemble_before_model`, `MiddlewareChain`, `run_bounded_model_step`, `tool_result_to_message`,
-and `ToolGateway` invariants as the main workflow.
-"""
+"""Register read-only sub-agents as tools running the shared model/tool loop."""
 
 from __future__ import annotations
 
@@ -18,6 +12,7 @@ from agent_runtime.framework.core.model_step import (
     filter_visible_tools,
     model_step_options,
     run_bounded_model_step,
+    run_model_tool_loop,
     tool_result_to_message,
 )
 
@@ -95,33 +90,24 @@ async def run_readonly_subagent(
         )
 
         private_msgs: List[Message] = [Message(role="user", content=goal)]
-        if mw is not None:
-            private_msgs, _ = await mw.prepare_turn_messages(private_msgs, sub_ctx)
-        goal_text = (private_msgs[0].content or "").strip()
         loop_counts: Dict[str, int] = {}
-        final_answer = ""
-        steps_used = 0
-        tool_retry_step = None
+        extra_contexts = []
+        if mw is not None:
+            private_msgs, extra_contexts = await mw.prepare_turn_messages(private_msgs, sub_ctx)
 
-        for step_idx in range(profile.max_steps):
-            steps_used = step_idx + 1
+        async def generate(step, retry, already_retried):
             visible_specs = await filter_visible_tools(
                 tool_gateway.registry,
                 sub_ctx,
                 access_controller=access_controller,
                 include_subagents=False,
             )
-            is_final_step = step_idx >= profile.max_steps - 1
+            is_final_step = step >= profile.max_steps
             options = model_step_options(
                 model_client,
                 visible_specs,
                 final_notice=_SUBAGENT_FINAL_NOTICE if is_final_step else "",
-                retry=tool_retry_step == step_idx,
-            )
-            extra_contexts = (
-                await mw.run_extra_context(goal_text, sub_ctx)
-                if (mw is not None and goal_text)
-                else []
+                retry=retry,
             )
             assembled, _ = assemble_before_model(
                 system_prompt=sys_prompt,
@@ -134,34 +120,26 @@ async def run_readonly_subagent(
             if mw is not None:
                 await mw.run_on_before_model(assembled, sub_ctx)
 
-            resp = await run_bounded_model_step(
+            return await run_bounded_model_step(
                 model=model_client,
                 messages=options.apply_notice(assembled),
                 options=options,
                 ctx=sub_ctx,
-                step=steps_used,
+                step=step,
                 max_steps=profile.max_steps,
-                already_retried=tool_retry_step is not None,
+                already_retried=already_retried,
                 mw=mw,
                 final_fallback=_SUBAGENT_FALLBACK,
             )
-            if resp is None:
-                tool_retry_step = steps_used
-                continue
 
+        async def dispatch(resp, step):
             private_msgs.append(resp)
-            if not resp.tool_calls or is_final_step:
-                final_answer = (resp.content or "").strip() or _SUBAGENT_FALLBACK
-                break
-
-            results = await tool_gateway.execute_batch(
-                resp.tool_calls,
-                sub_ctx,
-                loop_counts=loop_counts,
-            )
+            results = await tool_gateway.execute_batch(resp.tool_calls, sub_ctx, loop_counts=loop_counts)
             private_msgs.extend(tool_result_to_message(res) for res in results)
-        else:
-            final_answer = _SUBAGENT_FALLBACK
+            return []
+
+        final, _, steps_used = await run_model_tool_loop(sub_ctx, generate, dispatch)
+        final_answer = (final.content or "").strip() or _SUBAGENT_FALLBACK
 
         if sub_span is not None:
             sub_span.attributes.update({"steps": steps_used, "reply_chars": len(final_answer)})

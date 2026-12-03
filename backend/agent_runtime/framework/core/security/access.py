@@ -23,19 +23,12 @@ from agent_runtime.framework.core.security.models import (
 class NoopAccessController:
     """Default single-deployment controller: opens hooks, restricts approvals to thread owner."""
 
-    def __init__(self, *, policy_rev: int = 1) -> None:
-        self._policy_rev = policy_rev
-
     def check(self, scope: AuthScope, action: str, resource: ResourceRef) -> AccessDecision:
         if action == "approval:decide" and resource.owner_id and resource.owner_id != scope.user_id:
             return AccessDecision(
-                False, "approval_not_authorized", code="not_found", policy_rev=self._policy_rev
+                False, "approval_not_authorized", code="not_found"
             )
-        return AccessDecision(True, policy_rev=self._policy_rev)
-
-    def policy_rev(self, scope: AuthScope) -> int:
-        return self._policy_rev
-
+        return AccessDecision(True)
 
 def load_access_controller(spec: Optional[str] = None) -> AccessController:
     """Load an `AccessController` from env/config: `default` | `noop` | `module:Symbol`."""

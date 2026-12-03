@@ -51,12 +51,12 @@ class EnterpriseExpensePlugin(AgentPlugin):
                 ),
                 QuickPromptSpec(
                     title="按技能 SOP 分析并写入报告文件",
-                    hint="通过 list_skills/get_skill 读取业务 SOP，并用内置 write 工具沉淀报告到 OSS",
+                    hint="通过 list_skills/get_skill 读取业务 SOP，并用内置 write 工具将报告保存到工作区",
                     prompt="先查一下平台里有没有差旅分析相关的 Skill，按 SOP 查华东区 Q3 数据并把报告写到 reports/q3.md",
                 ),
                 QuickPromptSpec(
-                    title="大输出截断落 OSS + 分页续读",
-                    hint="超限原文自动落 MinIO OSS 返回 ref_id，按页续读防爆上下文",
+                    title="分页读取过长的工具结果",
+                    hint="过长结果保存在本地，可用返回的 ref_id 分页读取",
                     prompt="帮我拉取全量明细并预览前 300 字",
                 ),
             ),

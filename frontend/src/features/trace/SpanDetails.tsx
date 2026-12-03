@@ -48,7 +48,7 @@ export const SpanDetails: React.FC<SpanDetailsProps> = ({ activeSpan, shareLabel
         </div>
       )}
 
-      {state && (state.loki_logs.length > 0 || state.summary.covered_up_to_msg_id > 0) && (
+      {state && (state.events.length > 0 || state.summary.covered_up_to_msg_id > 0) && (
         <div
           className="rounded-xl border p-3 space-y-2 text-[11.5px]"
           style={{ background: "var(--surface)", borderColor: "var(--border)" }}
@@ -68,7 +68,7 @@ export const SpanDetails: React.FC<SpanDetailsProps> = ({ activeSpan, shareLabel
             </span>
           </div>
           <div className="space-y-1 font-mono text-[10.8px]">
-            {state.loki_logs.slice(-6).map((lg, i) => (
+            {state.events.slice(-6).map((lg, i) => (
               <div
                 key={i}
                 className="flex items-center justify-between gap-2 px-2 py-1 rounded"

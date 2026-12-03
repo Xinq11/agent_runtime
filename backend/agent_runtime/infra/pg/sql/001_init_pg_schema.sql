@@ -1,6 +1,4 @@
 -- Core Agent Runtime PostgreSQL baseline schema (ZERO pgvector / RAG / Skills / demo dependency).
--- LangGraph's checkpointer owns its own migrations (`AsyncPostgresSaver.setup()`).
-BEGIN;
 
 CREATE TABLE IF NOT EXISTS agent_threads (
     thread_id text PRIMARY KEY,
@@ -44,7 +42,7 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     actor_id text NOT NULL,
     trace_id text NOT NULL,
     request_id text NOT NULL,
-    request_hash text,
+    actor_scope jsonb,
     status text NOT NULL DEFAULT 'running'
         CHECK (status IN ('running', 'paused', 'completed', 'cancelled', 'failed')),
     resume_review_id text,
@@ -57,8 +55,6 @@ CREATE INDEX IF NOT EXISTS agent_runs_by_thread
     ON agent_runs (thread_id, created_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS agent_runs_active_per_thread
     ON agent_runs (thread_id) WHERE status IN ('running', 'paused');
-CREATE UNIQUE INDEX IF NOT EXISTS agent_runs_fingerprinted_request
-    ON agent_runs (thread_id, request_id) WHERE request_hash IS NOT NULL;
 CREATE INDEX IF NOT EXISTS agent_runs_pending_resume
     ON agent_runs (resume_review_id) WHERE status = 'running' AND resume_review_id IS NOT NULL;
 
@@ -70,13 +66,11 @@ CREATE TABLE IF NOT EXISTS tool_approvals (
     op_key text NOT NULL,
     tool_name text NOT NULL,
     args_hash text NOT NULL,
-    policy_rev integer NOT NULL,
     summary jsonb NOT NULL,
     expires_at timestamptz NOT NULL,
     decision text NOT NULL DEFAULT 'pending' CHECK (decision IN ('pending', 'approved', 'rejected')),
     approver_id text,
     consumed_at timestamptz,
-    resume_receipt jsonb,
     FOREIGN KEY (actor_id, thread_id)
         REFERENCES agent_threads (actor_id, thread_id) ON DELETE CASCADE,
     CHECK ((decision = 'pending') = (approver_id IS NULL)),
@@ -98,26 +92,6 @@ CREATE TABLE IF NOT EXISTS tool_outputs (
 );
 CREATE INDEX IF NOT EXISTS tool_outputs_expiry
     ON tool_outputs (expires_at);
-
-CREATE TABLE IF NOT EXISTS tool_runs (
-    op_key text PRIMARY KEY,
-    actor_id text NOT NULL,
-    thread_id text REFERENCES agent_threads ON DELETE CASCADE,
-    tool_name text NOT NULL,
-    args_hash text NOT NULL,
-    status text NOT NULL CHECK (status IN ('running', 'done', 'failed', 'reconcile')),
-    receipt jsonb,
-    preview text,
-    result_ref text,
-    error_code text,
-    lease_until timestamptz NOT NULL,
-    FOREIGN KEY (actor_id, result_ref)
-        REFERENCES tool_outputs (resource_owner, ref_id)
-);
-CREATE INDEX IF NOT EXISTS tool_runs_reconciliation
-    ON tool_runs (lease_until) WHERE status IN ('running', 'reconcile');
-CREATE INDEX IF NOT EXISTS tool_runs_by_thread
-    ON tool_runs (thread_id, lease_until DESC);
 
 CREATE TABLE IF NOT EXISTS workspace_files (
     thread_id text NOT NULL REFERENCES agent_threads ON DELETE CASCADE,
@@ -166,15 +140,3 @@ CREATE TABLE IF NOT EXISTS agent_spans (
 );
 CREATE INDEX IF NOT EXISTS agent_spans_waterfall
     ON agent_spans (trace_id, start_ms);
-
-DO $$ BEGIN
-    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'grafana_reader') THEN
-        CREATE ROLE grafana_reader LOGIN;
-    END IF;
-    GRANT USAGE ON SCHEMA public TO grafana_reader;
-    GRANT SELECT ON agent_spans, agent_runs, message_feedback TO grafana_reader;
-EXCEPTION WHEN insufficient_privilege OR undefined_object THEN
-    RAISE NOTICE 'Skipping optional grafana_reader role setup (insufficient privilege)';
-END $$;
-
-COMMIT;

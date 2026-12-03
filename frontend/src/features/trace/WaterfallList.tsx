@@ -227,7 +227,7 @@ export const WaterfallList: React.FC<WaterfallListProps> = ({
                       <Clock size={10.5} />
                     </span>
                     <span className="font-mono text-[11.5px] font-medium truncate" style={{ color: "var(--ink-secondary)" }}>
-                      框架调度 / Checkpoint
+                      框架调度
                     </span>
                     <span
                       className="font-mono text-[9.5px] px-1 py-0.5 rounded shrink-0"

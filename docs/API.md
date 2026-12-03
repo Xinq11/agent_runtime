@@ -8,7 +8,7 @@
 
 ## 1. 基础约定与身份认证
 
-- **标准前缀**：`/api/v1`（Prometheus 抓取端点位于 `/metrics`）。
+- **标准前缀**：`/api/v1`。
 - **身份隔离 Header**（SDK 不内置角色门槛，不传 Header 时默认归属 `default` 用户；二开客户可通过网关或自定义 `IdentityResolver` 接入自有登录态）：
   | Header | 说明 | 示例 |
   |---|---|---|
@@ -16,7 +16,7 @@
   | `X-User-Roles` | 可选逗号分隔透传标签（SDK 内核不校验角色，仅原样透传给客户自实现的 `RagProvider` / `SkillProvider` / `AccessController`） | `finance,exec` |
 - **标准错误码**：
   - `401`：身份凭证缺失、过期或签名校验失败；
-  - `403`：权限不足（如非平台运维修改模型配置、禁止自批或审批角色不符）；
+  - `403`：权限不足（如自定义策略禁止自批或审批角色不符）；
   - `404`：会话 / Run / Trace / 审批单 / 工件不存在或非创建者越权访问；
   - `409`：同一会话已有运行中/待审批 Run、或审批单状态冲突/已取消；
   - `413`：会话附件超过 10 MiB 体积上限；
@@ -37,10 +37,10 @@
   "sdk_version": "1.0.0",
   "protocol_version": "1.0",
   "postgres": "ok",
-  "minio": "ok",
-  "mode": "deepseek",
-  "base_url": "https://api.deepseek.com/v1",
-  "model": "deepseek-chat",
+  "file_store": "ok",
+  "mode": "qwen",
+  "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+  "model": "qwen3.7-plus",
   "has_api_key": true
 }
 ```
@@ -60,15 +60,13 @@
   "welcome_title": "...",
   "welcome_description": "...",
   "quick_prompts": [{"title": "...", "hint": "...", "prompt": "..."}],
+  "model_config": {"mode": "qwen", "model": "qwen3.7-plus", "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "has_api_key": true},
   "tools": [{"name": "read", "description": "...", "risk_level": "read", "is_subagent": false}],
-  "skills": [{"slug": "expense-audit-report", "version": 1, "description": "...", "tags": ["finance"], "resources": []}]
+  "skills": [{"slug": "expense-audit-report", "description": "...", "tags": ["finance"], "resources": []}]
 }
 ```
 
-### 2.3 模型配置查询与热更新
-- `GET /api/v1/config/model`
-- `POST /api/v1/config/model`（当前仅对本后端进程生效，且端点受白名单约束；生产部署应限制为平台运维权限）
-  - 请求体：`{ "api_key"?: string, "base_url"?: string, "model"?: string, "mode"?: "deepseek" | "openai" | "qwen" | "compatible" }`（自建 OpenAI 兼容网关可通过 `AGENT_TRUSTED_LLM_HOSTS` 放行域名）
+部署时用 `LLM_API_KEY`、`LLM_BASE_URL` 和 `LLM_MODEL` 配置模型。工作台通过 `model_config` 读取公开配置。
 
 ---
 
@@ -84,16 +82,11 @@
   "request_id": "req_client_submission_id"
 }
 ```
-- 首次提交返回 `200 text/event-stream`。在同一会话重试时复用相同的 `request_id` 和正文，返回 `200 application/json` 回执（含 `run_id`、`thread_id`、`trace_id`、当前 `status` 和 `replayed: true`）。`Location` 指向原 Run，实时事件可从该 Run 的 `/events` 读取。缓冲过期后可查询 Run 状态和会话消息。
-- 同一键对应不同正文返回 `409`。首次省略 `thread_id` 时，相同用户和 `request_id` 会定位到同一初始会话。省略 `request_id` 时每次提交独立执行。历史键无法唯一核验时返回 `409`。
+成功时返回 `200 text/event-stream`。同一会话已有执行中或待审批的 Run 时，提交返回 `409`。客户端应保留会话 ID，收到 `meta` 后保存运行和 Trace ID。连接中断时先查询运行状态，避免再次提交同一条业务消息。
 
-#### 标准 SSE v1 事件信封规范
-每一帧 SSE 均包含单调递增的帧序号 `id`（`seq`）与统一 JSON 信封：
-```text
-id: 1
-event: meta
-data: {"schema_version":"1.0","run_id":"run_xxx","seq":1,"type":"meta","timestamp":1764140000000,"payload":{"run_id":"run_xxx","thread_id":"th_xxx","trace_id":"tr_xxx","mode":"deepseek","model":"deepseek-chat"}}
-```
+#### SSE v1 事件
+
+按空行分隔事件，解析 `data` 中的 JSON 信封，通过 `type` 和 `payload` 驱动界面。运行状态和最终消息可以从 PostgreSQL 对应的查询接口恢复。
 
 | `type`（事件名） | 触发时机 | `payload` 核心字段 | 是否终态 |
 |---|---|---|---|
@@ -115,30 +108,19 @@ data: {"schema_version":"1.0","run_id":"run_xxx","seq":1,"type":"meta","timestam
 - 响应：`{ "ok": true, "run": { "run_id": "...", "status": "cancelled", ... } }`
 - 说明：中止活跃运行后，底层 `agent_runs` 不可逆进入 `cancelled`，旧审批票据无法再恢复该 Run。按 `run_id` 重复调用已完成/已失败/已取消的 Run 时返回其原终态；按 `thread_id` 查询不到活跃 Run 时返回 `404`。
 
-### 3.3 查询单次 Run 状态与 SSE 断点续接补帧
-- `GET /api/v1/runs/{run_id}` → 返回 `RunRecord`（`status`: `running | paused | completed | cancelled | failed`）。
-- `GET /api/v1/runs/{run_id}/events?after_seq={n}`（同时支持标准 `Last-Event-ID` 请求头）→ 校验创建者归属后，从内存环形缓冲中重放 `seq > cursor` 的全部遗漏帧；若 Run 仍在执行则无缝续接实时推流直至终态，缓冲已过期时返回 `410`。
+### 3.3 断线或刷新后的状态恢复
 
-参考前端为每次发送生成独立的 `request_id`。网络重试复用原 ID，收到 JSON 回执后按 `run_id` 和最后一帧序号续接。事件缓冲缺失时读取该运行的状态、消息或审批单。
+在收到首帧前断线时，使用发送时生成的 `request_id` 查询 `GET /api/v1/state?thread_id={tid}&request_id={rid}`。返回的 `requested_run_id` 对应该用户在此会话的原请求，包含已结束的运行；暂未查到时为 `null`。客户端短暂轮询此查询，避免重复提交。取得 Run ID 后，用 `GET /api/v1/runs/{run_id}` 查询 `status`。只有会话 ID 时，用 `GET /api/v1/state?thread_id={tid}` 查询 `active_run`。运行期间可间隔轮询。进入 `paused` 时从状态快照的 `approvals` 读取待处理票据。运行进入 `completed`、`cancelled` 或 `failed` 后，从 `GET /api/v1/threads/{tid}/messages` 加载已持久化的对话。
 
-### 3.4 高危审批同意/拒绝并恢复线程
-- `POST /api/v1/approvals/{review_id}/resume`（同步 JSON 恢复）
-- `POST /api/v1/approvals/{review_id}/resume/sse`（流式 SSE v1 恢复，实时推送恢复执行期间的 `tool_status`、`subagent_status`、`token` 及连续 `approval_required` / `done` 事件）
-- 恢复执行期间收到中止请求会返回 HTTP 409，响应包含 `status: "cancelled"`、原 `run_id` 和 `thread_id`。Python SDK 对应返回的 `status` 同为 `cancelled`。
-- 请求体：
+### 3.4 高危审批
+
+`POST /api/v1/approvals/{review_id}/resume/sse` 接收决定并返回 SSE。服务端从调用方身份取得审批人 ID。可传 `thread_id` 校验票据归属，`reason` 用于记录审批意见。
+
 ```json
-{
-  "approved": true,
-  "thread_id": "th_xxx",
-  "approver_id": "mgr_bob",
-  "reason": "同意专项审批"
-}
+{"approved": true, "thread_id": "th_xxx", "reason": "同意专项审批"}
 ```
-- 响应：`{ "ok": true, "run_id": "...", "thread_id": "...", "trace_id": "...", "final_answer": "...", "status": "completed" | "interrupted", "interrupts": [] }`
-- 说明：
-  - 同一审批人重提相同决定，可接续中断的恢复或取回原回执。已有执行者、决定冲突或运行已取消时返回 `409`。服务启动时按已落库的决定和 checkpoint 补做未完成的恢复。
-  - 若恢复执行后再次命中新的高危工具，接口将返回 `status: "interrupted"` 及下一批待确认的 `interrupts` 数组，客户端需继续按新的 `review_id` 依次调用本接口或调用 Abort 结束运行。
-  - `approver_id` 在 HTTP 接口中始终由服务端已解析的调用方主体（`scope.user_id`）生成，请求体中传入的 `approver_id` 仅保留字段兼容而不作为审计依据；开启 `RbacAccessController` 时按 `approval:decide` 校验审批人角色及是否允许自批。
+
+已有执行者、重复决定或运行已取消时，服务端在打开事件流前返回 `409`。收到 `approval_required` 时，用下一张票据的 `review_id` 再次审批。收到 `done` 时从 `payload.answer` 读取结果。跨人审批由客户的 `AccessController` 决定。审批人查看创建者的会话可能收到 `404`，应以审批流返回的结果更新卡片。
 
 ### 3.5 会话管理、历史消息与 Trace 状态快照
 - `GET /api/v1/threads` → 列出当前用户所有非空会话（按创建时间倒序，不含空草稿）。
@@ -148,17 +130,18 @@ data: {"schema_version":"1.0","run_id":"run_xxx","seq":1,"type":"meta","timestam
 - `POST /api/v1/threads/{thread_id}/feedback` → 保存或更新点赞/点踩记录（入 PG `message_feedback` 表，按 `(thread_id, actor_id, trace_id)` 互斥幂等更新），请求体：`{ "trace_id": string, "rating": "up" | "down", "reason"?: string, "msg_id"?: number, "answer_excerpt"?: string }`。
 - `DELETE /api/v1/threads/{thread_id}/feedback/{trace_id}` → 取消指定回复的点赞/点踩记录。
 - `GET /api/v1/threads/{thread_id}/files` → 列出当前会话工作区文件（含用户上传附件与 Agent `write` 生成的报告，带版本与大小）。
-- `POST /api/v1/threads/{thread_id}/files` → `multipart/form-data` 上传附件到当前会话 `uploads/<文件名>`（最大 10 MiB，支持文本/代码/表格类文件与 `.pdf` / `.docx` / `.xlsx`；原文件二进制存 MinIO 供原样下载，同步提取结构化纯文本存伴生对象供 Agent `read` 透明分页读取，内置 Magic Bytes / OOXML Zip 炸弹 / XXE DTD 防护）。
+- `POST /api/v1/threads/{thread_id}/files` 接收 `multipart/form-data` 的 `file` 字段。单文件上限 10 MiB，支持文本、PDF、DOCX、XLSX 和 PNG/JPEG/WebP。原件写入本地文件目录，可提取的文档文本用于 `read` 分页。PDF 默认和文本模式都附对应的原页图，每次最多两页。使用返回的 next_offset 继续读取，或指定从 1 开始的页码。
+- `DELETE /api/v1/threads/{thread_id}/files?path={logical_path}` 删除指定工作区文件及其提取文本。
 - `GET /api/v1/threads/{thread_id}/files/download?path={logical_path}` → 校验会话归属与路径安全后原样下载文件（强制 `Content-Disposition: attachment` + RFC 5987 UTF-8 文件名、`nosniff` 与 `CSP sandbox` 防 Stored XSS）。
-- `DELETE /api/v1/threads/{thread_id}` → 若存在活跃 Run 先尝试中止，再级联删除该会话在 PG 中的全部记录（并同步清理工作区在 MinIO 中的实体与提取文本对象）。
-- `GET /api/v1/state?thread_id={tid}&trace_id={tr}` → 严格校验创建者归属（支持按 `thread_id` 或单独按 `trace_id` 查询，非本人记录一律返 `404`），返回单会话 Trace 瀑布图 `spans`、压缩摘要游标 `summary`、`context_budget`、当前 `active_run`、`workspace_files`、待审批单、OSS 工件与 Loki 日志（不查询 RAG 表）。
-- `GET /api/v1/outputs/{ref_id}?offset=0&limit=4000` → 校验创建者归属与 `artifact:read` 后，分页读取 MinIO OSS 落盘的大工具输出工件。
+- `DELETE /api/v1/threads/{thread_id}` → 若存在活跃 Run 先尝试中止，再级联删除该会话在 PG 中的全部记录（并同步清理工作区的本地原件与提取文本）。
+- `GET /api/v1/state?thread_id={tid}&trace_id={tr}` → 严格校验创建者归属（支持按 `thread_id` 或单独按 `trace_id` 查询，非本人记录一律返 `404`），返回单会话 Trace 瀑布图 `spans`、压缩摘要游标 `summary`、`context_budget`、当前 `active_run`、`workspace_files`、审批记录 `approvals` 和近期事件 `events`。
+- `GET /api/v1/outputs/{ref_id}?offset=0&limit=4000` → 校验创建者归属与 `artifact:read` 后，分页读取 保存在本地目录的大工具输出。
 
 ---
 
 ## 4. 观测指标与自定义业务路由
 
-- `GET /metrics` → 标准 Prometheus Exposition Format 指标端点（平台观测由 Prometheus / Loki / Grafana 提供，SDK 底座不内置管理后台）。
+- SDK 提供 PostgreSQL Trace 和 stdout JSON 日志，按 `trace_id` 可关联模型与工具步骤。`/metrics` 由接入 Prometheus 的应用入口注册。
 - **知识库 / Skills / 业务管理接口**：SDK 底座只提供执行循环、会话与 `SkillProvider` / `RagProvider` 接入协议，不内置任何知识库上传或 Skill 管理 HTTP 路由；客户如需挂载自有业务接口，可通过 `AgentPlugin.routers()` 声明自定义 FastAPI `APIRouter`，或由独立业务服务直接维护。
 
 ---
@@ -179,7 +162,8 @@ const res = await fetch("/api/v1/chat/sse", {
   body: JSON.stringify({ thread_id: "th_001", message: "你好" }),
 });
 
-const reader = res.body!.getReader();
+if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+const reader = res.body.getReader();
 const decoder = new TextDecoder();
 let buf = "";
 let currentRunId = "";

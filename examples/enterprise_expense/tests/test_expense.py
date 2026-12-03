@@ -11,7 +11,7 @@ from agent_runtime import (
 )
 from agent_runtime.framework.context.memory import ContextBudget
 from agent_runtime.framework.core.config import uid
-from agent_runtime.framework.core.contracts import Message, canonical_hash
+from agent_runtime.framework.core.contracts import Message
 from agent_runtime.framework.core.runs import RunStateError
 from enterprise_expense import EnterpriseExpensePlugin
 from tests._pg_harness import EchoTestModel, get_test_store, reset_test_db
@@ -135,24 +135,10 @@ class TestExpensePlugin(unittest.TestCase):
             self.assertIn("APR_", done["final_answer"])
             self.assertEqual(len(approval_writes), 1)
 
-            same_args_hash = canonical_hash(
-                {"title": "华东区 Q3 差旅超标整改审批", "amount": 82000, "region": "华东"}
-            )
-            acquired, rec, err = app.store.authorize_and_claim_run(
-                ctx, op_key, "submit_approval", same_args_hash, review_id
-            )
-            self.assertFalse(acquired)
-            self.assertIsNone(err)
-            self.assertEqual(rec.status, "done")
-
-            tampered_hash = canonical_hash(
-                {"title": "篡改金额", "amount": 999999, "region": "华东"}
-            )
-            acquired2, _rec2, err2 = app.store.authorize_and_claim_run(
-                ctx, op_key, "submit_approval", tampered_hash, review_id
-            )
-            self.assertFalse(acquired2)
-            self.assertEqual(err2, "op_key_conflict")
+            self.assertEqual(approval_writes[0]["op_key"], op_key)
+            with self.assertRaises(RunStateError):
+                await app.resume_approval(thread_id=ctx.thread_id, scope=scope,
+                                          decision=ApprovalDecision(review_id, True, scope.user_id))
             self.assertEqual(len(approval_writes), 1)
 
             spans = app.obs.store.list_spans(ctx.trace_id)
@@ -322,7 +308,6 @@ class TestExpensePlugin(unittest.TestCase):
             ticket = paused["__interrupt__"][0]
             run_id = paused["run_id"]
             review_id = ticket["review_id"]
-            op_key = ticket["op_key"]
 
             # Expired approval ticket MUST fail cleanly WITHOUT stranding run in `running`
             with app.store.transaction() as cur:
@@ -330,29 +315,14 @@ class TestExpensePlugin(unittest.TestCase):
                     "UPDATE tool_approvals SET expires_at = to_timestamp(1) WHERE review_id=%s",
                     (review_id,),
                 )
-            with self.assertRaises(ValueError):
-                await app.resume_approval(
-                    thread_id="th_reg_1",
-                    decision=ApprovalDecision(review_id=review_id, approved=True, approver_id="mgr_bob"),
-                    scope=scope,
-                )
-            self.assertEqual(app.store.get_run(run_id).status, "paused")
-
-            # Restore expiry and resume -> handler receives exact gateway op_key
-            with app.store.transaction() as cur:
-                cur.execute(
-                    "UPDATE tool_approvals SET expires_at = clock_timestamp() + interval '1 hour' WHERE review_id=%s",
-                    (review_id,),
-                )
-            await app.resume_approval(
-                thread_id="th_reg_1",
-                decision=ApprovalDecision(review_id=review_id, approved=True, approver_id="mgr_bob"),
-                scope=scope,
-            )
-            self.assertEqual(len(approval_writes), 1)
-            self.assertEqual(approval_writes[0]["op_key"], op_key)
+            await app.resume_approval(thread_id=ctx.thread_id, scope=scope,
+                                      decision=ApprovalDecision(review_id, True, scope.user_id))
+            self.assertEqual(app.store.get_run(run_id).status, "completed")
+            self.assertFalse(approval_writes)
+            self.assertTrue(any("[approval_expired]" in m.content for m in app.store.list_messages(ctx.thread_id)))
 
             # Repeated writes to same logical path produce distinct immutable OSS keys & monotonic versions
+            app.store.create_thread(AuthScope(user_id="u_alice"), "th_reg_ws", "工作区版本")
             r1 = app.store.write_workspace_file("th_reg_ws", "out.md", "v1", actor_id="u_alice")
             r2 = app.store.write_workspace_file("th_reg_ws", "out.md", "v2", actor_id="u_alice")
             self.assertEqual((r1.version, r2.version), (1, 2))

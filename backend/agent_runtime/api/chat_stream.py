@@ -9,20 +9,19 @@ import logging
 from typing import Any, Awaitable, Callable, Dict, Optional, Tuple, Type
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 
 from agent_runtime.api.deps import caller_scope_async
 from agent_runtime.api.schemas import AbortRequest, ChatRequest
 from agent_runtime.framework.context.memory import ContextWindowExceeded
 from agent_runtime.framework.core.contracts import ModelNotConfiguredError, SSEEvent
-from agent_runtime.framework.core.runs import RunAlreadyStarted, RunConflictError, RunNotFoundError
+from agent_runtime.framework.core.runs import RunConflictError, RunNotFoundError
 
 log = logging.getLogger("agent-runtime.chat")
 router = APIRouter(tags=["Conversation & Runs"])
 
 
 def stream_run_sse(
-    req: Request,
     runtime: Any,
     *,
     run_id: str,
@@ -52,7 +51,7 @@ def stream_run_sse(
                     SSEEvent(
                         "error",
                         {
-                            "error": "未配置模型 API Key，请先在 .env 设置 DEEPSEEK_API_KEY 或点击左下角设置填写密钥。",
+                            "error": "未配置模型 API Key，请先在 .env 设置 LLM_API_KEY。",
                             "trace_id": trace_id,
                             "run_id": run_id,
                         },
@@ -133,7 +132,7 @@ def stream_run_sse(
     asyncio.create_task(worker())
 
     async def stream():
-        async for ev in run_stream.subscribe(after_seq=0, is_disconnected=req.is_disconnected):
+        async for ev in run_stream.subscribe():
             yield ev.to_sse_wire()
 
     return StreamingResponse(
@@ -151,43 +150,6 @@ async def get_run(run_id: str, req: Request):
     except RunNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
     return asdict(rec)
-
-
-def _parse_last_event_id(req: Request, after_seq: int) -> int:
-    cursor = max(0, int(after_seq))
-    raw = req.headers.get("Last-Event-ID") or req.headers.get("last-event-id")
-    if raw is not None:
-        try:
-            cursor = max(cursor, int(str(raw).strip()))
-        except ValueError:
-            pass
-    return cursor
-
-
-@router.get("/runs/{run_id}/events", summary="按 Last-Event-ID 断点续接并补帧单次 Run 的 SSE 事件流")
-async def resume_run_events(run_id: str, req: Request, after_seq: int = 0):
-    scope = await caller_scope_async(req)
-    runtime = req.app.state.runtime
-    try:
-        await asyncio.to_thread(runtime.run_service.get_run, scope, run_id)
-    except RunNotFoundError as exc:
-        raise HTTPException(404, str(exc)) from exc
-
-    stream = runtime.sse_broker.get(run_id)
-    if stream is None:
-        raise HTTPException(410, "该运行的 SSE 事件缓冲已过期，请直接拉取会话消息与运行状态")
-
-    cursor = _parse_last_event_id(req, after_seq)
-
-    async def replay():
-        async for ev in stream.subscribe(after_seq=cursor, is_disconnected=req.is_disconnected):
-            yield ev.to_sse_wire()
-
-    return StreamingResponse(
-        replay(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
 
 
 @router.post("/chat/abort", status_code=202, summary="主动中止正在执行或待审批的 Run")
@@ -213,14 +175,7 @@ async def abort_chat(req: Request, body: AbortRequest):
     return {"ok": True, "run": asdict(rec)}
 
 
-@router.post(
-    "/chat/sse",
-    summary="发起流式对话，幂等重试返回原 Run 回执",
-    responses={
-        200: {"content": {"text/event-stream": {}, "application/json": {}}},
-        409: {"description": "同键异参或同一会话已有其他任务"},
-    },
-)
+@router.post("/chat/sse", summary="发起流式对话")
 async def chat_sse(req: Request, body: ChatRequest):
     text = body.message
     if not isinstance(text, str) or not text.strip():
@@ -239,8 +194,6 @@ async def chat_sse(req: Request, body: ChatRequest):
         )
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
-    except RunAlreadyStarted as replay:
-        return JSONResponse(replay.receipt(), headers={"Location": f"/api/v1/runs/{replay.run.run_id}"})
     except RunConflictError as exc:
         raise HTTPException(409, str(exc)) from exc
 
@@ -253,7 +206,6 @@ async def chat_sse(req: Request, body: ChatRequest):
         await asyncio.to_thread(run_service.mark_finished, run_rec.run_id, status="failed", error_detail=err_name)
 
     return stream_run_sse(
-        req,
         runtime,
         run_id=run_rec.run_id,
         thread_id=tid,

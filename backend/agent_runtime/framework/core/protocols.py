@@ -7,7 +7,7 @@ engine, and business-level authorization rules.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, Optional, Protocol, Sequence, Tuple, runtime_checkable
 
 from agent_runtime.framework.core.contracts import (
@@ -63,6 +63,10 @@ class SkillMeta:
     description: str = ""
     tags: Tuple[str, ...] = ()
     resources: Tuple[str, ...] = ()
+
+    def to_dict(self):
+        return {"slug": self.slug, "description": self.description,
+                "tags": list(self.tags), "resources": list(self.resources)}
 
 
 @runtime_checkable
@@ -203,6 +207,10 @@ class AgentPlugin:
     def subagents(self) -> Sequence[Any]:
         """Return `SubAgentProfile` declarations auto-wired by `AgentRuntimeApp`."""
         return ()
+
+    def document_parser(self):
+        """Return a callable accepting (filename, bytes) and returning ParsedDocument."""
+        return None
 
     def skill_provider(self) -> Optional[SkillProvider]:
         """Optionally return a customer `SkillProvider` wired into `list_skills`/`get_skill`."""

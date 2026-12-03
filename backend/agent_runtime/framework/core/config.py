@@ -10,19 +10,10 @@ import os
 from typing import Any, AsyncIterator, Dict, Optional
 from uuid import uuid4
 
-from agent_runtime.framework.core.contracts import Message, SpanRecord, ToolCall
+from agent_runtime.framework.core.contracts import SpanRecord
 
-DEFAULT_BASE = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1").rstrip("/")
-DEFAULT_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
-BUCKET = os.getenv("MINIO_BUCKET", "agent-artifacts")
-
-PROVIDER_DEFAULT_BASE_URLS = {
-    "deepseek": DEFAULT_BASE,
-    "openai": "https://api.openai.com/v1",
-    "qwen": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    "compatible": DEFAULT_BASE,
-}
-
+DEFAULT_BASE = os.getenv("LLM_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1").rstrip("/")
+DEFAULT_MODEL = os.getenv("LLM_MODEL", "qwen3.7-plus")
 
 def uid(prefix: str) -> str:
     return f"{prefix}_{uuid4().hex}"
@@ -57,18 +48,7 @@ async def open_span_async(
         extra["span_id"] = span_id
     if start_ms is not None:
         extra["start_ms"] = start_ms
-    aspan = getattr(obs, "aspan", None)
-    if aspan is not None:
-        async with aspan(
-            trace_id=trace_id,
-            operation_name=operation_name,
-            parent_span_id=parent_span_id,
-            attributes=attributes,
-            **extra,
-        ) as sp:
-            yield sp
-        return
-    with obs.span(
+    async with obs.aspan(
         trace_id=trace_id,
         operation_name=operation_name,
         parent_span_id=parent_span_id,
@@ -78,20 +58,16 @@ async def open_span_async(
         yield sp
 
 
-def unpack_message(data: dict) -> Message:
-    return Message(**{**data, "tool_calls": [ToolCall(**tc) for tc in data.get("tool_calls", [])]})
-
-
 @dataclass(frozen=True)
 class ModelSettings:
     api_key: str
     base_url: str = DEFAULT_BASE
     model: str = DEFAULT_MODEL
-    mode: str = "deepseek"
+    mode: str = "qwen"
 
     @property
     def effective(self) -> str:
-        return self.mode or "deepseek"
+        return self.mode or "qwen"
 
     def public(self) -> dict:
         return {

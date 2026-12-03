@@ -15,11 +15,10 @@ from agent_runtime.framework.core.security.models import (
     IdentityResolver,
     ResourceRef,
     enforce_check,
-    get_policy_rev,
     import_symbol,
     resolve_identity_async,
 )
-from agent_runtime.framework.core.security.rbac import (
+from agent_runtime.framework.core.security.access import (
     NoopAccessController,
     load_access_controller,
 )
@@ -35,7 +34,6 @@ __all__ = [
     "NoopAccessController",
     "ResourceRef",
     "enforce_check",
-    "get_policy_rev",
     "import_symbol",
     "load_access_controller",
     "load_identity_resolver",

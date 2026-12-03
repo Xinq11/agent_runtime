@@ -61,12 +61,14 @@ interface ChatCanvasProps {
   threadTitle: string;
   items: ChatTurnItem[];
   loading: boolean;
+  activeThreadId: string;
   focusNonce?: number;
   modelConfig: ModelConfig;
   inspectorOpen: boolean;
   onOpenInspector: (tab: InspectorTab) => void;
   onSend: (text: string) => void;
-  onAbort?: () => void;
+  onAbort?: (runId?: string) => void;
+  onRemoveFile: (path: string) => Promise<void>;
   onUploadFile: (file: File) => Promise<WorkspaceFileSummary>;
   onDownloadFile: (path: string) => Promise<void>;
   onApprovalDecision: (itemId: string, ticket: ApprovalTicket, approved: boolean) => void;
@@ -83,6 +85,7 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
   threadTitle,
   items,
   loading,
+  activeThreadId,
   focusNonce,
   modelConfig,
   inspectorOpen,
@@ -90,6 +93,7 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
   onSend,
   onAbort,
   onUploadFile,
+  onRemoveFile,
   onDownloadFile,
   onApprovalDecision,
   onSetFeedback,
@@ -311,6 +315,7 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
                       ticket={item.approval}
                       status={item.approvalStatus}
                       onDecision={onApprovalDecision}
+                      onAbort={() => onAbort?.(item.approval?.run_id)}
                     />
                   )}
 
@@ -490,12 +495,14 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
       </div>
 
       <Composer
+        key={activeThreadId}
         loading={loading}
         focusNonce={focusNonce}
         modelConfig={modelConfig}
         onSend={onSend}
-        onAbort={onAbort}
+        onAbort={() => onAbort?.()}
         onUploadFile={onUploadFile}
+        onRemoveFile={onRemoveFile}
       />
     </main>
   );

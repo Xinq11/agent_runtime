@@ -17,7 +17,7 @@ class ToolCall:
 
 @dataclass
 class Message:
-    """Framework-agnostic chat message compatible with OpenAI & LangGraph schemas."""
+    """Framework-agnostic chat message for OpenAI-compatible model requests."""
 
     role: str  # system | user | assistant | tool
     content: str = ""

@@ -1,8 +1,7 @@
-import React, { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { ChatCanvas } from "./features/chat/ChatCanvas";
 import { Sidebar } from "./features/chat/Sidebar";
 import { useChatSession } from "./features/chat/useChatSession";
-import { SettingsModal } from "./features/settings/SettingsModal";
 import { InspectorTab, TraceDrawer } from "./features/trace/TraceDrawer";
 
 export default function App() {
@@ -15,7 +14,6 @@ export default function App() {
   });
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("trace");
-  const [settingsOpen, setSettingsOpen] = useState(false);
 
   const session = useChatSession();
 
@@ -45,12 +43,12 @@ export default function App() {
         onNewThread={session.newThread}
         onDeleteThread={session.removeThread}
         modelConfig={session.modelConfig}
-        onOpenSettings={() => setSettingsOpen(true)}
         dark={dark}
         onToggleTheme={() => setDark((d) => !d)}
       />
 
       <ChatCanvas
+        activeThreadId={session.activeThreadId}
         appMeta={session.appMeta}
         threadTitle={session.activeThreadTitle}
         items={session.items}
@@ -62,6 +60,7 @@ export default function App() {
         onSend={session.sendMessage}
         onAbort={session.abortRun}
         onUploadFile={session.uploadAttachment}
+        onRemoveFile={session.removeAttachment}
         onDownloadFile={session.downloadFile}
         onApprovalDecision={session.decideApproval}
         onSetFeedback={session.setFeedback}
@@ -89,13 +88,6 @@ export default function App() {
           session.setSelectedTraceId(trId);
           session.refreshAll(session.activeThreadId, trId, false);
         }}
-      />
-
-      <SettingsModal
-        open={settingsOpen}
-        config={session.modelConfig}
-        onClose={() => setSettingsOpen(false)}
-        onSave={session.saveModelConfig}
       />
     </div>
   );

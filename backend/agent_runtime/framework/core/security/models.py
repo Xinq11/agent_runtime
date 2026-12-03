@@ -37,6 +37,21 @@ class ResourceRef:
     attrs: Mapping[str, Any] = field(default_factory=dict)
 
 
+def workspace_resource(thread_id: str, path: str) -> ResourceRef:
+    return ResourceRef("artifact", id=path, attrs={"thread_id": thread_id})
+
+
+async def readable_workspace_paths(controller, scope, thread_id, paths):
+    visible = set()
+    for path in paths:
+        try:
+            await enforce_check(controller, scope, "artifact:read", workspace_resource(thread_id, path))
+        except AuthorizationError:
+            continue
+        visible.add(path)
+    return visible
+
+
 @dataclass(frozen=True)
 class AccessDecision:
     """Point authorization decision returned by `AccessController.check`."""
@@ -44,7 +59,6 @@ class AccessDecision:
     allowed: bool
     reason: str = ""
     code: str = "forbidden"  # "forbidden" | "not_found"
-    policy_rev: int = 1
 
 
 @runtime_checkable
@@ -60,7 +74,6 @@ class AccessController(Protocol):
 
     def check(self, scope: AuthScope, action: str, resource: ResourceRef) -> Any: ...
 
-    def policy_rev(self, scope: AuthScope) -> int: ...
 
 
 def import_symbol(spec: str) -> Any:
@@ -104,13 +117,3 @@ async def enforce_check(
         status = 404 if decision.code == "not_found" else 403
         raise AuthorizationError(decision.reason or "permission_denied", code=decision.code, status_code=status)
     return decision
-
-
-def get_policy_rev(controller: Optional[AccessController], scope: AuthScope) -> int:
-    if controller is None:
-        return 1
-    try:
-        rev = controller.policy_rev(scope)
-        return int(rev)
-    except Exception as exc:
-        raise AccessControlError(f"policy_rev_error:{type(exc).__name__}") from exc

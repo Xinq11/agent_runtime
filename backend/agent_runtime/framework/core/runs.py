@@ -29,19 +29,6 @@ class RunNotFoundError(LookupError):
     """Raised when a run_id does not exist or does not belong to the caller."""
 
 
-class RunAlreadyStarted(Exception):
-    """An identical submission already owns this request key."""
-
-    def __init__(self, run: RunRecord):
-        super().__init__(run.run_id)
-        self.run = run
-
-    def receipt(self) -> dict:
-        run = self.run
-        return {"run_id": run.run_id, "thread_id": run.thread_id, "trace_id": run.trace_id,
-                "status": run.status, "replayed": True}
-
-
 class RunStateError(RuntimeError):
     """Raised when attempting an invalid state transition (e.g. resuming a cancelled run)."""
 
@@ -71,6 +58,7 @@ class RunService:
             if heartbeat_interval_sec is not None
             else min(15.0, max(1.0, self._stale_run_timeout_sec / 3.0))
         )
+        self._next_output_cleanup = 0.0
         self._tasks: Dict[str, asyncio.Task] = {}
         self._heartbeats: Dict[str, asyncio.Task] = {}
         self._cancel_flags: Dict[str, asyncio.Event] = {}
@@ -86,7 +74,8 @@ class RunService:
         """Recover crashed zombie `running` runs whose lease expired (never reaps `paused`)."""
         reaper = getattr(self.store, "reap_stale_runs", None)
         out_reaper = getattr(self.store, "reap_expired_outputs", None)
-        if out_reaper is not None:
+        if out_reaper is not None and time.monotonic() >= self._next_output_cleanup:
+            self._next_output_cleanup = time.monotonic() + 60
             with suppress(Exception):
                 out_reaper()
         if reaper is None:
@@ -94,9 +83,6 @@ class RunService:
         threshold = self._stale_run_timeout_sec if stale_after_sec is None else max(0.0, float(stale_after_sec))
         reaped = int(reaper(stale_after_sec=threshold, thread_id=thread_id) or 0)
         if reaped > 0 and self.obs is not None:
-            counter = getattr(self.obs, "runs_recovered", None)
-            if counter is not None:
-                counter.labels(reason).inc(reaped)
             log_fn = getattr(self.obs, "log_event", None)
             if log_fn is not None:
                 log_fn(
@@ -143,7 +129,6 @@ class RunService:
         trace_id: str,
         request_id: str,
         run_id: Optional[str] = None,
-        request_hash: Optional[str] = None,
     ) -> RunRecord:
         rid = run_id or uid("run")
         rec = RunRecord(
@@ -154,17 +139,11 @@ class RunService:
             request_id=request_id,
             status="running",
         )
-        try:
-            ok, err = self.store.create_run(rec, request_hash=request_hash)
-        except RunAlreadyStarted as replay:
-            # A retry may be the first contact after the original worker crashed.
-            if replay.run.status == "running" and self.reap_stale_runs(thread_id=thread_id, reason="request_retry"):
-                raise RunAlreadyStarted(self.get_run(scope, replay.run.run_id)) from None
-            raise
+        ok, err = self.store.create_run(rec, scope=scope)
         if not ok:
             # Auto-recover crashed zombie `running` run on the same thread before failing with 409
             if self.reap_stale_runs(thread_id=thread_id, reason="conflict_recovery") > 0:
-                ok, err = self.store.create_run(rec, request_hash=request_hash)
+                ok, err = self.store.create_run(rec, scope=scope)
         if not ok:
             raise RunConflictError(err or "当前对话已有正在执行或待审批的任务")
         return rec
@@ -257,8 +236,10 @@ class RunService:
             self._cancel_flags[rec.run_id].set()
         return updated or rec
 
-    def mark_paused(self, run_id: str) -> Optional[RunRecord]:
-        return self.store.transition_run_status(run_id, expected=("running",), new_status="paused")
+    def mark_paused(self, run_id: str, review_id: Optional[str] = None) -> Optional[RunRecord]:
+        return self.store.transition_run_status(
+            run_id, expected=("running",), new_status="paused", review_id=review_id
+        )
 
     def mark_finished(
         self,

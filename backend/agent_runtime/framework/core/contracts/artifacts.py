@@ -1,4 +1,4 @@
-"""Core storage artifact and cloud-native workspace file records."""
+"""Core storage artifact and versioned workspace file records."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ class ToolOutputBlob:
 
 @dataclass
 class WorkspaceFileRecord:
-    """Cloud-native workspace file stored in OSS with PG version/owner metadata."""
+    """Local workspace file with PostgreSQL version and owner metadata."""
 
     thread_id: str
     logical_path: str

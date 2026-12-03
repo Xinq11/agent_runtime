@@ -1,11 +1,4 @@
-"""Core module hardening tests:
-  1. Zombie `running` run lease heartbeat & auto-recovery (never reaps `paused`)
-  2. SSE `Last-Event-ID` reconnect replay & creator ownership isolation
-  3. Write tool `reconcile(op_key, args, ctx)` callback (done / failed / pending)
-  4. Sub-agent context budget enforcement & DSML leak stripping
-  5. Multi-provider LLM retry (pre-token only), cache-hit metrics, model windows & `/config/model`
-  6. Compaction observability metrics & structured logs
-"""
+"""Runtime lifecycle, scoped recovery, tool identity, and structured observability."""
 
 from __future__ import annotations
 
@@ -14,14 +7,13 @@ from types import SimpleNamespace
 import unittest
 
 import httpx
-from prometheus_client import CollectorRegistry, Counter, Histogram
+from agent_runtime.infra.observability import ObservabilityHub
 
 from agent_runtime import (
     AgentRuntimeApp,
     AuthScope,
     ExecutionContext,
     Message,
-    ReconcileResult,
     RiskLevel,
     SubAgentProfile,
     ToolCall,
@@ -42,36 +34,13 @@ except ImportError:
     from _pg_harness import get_test_store, reset_test_db
 
 
-def _make_metrics_obs():
-    prom = CollectorRegistry()
-    events = []
-    return SimpleNamespace(
-        prom=prom,
-        ttft=Histogram("test_ttft_seconds", "ttft", ["mode"], registry=prom),
-        tokens=Counter("test_tokens", "tokens", ["kind", "mode"], registry=prom),
-        prompt_cache_hit_ratio=Histogram(
-            "test_prompt_cache_hit_ratio",
-            "cache ratio",
-            ["mode"],
-            buckets=(0.0, 0.25, 0.5, 0.75, 1.0),
-            registry=prom,
-        ),
-        compaction_duration=Histogram("test_compaction_dur", "dur", ["trigger"], registry=prom),
-        compactions=Counter("test_compactions", "cnt", ["trigger", "outcome"], registry=prom),
-        llm_retries=Counter("test_llm_retries", "retries", ["mode", "reason"], registry=prom),
-        runs_recovered=Counter("test_runs_recovered", "recovered", ["reason"], registry=prom),
-        events=events,
-        log_event=lambda ev, tr, th, **kw: events.append({"event": ev, "trace_id": tr, "thread_id": th, **kw}),
-    )
-
-
 class TestCoreHardening(unittest.TestCase):
     def setUp(self):
         reset_test_db()
 
     def test_01_zombie_running_run_auto_reaped_while_paused_run_preserved(self):
         store = get_test_store()
-        obs = _make_metrics_obs()
+        obs = ObservabilityHub(get_test_store(), emit_stdout_logs=False)
         runtime = AgentRuntimeApp(store=store, obs=obs)
         scope = AuthScope("u_alice", ("employee",))
 
@@ -103,7 +72,7 @@ class TestCoreHardening(unittest.TestCase):
         old = store.get_run(r1.run_id)
         self.assertEqual(old.status, "failed")
         self.assertEqual(old.error_detail, "stale_run_recovered")
-        self.assertEqual(obs.runs_recovered.labels("conflict_recovery")._value.get(), 1.0)
+        self.assertTrue(any(e.get("reason") == "conflict_recovery" and e["count"] == 1 for e in obs.recent_events))
 
         # Now mark `r2` as `paused` (waiting for human approval) and backdate it far in the past
         runtime.run_service.mark_paused(r2.run_id)
@@ -116,193 +85,47 @@ class TestCoreHardening(unittest.TestCase):
         self.assertEqual(runtime.run_service.reap_stale_runs(stale_after_sec=1.0), 0)
         self.assertEqual(store.get_run(r2.run_id).status, "paused")
 
-    def test_02_sse_last_event_id_reconnect_replay_and_ownership(self):
+    def test_02_run_query_checks_owner_after_live_stream_closes(self):
+        from agent_runtime.api.chat_stream import get_run
         from fastapi import HTTPException
-        from agent_runtime.api.chat_stream import chat_sse, resume_run_events
-        from agent_runtime.api.schemas import ChatRequest
 
-        class StreamModel:
-            def __init__(self):
-                self.config = SimpleNamespace(
-                    api_key="sk-test",
-                    model="deepseek-chat",
-                    effective="deepseek",
-                    public=lambda: {"model": "deepseek-chat", "mode": "deepseek", "has_api_key": True},
-                )
+        async def check():
+            store = get_test_store()
+            class Model:
+                async def generate(self, **kwargs):
+                    return Message("assistant", "persisted")
+            runtime = AgentRuntimeApp(store=store, model=Model())
+            result = await runtime.run_turn("hi", scope=AuthScope("owner"))
+            request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(runtime=runtime)),
+                                      headers={"X-User-Id": "owner"})
+            record = await get_run(result["run_id"], request)
+            self.assertEqual(record["status"], "completed")
+            self.assertEqual(store.list_messages(record["thread_id"])[-1].content, "persisted")
+            request.headers["X-User-Id"] = "other"
+            with self.assertRaises(HTTPException) as denied:
+                await get_run(result["run_id"], request)
+            self.assertEqual(denied.exception.status_code, 404)
+        asyncio.run(check())
 
-            async def generate(self, *, messages, tool_specs, ctx):
-                for idx in range(5):
-                    await ctx.emit("token", {"text": f"part-{idx}"})
-                    await asyncio.sleep(0.01)
-                return Message("assistant", "part-0part-1part-2part-3part-4")
+    def test_03_write_timeout_preserves_business_operation_key(self):
+        keys = []
+        @tool(risk_level=RiskLevel.WRITE, timeout_sec=0.02)
+        async def submit(ctx: ExecutionContext):
+            keys.append(ctx.op_key)
+            await asyncio.Event().wait()
 
+        async def check():
+            app = AgentRuntimeApp(store=get_test_store(), tools=[submit])
+            ctx = ExecutionContext("tr", "thread", AuthScope("owner"), "request")
+            call = ToolCall("order", "submit", {})
+            result = await app.gateway.execute_one(call, ctx)
+            self.assertEqual(result.error_code, "timeout")
+            self.assertEqual(keys, [compute_op_key(ctx, call)])
+        asyncio.run(check())
+
+    def test_04_subagent_applies_context_budget_and_returns_answer(self):
         async def _run():
             store = get_test_store()
-            model = StreamModel()
-            runtime = AgentRuntimeApp(model=model, store=store)
-            fake_app = SimpleNamespace(
-                state=SimpleNamespace(
-                    runtime=runtime,
-                    store=store,
-                    graph=runtime.graph,
-                    obs=runtime.obs,
-                    model=model,
-                )
-            )
-            disconnected = False
-
-            async def _is_disconnected() -> bool:
-                return disconnected
-
-            req_alice = SimpleNamespace(
-                app=fake_app,
-                headers={"X-User-Id": "u_alice", "X-User-Roles": "employee"},
-                is_disconnected=_is_disconnected,
-            )
-            resp = await chat_sse(req_alice, ChatRequest(message="hello", thread_id="th_replay"))
-            aiter = resp.body_iterator.__aiter__()
-            frame1 = await asyncio.wait_for(aiter.__anext__(), timeout=2.0)
-            self.assertIn("id: 1\n", frame1)
-            self.assertIn("event: meta\n", frame1)
-            # Extract run_id from first frame
-            import json as _json
-
-            data_line = next(l for l in frame1.splitlines() if l.startswith("data:"))
-            run_id = _json.loads(data_line[5:].strip())["run_id"]
-
-            # Client disconnects right after frame 1
-            disconnected = True
-            await resp.body_iterator.aclose()
-
-            # Wait for background worker to finish
-            for _ in range(50):
-                if runtime.sse_broker.get(run_id).done:
-                    break
-                await asyncio.sleep(0.02)
-
-            # Reconnect with Last-Event-ID: 1 -> must receive frames 2..done cleanly!
-            async def _not_disconnected() -> bool:
-                return False
-
-            req_reconnect = SimpleNamespace(
-                app=fake_app,
-                headers={"X-User-Id": "u_alice", "X-User-Roles": "employee", "Last-Event-ID": "1"},
-                is_disconnected=_not_disconnected,
-            )
-            replay_resp = await resume_run_events(run_id, req_reconnect)
-            frames = [chunk async for chunk in replay_resp.body_iterator]
-            joined = "".join(frames)
-            self.assertNotIn("id: 1\n", joined)
-            self.assertIn("part-0", joined)
-            self.assertIn("part-4", joined)
-            self.assertIn("event: done\n", joined)
-
-            # Another user CANNOT replay Alice's run events -> 404
-            req_bob = SimpleNamespace(
-                app=fake_app,
-                headers={"X-User-Id": "u_bob", "X-User-Roles": "employee", "Last-Event-ID": "0"},
-                is_disconnected=_not_disconnected,
-            )
-            with self.assertRaises(HTTPException) as ctx_err:
-                await resume_run_events(run_id, req_bob)
-            self.assertEqual(ctx_err.exception.status_code, 404)
-
-            # Evicted stream buffer -> 410 Gone
-            runtime.sse_broker._streams.pop(run_id, None)
-            with self.assertRaises(HTTPException) as gone_err:
-                await resume_run_events(run_id, req_reconnect)
-            self.assertEqual(gone_err.exception.status_code, 410)
-
-        asyncio.run(_run())
-
-    def test_03_write_tool_reconcile_hook_resolves_timeout_without_double_write(self):
-        async def _run():
-            store = get_test_store()
-            scope = AuthScope("u_alice", ("employee",))
-            store.create_thread(scope, "th_rec", "Reconcile Test")
-            ctx = ExecutionContext(
-                trace_id="tr_rec",
-                thread_id="th_rec",
-                request_id="req_rec",
-                auth_scope=scope,
-            )
-
-            write_invocations = {"count": 0}
-            reconcile_mode = {"state": "pending"}
-
-            async def _reconcile_oa(op_key: str, args: dict, rctx: ExecutionContext):
-                if reconcile_mode["state"] == "pending":
-                    return ReconcileResult(status="pending", content="仍在对账中")
-                if reconcile_mode["state"] == "done":
-                    return ReconcileResult(
-                        status="done",
-                        content=f"已对账确认单据 OA-{args['order_id']}",
-                        receipt={"ticket": f"OA-{args['order_id']}"},
-                    )
-                return ReconcileResult(
-                    status="failed",
-                    content="下游确认未受理",
-                    error_code="downstream_rejected",
-                )
-
-            @tool(risk_level=RiskLevel.WRITE, timeout_sec=0.05, reconcile=_reconcile_oa)
-            async def create_oa_order(order_id: str, ctx: ExecutionContext = None) -> str:
-                """Create an OA order (times out first time)."""
-                write_invocations["count"] += 1
-                await asyncio.sleep(0.5)
-                return f"created {order_id}"
-
-            reg = ToolRegistry()
-            reg.register(create_oa_order)
-            reg.freeze()
-            gw = ToolGateway(store=store, registry=reg)
-
-            call = ToolCall(id="call_oa_1", name="create_oa_order", args={"order_id": "2026-01"})
-            # 1st attempt times out -> persisted as `reconcile`
-            res1 = await gw.execute_one(call, ctx)
-            self.assertFalse(res1.ok)
-            self.assertEqual(res1.error_code, "timeout")
-            self.assertEqual(write_invocations["count"], 1)
-
-            # 2nd attempt with pending reconciler -> stays `reconcile`, write NOT re-executed
-            res2 = await gw.execute_one(call, ctx)
-            self.assertFalse(res2.ok)
-            self.assertEqual(res2.error_code, "reconcile")
-            self.assertEqual(write_invocations["count"], 1)
-
-            # 3rd attempt when downstream confirms success -> transitions to `done` cleanly!
-            reconcile_mode["state"] = "done"
-            res3 = await gw.execute_one(call, ctx)
-            self.assertTrue(res3.ok)
-            self.assertIn("OA-2026-01", res3.content)
-            self.assertTrue(res3.metadata.get("reconciled"))
-            self.assertEqual(write_invocations["count"], 1)
-
-            # 4th attempt hits normal idempotent `done` cache without calling handler or reconciler again
-            res4 = await gw.execute_one(call, ctx)
-            self.assertTrue(res4.ok)
-            self.assertTrue(res4.metadata.get("cached"))
-            self.assertEqual(write_invocations["count"], 1)
-
-            # Separate call testing `failed` reconcile outcome via explicit `reconcile_tool_run`
-            call2 = ToolCall(id="call_oa_2", name="create_oa_order", args={"order_id": "2026-02"})
-            res_t = await gw.execute_one(call2, ctx)
-            self.assertEqual(res_t.error_code, "timeout")
-            reconcile_mode["state"] = "failed"
-            op_key_2 = compute_op_key(ctx, call2)
-            res_fail = await gw.reconcile_tool_run(
-                op_key_2, tool_name="create_oa_order", args={"order_id": "2026-02"}, ctx=ctx
-            )
-            self.assertFalse(res_fail.ok)
-            self.assertEqual(res_fail.error_code, "downstream_rejected")
-
-        asyncio.run(_run())
-
-    def test_04_subagent_applies_context_budget_and_strips_dsml_markup(self):
-        async def _run():
-            store = get_test_store()
-            obs = _make_metrics_obs()
-
             @tool(risk_level=RiskLevel.READ)
             def big_lookup(q: str) -> str:
                 """Return a sizable read-only snippet."""
@@ -324,10 +147,7 @@ class TestCoreHardening(unittest.TestCase):
                     seen_msg_counts.append(len(messages))
                     if self.step == 1:
                         return Message("assistant", "", [ToolCall("sub_c1", "big_lookup", {"q": "a"})])
-                    return Message(
-                        "assistant",
-                        "华东区汇总完成。<｜DSML｜function_calls><invoke name=\"big_lookup\"/></｜DSML｜function_calls>",
-                    )
+                    return Message("assistant", "华东区汇总完成。")
 
             profile = SubAgentProfile(
                 subagent_name="analyst",
@@ -345,7 +165,7 @@ class TestCoreHardening(unittest.TestCase):
             )
 
             # Use real ObservabilityHub for span context manager
-            from agent_runtime.infra.plg.hub import ObservabilityHub
+            from agent_runtime.infra.observability import ObservabilityHub
 
             hub = ObservabilityHub(store)
             ans = await run_readonly_subagent(
@@ -357,17 +177,12 @@ class TestCoreHardening(unittest.TestCase):
                 obs=hub,
             )
             self.assertEqual(ans, "华东区汇总完成。")
-            self.assertNotIn("DSML", ans)
-            self.assertTrue(any(e["event"] == "subagent_done" for e in hub.loki_events))
+            self.assertEqual(len(seen_msg_counts), 2)
+            self.assertTrue(any(e["event"] == "subagent_done" for e in hub.recent_events))
 
         asyncio.run(_run())
 
     def test_05_llm_transient_retry_pre_token_safety_cache_metrics_and_multi_provider(self):
-        from fastapi import HTTPException
-        from agent_runtime.api.schemas import ModelConfigUpdateRequest
-        from agent_runtime.api.system import update_model
-        from agent_runtime.framework.core.security import NoopAccessController
-
         # 1. Model context window presets
         self.assertEqual(resolve_model_window("deepseek-chat"), 65536)
         self.assertEqual(resolve_model_window("gpt-4o"), 128000)
@@ -391,7 +206,7 @@ class TestCoreHardening(unittest.TestCase):
             return httpx.Response(200, text=sse_body, request=request)
 
         async def _run_retry():
-            obs = _make_metrics_obs()
+            obs = ObservabilityHub(get_test_store(), emit_stdout_logs=False)
             async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
                 provider = OpenAICompatibleProvider(
                     client,
@@ -408,42 +223,16 @@ class TestCoreHardening(unittest.TestCase):
                 )
             self.assertEqual(msg.content, "你好")
             self.assertEqual(attempts["n"], 3)
-            self.assertEqual(obs.llm_retries.labels("deepseek", "http_429")._value.get(), 1.0)
-            self.assertEqual(obs.llm_retries.labels("deepseek", "http_503")._value.get(), 1.0)
-            # Prompt cache hit ratio 800 / 1000 = 0.8 observed once
-            self.assertAlmostEqual(obs.prompt_cache_hit_ratio.labels("deepseek")._sum.get(), 0.8, places=4)
-
-            # Multi-provider `/config/model` routing
-            fake_req = SimpleNamespace(
-                app=SimpleNamespace(
-                    state=SimpleNamespace(
-                        runtime=SimpleNamespace(
-                            model=provider,
-                            access_controller=NoopAccessController(),
-                            default_identity=lambda: AuthScope("u_admin"),
-                        ),
-                    )
-                ),
-                headers={"X-User-Id": "u_admin"},
-            )
-            pub_qwen = await update_model(
-                fake_req, ModelConfigUpdateRequest(mode="qwen", model="qwen-plus", api_key="sk-qwen")
-            )
-            self.assertEqual(pub_qwen["mode"], "qwen")
-            self.assertIn("dashscope.aliyuncs.com", pub_qwen["base_url"])
-
-            with self.assertRaises(HTTPException) as bad_host:
-                await update_model(
-                    fake_req,
-                    ModelConfigUpdateRequest(mode="compatible", base_url="https://evil.example.com/v1", model="x"),
-                )
-            self.assertEqual(bad_host.exception.status_code, 422)
+            events = obs.recent_events
+            self.assertEqual([e["reason"] for e in events if e["event"] == "llm_retry"], ["http_429", "http_503"])
+            usage, = [e for e in events if e["event"] == "llm_usage"]
+            self.assertEqual((usage["input_tokens"], usage["cache_tokens"]), (1000, 800))
 
         asyncio.run(_run_retry())
 
     def test_06_compaction_emits_duration_and_outcome_metrics(self):
         async def _run():
-            obs = _make_metrics_obs()
+            obs = ObservabilityHub(get_test_store(), emit_stdout_logs=False)
 
             class MemHistory:
                 def __init__(self):
@@ -472,8 +261,9 @@ class TestCoreHardening(unittest.TestCase):
             compactor.schedule(ctx, fixed_tokens=20)
             await compactor.drain()
 
-            self.assertEqual(obs.compactions.labels("soft", "fallback")._value.get(), 1.0)
-            self.assertTrue(any(e["event"] == "context_compacted" for e in obs.events))
+            event, = [e for e in obs.recent_events if e["event"] == "context_compacted"]
+            self.assertEqual((event["trigger"], event["outcome"]), ("soft", "fallback"))
+            self.assertGreaterEqual(event["duration_ms"], 0)
 
         asyncio.run(_run())
 
@@ -494,9 +284,6 @@ class TestCoreHardening(unittest.TestCase):
                 if action == "tool:list" and resource.id == "hidden_tool":
                     return AccessDecision(allowed=False, reason="hidden")
                 return AccessDecision(allowed=True)
-
-            def policy_rev(self, scope):
-                return 1
 
         async def _run():
             store = get_test_store()
