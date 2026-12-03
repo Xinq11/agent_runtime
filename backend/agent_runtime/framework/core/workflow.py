@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 import time
 from typing import Any, Optional
@@ -52,10 +53,13 @@ def build_agent_loop(
     mw = middlewares or MiddlewareChain()
     compactor = compactor or SessionCompactor(store, model, budget or ContextBudget())
 
-    async def run(state, *, ctx: ExecutionContext):
+    async def run(ctx: ExecutionContext, *, resume=False):
         counts = {}
+        messages = []
+        step = 0
+        fixed_tokens = estimate_tokens(system_prompt) + 4
         ctx.attachment_hashes = await asyncio.to_thread(store.latest_attachment_hashes, ctx.thread_id)
-        if state.get("resume"):
+        if resume:
             turn = await asyncio.to_thread(store.list_turn_messages, ctx.thread_id, ctx.trace_id)
             user = next((m for m in turn if m.role == "user"), None)
             if user is not None:
@@ -65,14 +69,15 @@ def build_agent_loop(
                 raise ValueError("找不到已持久化的待审批工具调用")
             message = assistants[-1]
             if not message.tool_calls:
-                return {**state, "final_answer": message.content}
-            state["step"] = int(message.metadata.get("model_step", len(assistants)))
+                return {"messages": messages, "step": step, "final_answer": message.content}
+            step = int(message.metadata.get("model_step", len(assistants)))
             completed = {m.tool_call_id for m in turn if m.role == "tool" and m.msg_id > message.msg_id}
         else:
             message = None
             completed = set()
 
         async def generate(step_num, retry, already_retried):
+            nonlocal fixed_tokens
             async with open_span_async(
                 obs,
                 trace_id=ctx.trace_id,
@@ -99,7 +104,6 @@ def build_agent_loop(
                         }
                     )
 
-            state["fixed_tokens"] = fixed_tokens
             model_cfg = getattr(model, "config", None)
             mode_name = getattr(model_cfg, "effective", "custom")
             model_name = ctx.model_name or getattr(model_cfg, "model", type(model).__name__)
@@ -153,7 +157,7 @@ def build_agent_loop(
             await asyncio.to_thread(
                 store.save_turn_messages, ctx.thread_id, ctx.trace_id, [msg], step_key=f"model:{step_num}"
             )
-            state["messages"].append(asdict(msg))
+            messages.append(asdict(msg))
             return msg
 
         async def dispatch(message, step):
@@ -189,96 +193,62 @@ def build_agent_loop(
             return []
 
         final, tickets, step = await run_model_tool_loop(
-            ctx, generate, dispatch, step=state["step"], pending=message
+            ctx, generate, dispatch, step=step, pending=message
         )
-        state["step"] = step
+        result = {"messages": messages, "step": step, "fixed_tokens": fixed_tokens}
         if tickets:
-            return {**state, "__interrupt__": tickets}
+            return {**result, "__interrupt__": tickets}
         async with open_span_async(obs, trace_id=ctx.trace_id, operation_name="after_agent",
                                    parent_span_id=ctx.parent_span_id):
-            compactor.schedule(ctx, state.get("fixed_tokens", estimate_tokens(system_prompt) + 4))
+            compactor.schedule(ctx, fixed_tokens)
             await mw.run_after_turn(final.content, ctx)
         log_event(obs, "turn_done", ctx.trace_id, ctx.thread_id)
-        return {**state, "final_answer": final.content}
+        return {**result, "final_answer": final.content}
     return run
 
 
-async def invoke_phase(
-    execute: Any,
-    store: Any,
-    payload: Any,
-    trace: str,
-    start_ms: int,
-    *,
-    obs: Optional[Any] = None,
-    is_resume: bool = False,
-) -> dict:
-    """Record spans for one execution or approval-resume phase."""
+@asynccontextmanager
+async def trace_phase(store, ctx, start_ms, *, obs=None, is_resume=False):
+    """Observe a phase without owning its execution or return value."""
+    trace = ctx.trace_id
     root_id = f"{trace}_root"
-    if not is_resume:
-        async with open_span_async(
-            obs,
-            trace_id=trace,
-            operation_name="chat",
-            span_id=root_id,
-            start_ms=start_ms,
-        ) as root_sp:
-            if root_sp is not None:
-                result = await execute(payload)
-                root_sp.status = "paused" if result.get("__interrupt__") else "ok"
-                return result
-            # Fallback when `obs` is omitted in lightweight callers
-            root = SpanRecord(trace, root_id, None, "agent-runtime", "chat", start_ms, 0)
-            try:
-                result = await execute(payload)
-                root.status = "paused" if result.get("__interrupt__") else "ok"
-                return result
-            except asyncio.CancelledError:
-                root.status = "cancelled"
-                raise
-            except BaseException:
-                root.status = "error"
-                raise
-            finally:
-                root.duration_ms = max(1, int(time.time() * 1000) - start_ms)
-                await persist_span(store, root)
-
-    # Approval resume phase: record human-wait interval separately so `gapRow` never counts
-    # human review time as scheduling overhead, and update root span status cleanly.
-    resume_ms = int(time.time() * 1000)
-    existing = await asyncio.to_thread(read_spans, store, trace)
+    phase_start = int(time.time() * 1000) if is_resume else start_ms
+    existing = await asyncio.to_thread(read_spans, store, trace) if is_resume else []
     prev_root = next((span for span in existing or () if span.span_id == root_id), None)
     if prev_root is not None:
         wait_start = prev_root.start_ms + max(1, prev_root.duration_ms)
-        if resume_ms > wait_start:
+        if phase_start > wait_start:
             await persist_span(store, SpanRecord(
                 trace, uid("sp")[:13], root_id, "agent-runtime", "approval_wait",
-                wait_start, resume_ms - wait_start, "ok",
+                wait_start, phase_start - wait_start, "ok",
             ))
 
-    terminal_status = "error"
+    phase = SpanRecord(trace, uid("sp") if is_resume else root_id,
+                       root_id if is_resume else None, "agent-runtime",
+                       "approval_resume" if is_resume else "chat", phase_start, 0)
     try:
         async with open_span_async(
-            obs,
-            trace_id=trace,
-            operation_name="approval_resume",
-            parent_span_id=root_id,
-            start_ms=resume_ms,
-        ) as res_sp:
-            result = await execute(payload)
-            terminal_status = "paused" if result.get("__interrupt__") else "ok"
-            if res_sp is not None:
-                res_sp.status = terminal_status
-            return result
-    except asyncio.CancelledError:
-        terminal_status = "cancelled"
-        raise
+            obs, trace_id=trace, operation_name=phase.operation_name,
+            span_id=phase.span_id, parent_span_id=phase.parent_span_id, start_ms=phase_start,
+        ) as observed:
+            if observed is not None:
+                phase = observed
+            try:
+                yield phase
+            except asyncio.CancelledError:
+                phase.status = "cancelled"
+                raise
+            except BaseException:
+                phase.status = "error"
+                raise
+            finally:
+                if observed is None:
+                    phase.duration_ms = max(1, int(time.time() * 1000) - phase_start)
+                    await persist_span(store, phase)
     finally:
-        # A failed read cannot establish the original start time. Keep the stored root intact.
-        if existing is not None:
-            end_ms = int(time.time() * 1000)
+        if is_resume and existing is not None:
             root_start = prev_root.start_ms if prev_root is not None else start_ms
             await persist_span(store, SpanRecord(
                 trace, root_id, None, "agent-runtime", "chat", root_start,
-                max(1, end_ms - root_start), terminal_status,
+                max(1, int(time.time() * 1000) - root_start), phase.status,
             ))

@@ -47,7 +47,7 @@ from agent_runtime.framework.core.security import (
 from agent_runtime.framework.core.workflow import (
     DEFAULT_SYSTEM_PROMPT,
     build_agent_loop,
-    invoke_phase,
+    trace_phase,
 )
 from agent_runtime.framework.tools.builtins import register_immutable_builtin_tools
 from agent_runtime.framework.tools.gateway import ToolGateway
@@ -319,35 +319,21 @@ class AgentRuntimeApp:
         ctx.run_id = run.run_id
         return ctx, run
 
-    async def execute_run_state(
-        self,
-        *,
-        run_id: str,
-        scope: AuthScope,
-        thread_id: str,
-        trace_id: str,
-        request_id: str,
-        start_ms: Optional[int] = None,
-        user_text: Optional[str] = None,
-        attachment_hashes: Optional[Dict[str, str]] = None,
-    ) -> Dict[str, Any]:
-        """Execute the turn for both the Python SDK and the SSE endpoint."""
-        ctx = ExecutionContext(trace_id, thread_id, scope, request_id, run_id=run_id,
-                               attachment_hashes=attachment_hashes or {})
-        return await self._run_phase(ctx, user_text=user_text, start_ms=start_ms)
-
-    async def _run_phase(self, request_ctx, *, user_text=None, review_id=None, start_ms=None):
+    async def execute_run_state(self, request_ctx, *, user_text=None, review_id=None, start_ms=None):
         """Own the task and lease until graph output and its durable status are recorded."""
+        if self._stopping:
+            if review_id:
+                await asyncio.to_thread(self.store.finish_approval_resume, request_ctx.run_id,
+                                        review_id, "paused", review_id)
+            else:
+                await asyncio.to_thread(self.run_service.mark_finished, request_ctx.run_id, status="cancelled")
+            raise CapacityExceeded("服务正在关闭")
         service = self.run_service
         run_id, trace_id = request_ctx.run_id, request_ctx.trace_id
         start_ms = start_ms if start_ms is not None else int(time.time() * 1000)
         ctx = replace(request_ctx, on_event=partial(self._dispatch_event, request_listener=request_ctx.on_event),
                       is_cancelled=lambda: request_ctx.check_cancelled() or bool(run_id and service.is_cancelled(run_id)),
                       parent_span_id=request_ctx.parent_span_id or f"{trace_id}_root")
-        payload = dict(run_id=run_id, thread_id=ctx.thread_id, trace_id=trace_id, request_id=ctx.request_id,
-                       scope=asdict(ctx.auth_scope), messages=[], step=0, start_ms=start_ms)
-        if review_id:
-            payload["resume"] = True
         if run_id:
             service.attach_task(run_id, asyncio.current_task())
         cancelled = {"run_id": run_id, "status": "cancelled", "final_answer": ""}
@@ -365,8 +351,10 @@ class AgentRuntimeApp:
                     await asyncio.to_thread(self.store.record_turn_start, ctx.thread_id, trace_id,
                                             user_text, attachment_hashes=ctx.attachment_hashes)
                     await ctx.emit("message_saved", {"trace_id": trace_id})
-                result = await invoke_phase(partial(self.execute_loop, ctx=ctx), self.store, payload, trace_id, start_ms,
-                                            obs=self.obs, is_resume=bool(review_id))
+                async with trace_phase(self.store, ctx, start_ms, obs=self.obs,
+                                       is_resume=bool(review_id)) as phase:
+                    result = await self.execute_loop(ctx, resume=bool(review_id))
+                    phase.status = "paused" if result.get("__interrupt__") else "ok"
             except Exception as exc:
                 if run_id:
                     try:
@@ -399,6 +387,10 @@ class AgentRuntimeApp:
                         return cancelled
                     raise RunStateError("运行状态已变更")
                 result.update(run_id=run_id, status=status)
+            result.update(thread_id=ctx.thread_id, trace_id=trace_id, request_id=ctx.request_id,
+                          scope=asdict(ctx.auth_scope), start_ms=start_ms)
+            if review_id:
+                result["resume"] = True
             return result
         except asyncio.CancelledError:
             if run_id and review_id:
@@ -427,7 +419,7 @@ class AgentRuntimeApp:
             ctx, _ = await self.prepare_turn_run(
                 user_text, ctx=ctx, thread_id=thread_id, scope=scope, request_id=request_id,
             )
-            return await self._run_phase(ctx, user_text=user_text)
+            return await self.execute_run_state(ctx, user_text=user_text)
 
     async def abort_run(
         self,
@@ -478,9 +470,17 @@ class AgentRuntimeApp:
     async def start_approval_resume(self, ticket, decision, start=None):
         # Disconnecting the SDK or HTTP caller does not cancel an accepted decision.
         async def handoff():
+            if self._stopping:
+                raise CapacityExceeded("服务正在关闭")
             async with self.run_capacity.slot() as hold:
                 await asyncio.to_thread(self.store.begin_approval_resume, ticket.run_id, decision)
+                if self._stopping:
+                    return {"run_id": ticket.run_id, "status": "paused"}
                 claim = await asyncio.to_thread(self.store.acquire_approval_execution, ticket.run_id, ticket.review_id)
+                if self._stopping:
+                    await asyncio.to_thread(self.store.finish_approval_resume, ticket.run_id,
+                                            ticket.review_id, "paused", ticket.review_id)
+                    raise CapacityExceeded("服务正在关闭")
                 if start is not None:
                     return await start(claim, hold)
                 return await self.execute_resume(ticket, claim)
@@ -513,6 +513,9 @@ class AgentRuntimeApp:
     async def shutdown(self):
         self._stopping = True
         await self.run_service.shutdown()
+        if self._approval_owners:
+            await asyncio.gather(*self._approval_owners, return_exceptions=True)
+        await self.gateway.sync_calls.drain()
         await self.compactor.drain()
 
     def _own_approval(self, coroutine):
@@ -531,4 +534,4 @@ class AgentRuntimeApp:
     async def execute_resume(self, ticket, claim):
         scope, trace_id, request_id = claim
         ctx = ExecutionContext(trace_id, ticket.thread_id, AuthScope(**scope), request_id, run_id=ticket.run_id)
-        return await self._run_phase(ctx, review_id=ticket.review_id)
+        return await self.execute_run_state(ctx, review_id=ticket.review_id)

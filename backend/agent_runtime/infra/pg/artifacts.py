@@ -10,6 +10,7 @@ import time
 from typing import List, Optional, Tuple
 
 from agent_runtime.framework.core.config import uid
+from agent_runtime.framework.core.contracts.artifacts import MAX_FILES_PER_THREAD
 from agent_runtime.framework.core.contracts import ToolOutputBlob, WorkspaceFileRecord
 
 
@@ -132,12 +133,14 @@ class PgArtifactsMixin:
         *,
         actor_id: str,
         content_type: str = "text/plain; charset=utf-8",
+        run_id: Optional[str] = None,
     ) -> WorkspaceFileRecord:
         raw = content.encode("utf-8")
         return self.write_workspace_binary(
             thread_id,
             logical_path,
             raw,
+            run_id=run_id,
             extracted_text=content,
             is_binary=False,
             actor_id=actor_id,
@@ -154,8 +157,9 @@ class PgArtifactsMixin:
         is_binary: bool,
         actor_id: str,
         content_type: str = "application/octet-stream",
-        max_files_per_thread: int = 50,
+        max_files_per_thread: int = MAX_FILES_PER_THREAD,
         expected_thread_created_at: Optional[datetime] = None,
+        run_id: Optional[str] = None,
     ) -> WorkspaceFileRecord:
         # Check the per-thread quota before writing files to disk
         with self.transaction() as cur:
@@ -180,8 +184,13 @@ class PgArtifactsMixin:
             with self.transaction() as cur:
                 cur.execute("SELECT actor_id, created_at FROM agent_threads WHERE thread_id=%s FOR UPDATE", (thread_id,))
                 thread = cur.fetchone()
-                if thread is None or (expected_thread_created_at is not None and thread != (actor_id, expected_thread_created_at)):
+                if thread is None or thread[0] != actor_id or (expected_thread_created_at is not None and thread[1] != expected_thread_created_at):
                     raise LookupError("对话不存在")
+                if run_id is not None:
+                    cur.execute("SELECT 1 FROM agent_runs WHERE run_id=%s AND thread_id=%s AND actor_id=%s AND status='running' FOR SHARE",
+                                (run_id, thread_id, actor_id))
+                    if cur.fetchone() is None:
+                        raise LookupError("原运行已结束或会话已删除")
                 cur.execute(
                     "SELECT oss_key, extracted_oss_key, sha256 FROM workspace_files WHERE thread_id=%s AND logical_path=%s FOR UPDATE",
                     (thread_id, logical_path),

@@ -31,3 +31,13 @@ class WorkspaceFileRecord:
     updated_by: str = ""
     extracted_oss_key: Optional[str] = None
     extracted_chars: int = 0
+
+
+    def public(self) -> dict:
+        return {name: getattr(self, name) for name in (
+            "logical_path", "version", "sha256", "size_bytes",
+            "content_type", "extracted_chars", "updated_by",
+        )}
+
+
+MAX_FILES_PER_THREAD = 50

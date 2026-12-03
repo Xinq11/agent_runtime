@@ -181,6 +181,7 @@ def register_immutable_builtin_tools(
             path,
             content,
             actor_id=ctx.auth_scope.user_id,
+            run_id=ctx.run_id or None,
             content_type=content_type,
         )
         receipt = {

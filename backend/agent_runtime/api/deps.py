@@ -32,8 +32,10 @@ def _get_resolver(req: Request):
 
 async def caller_scope_async(req: Request) -> AuthScope:
     """Resolve caller identity asynchronously (supports both sync and async IdentityResolver)."""
+    # 从req中提取身份信息
     resolver = _get_resolver(req)
     try:
+        # 获取具体的AuthScope
         return await resolve_identity_async(resolver, req)
     except AuthenticationError as exc:
         raise HTTPException(401, str(exc)) from exc

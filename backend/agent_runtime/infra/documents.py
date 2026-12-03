@@ -21,7 +21,7 @@ from urllib.parse import quote
 import zipfile
 
 MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024  # 10 MiB
-MAX_FILES_PER_THREAD = 50
+from agent_runtime.framework.core.contracts.artifacts import MAX_FILES_PER_THREAD
 MAX_EXTRACTED_CHARS = 200_000
 
 MAX_ZIP_ENTRIES = 2000

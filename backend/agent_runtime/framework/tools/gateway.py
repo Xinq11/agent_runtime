@@ -13,7 +13,7 @@ import httpx
 
 from agent_runtime.framework.core.contracts import ApprovalTicket
 
-from agent_runtime.framework.core.config import call_sync_or_async, log_event, open_span_async
+from agent_runtime.framework.core.config import SyncToolCalls, log_event, open_span_async
 from agent_runtime.framework.core.contracts import (
     ExecutionContext,
     RiskLevel,
@@ -129,6 +129,7 @@ class ToolGateway:
     ):
         if max_result_tokens < 1 or loop_limit < 1:
             raise ValueError("tool budgets must be positive")
+        self.sync_calls = SyncToolCalls()
         self.store = store
         self.registry = registry
         self.tracer = tracer
@@ -291,7 +292,7 @@ class ToolGateway:
                     raise asyncio.CancelledError("Run ended before write dispatch")
             receipt_key = op_key
             try:
-                value = await asyncio.wait_for(call_sync_or_async(spec.handler, args, child), spec.timeout_sec)
+                value = await asyncio.wait_for(self.sync_calls.invoke(spec.handler, args, child), spec.timeout_sec)
             except asyncio.CancelledError:
                 raise
             except WriteReconciliationRequired as exc:

@@ -9,6 +9,10 @@ import inspect
 import logging
 import os
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar, copy_context
+from functools import partial
 from typing import Any, AsyncIterator, Dict, Optional
 from uuid import uuid4
 
@@ -21,11 +25,57 @@ def uid(prefix: str) -> str:
     return f"{prefix}_{uuid4().hex}"
 
 
+_sync_limit = int(os.getenv("AGENT_MAX_SYNC_CALLS", "16"))
+if _sync_limit < 1:
+    raise ValueError("AGENT_MAX_SYNC_CALLS must be positive")
+_sync_slots = threading.BoundedSemaphore(_sync_limit)
+_sync_executor = ThreadPoolExecutor(max_workers=_sync_limit, thread_name_prefix="agent-tool")
+_sync_owner = ContextVar("sync_tool_owner", default=None)
+
+
+class SyncToolCalls:
+    def __init__(self):
+        self.pending = set()
+
+    async def invoke(self, fn, *args, **kwargs):
+        token = _sync_owner.set(self)
+        try:
+            return await call_sync_or_async(fn, *args, **kwargs)
+        finally:
+            _sync_owner.reset(token)
+
+    async def drain(self):
+        if self.pending:
+            await asyncio.shield(asyncio.gather(*self.pending, return_exceptions=True))
+
+
 async def call_sync_or_async(fn: Any, *args: Any, **kwargs: Any) -> Any:
-    """Invoke a sync or async callable without blocking the event loop."""
+    """Keep control operations independent of bounded synchronous tool execution."""
     if inspect.iscoroutinefunction(fn):
         return await fn(*args, **kwargs)
-    val = await asyncio.to_thread(fn, *args, **kwargs)
+    owner = _sync_owner.get()
+    if owner is None:
+        val = await asyncio.to_thread(fn, *args, **kwargs)
+    else:
+        from agent_runtime.framework.core.capacity import CapacityExceeded
+        if not _sync_slots.acquire(blocking=False):
+            raise CapacityExceeded("同步工具调用名额已满，请稍后重试")
+        try:
+            future = asyncio.get_running_loop().run_in_executor(
+                _sync_executor, copy_context().run, partial(fn, *args, **kwargs))
+        except BaseException:
+            _sync_slots.release()
+            raise
+        owner.pending.add(future)
+
+        def finished(future):
+            _sync_slots.release()
+            owner.pending.discard(future)
+            if not future.cancelled():
+                future.exception()
+
+        future.add_done_callback(finished)
+        val = await asyncio.shield(future)
     return await val if inspect.isawaitable(val) else val
 
 

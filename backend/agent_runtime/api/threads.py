@@ -142,18 +142,6 @@ async def delete_thread(thread_id: str, req: Request):
     return {"ok": True, "thread_id": thread_id}
 
 
-def _public_workspace_file(rec) -> dict:
-    return {
-        "logical_path": rec.logical_path,
-        "version": rec.version,
-        "sha256": rec.sha256,
-        "size_bytes": rec.size_bytes,
-        "content_type": rec.content_type,
-        "extracted_chars": rec.extracted_chars,
-        "updated_by": rec.updated_by,
-    }
-
-
 @router.get("/threads/{thread_id}/files", summary="列出当前会话工作区文件（含上传附件与生成报告）")
 async def list_thread_files(thread_id: str, req: Request):
     scope = await caller_scope_async(req)
@@ -164,7 +152,7 @@ async def list_thread_files(thread_id: str, req: Request):
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
     files = await asyncio.to_thread(store.list_workspace_files, thread_id)
-    rows = await visible_files(req, scope, thread_id, [_public_workspace_file(f) for f in files])
+    rows = await visible_files(req, scope, thread_id, [f.public() for f in files])
     return {"thread_id": thread_id, "files": rows}
 
 
@@ -241,7 +229,7 @@ async def upload_thread_file(thread_id: str, req: Request, file: UploadFile = Fi
         size_bytes=rec.size_bytes,
         extracted_chars=rec.extracted_chars,
     )
-    return {"ok": True, "file": _public_workspace_file(rec)}
+    return {"ok": True, "file": rec.public()}
 
 
 router.add_api_route(

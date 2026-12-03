@@ -195,9 +195,10 @@ async def chat_sse(req: Request, body: ChatRequest):
     text = body.message
     if not isinstance(text, str) or not text.strip():
         raise HTTPException(422, "message 不能为空")
-
+    # 获取当前请求的调用者身份
     scope = await caller_scope_async(req)
     runtime = req.app.state.runtime
+    # 限流 并发量控制
     with capacity_response():
         async with runtime.run_capacity.slot() as hold:
             return await _start_chat(runtime, body, scope, hold)
@@ -208,6 +209,7 @@ async def _start_chat(runtime, body, scope, hold):
     run_service = runtime.run_service
 
     try:
+        # 封装运行时输入
         ctx, run_rec = await runtime.prepare_turn_run(
             text,
             scope=scope,
@@ -220,7 +222,8 @@ async def _start_chat(runtime, body, scope, hold):
         headers = {"Location": f"../runs/{quote(exc.run_id, safe='')}"} if exc.run_id else None
         raise HTTPException(409, str(exc), headers=headers) from exc
 
-    tid, trace, request_id = ctx.thread_id, ctx.trace_id, ctx.request_id
+    tid, trace = ctx.thread_id, ctx.trace_id
+    ctx.attachment_hashes = body.attachment_hashes or {}
 
     async def _on_cancel() -> None:
         await asyncio.to_thread(run_service.mark_finished, run_rec.run_id, status="cancelled")
@@ -234,15 +237,7 @@ async def _start_chat(runtime, body, scope, hold):
         hold_until_done=hold,
         thread_id=tid,
         trace_id=trace,
-        execute_fn=lambda: runtime.execute_run_state(
-            run_id=run_rec.run_id,
-            scope=scope,
-            thread_id=tid,
-            trace_id=trace,
-            request_id=request_id,
-            user_text=text,
-            attachment_hashes=body.attachment_hashes,
-        ),
+        execute_fn=lambda: runtime.execute_run_state(ctx, user_text=text),
         require_api_key=True,
         on_unentered_cancel=_on_cancel,
         on_unentered_error=_on_error,

@@ -324,7 +324,7 @@ class PgSessionsMixin:
                ORDER BY (decision='pending') DESC, expires_at DESC LIMIT 50""",
             args,
         )
-        workspace_files = [asdict(f) for f in self.list_workspace_files(resolved_tid)]
+        workspace_files = [f.public() for f in self.list_workspace_files(resolved_tid)]
         return {
             "thread_id": resolved_tid,
             "trace_id": target,

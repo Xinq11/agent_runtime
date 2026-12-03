@@ -88,6 +88,7 @@ def import_symbol(spec: str) -> Any:
 
 async def resolve_identity_async(resolver: IdentityResolver, context: Any) -> AuthScope:
     try:
+        # 获取具体的身份信息，可二开定制接入
         scope = await call_sync_or_async(resolver.resolve, context)
     except AuthenticationError:
         raise
