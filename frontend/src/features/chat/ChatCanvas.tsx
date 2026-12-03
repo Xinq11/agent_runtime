@@ -303,6 +303,12 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
                     />
                   )}
 
+                  {isStreamingCurrent && !item.content.trim() && !item.approval && (
+                    <p role="status" className="px-0.5 text-[14px]" style={{ color: "var(--ink-muted)" }}>
+                      生成中...
+                    </p>
+                  )}
+
                   {item.content && (
                     <div className="px-0.5">
                       <MarkdownContent content={item.content} />
