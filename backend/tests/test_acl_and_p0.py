@@ -307,6 +307,9 @@ class TestPluggableAclAndP0Fixes(unittest.TestCase):
 
             resolver = HeaderIdentityResolver()
             self.assertEqual(resolver.resolve({}).user_id, "default")
+            limited = HeaderIdentityResolver(default_scope=AuthScope("default", allowed_tools=("read",), allow_write=False))
+            named = limited.resolve({"X-User-Id": "alice", "X-User-Roles": "employee"})
+            self.assertEqual(named, AuthScope("alice", roles=("employee",), allowed_tools=("read",), allow_write=False))
             with self.assertRaises(AuthenticationError):
                 resolver.resolve({"X-User-Id": "   "})
             with self.assertRaises(AuthenticationError):
@@ -513,6 +516,45 @@ class TestPluggableAclAndP0Fixes(unittest.TestCase):
             self.assertEqual(client.delete(base + "/files", params={"path": path}).status_code, 200)
             self.assertEqual(client.get(base + "/files/download", params=pins[0]).status_code, 404)
 
+    def test_pending_upload_cannot_restore_a_deleted_thread(self):
+        import httpx
+        from agent_runtime.infra.documents import parse_uploaded_document
+
+        async def check():
+            runtime = AgentRuntimeApp(store=get_test_store(), model=EchoTestModel())
+            transport = httpx.ASGITransport(app=_make_http_app(runtime))
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                for recreate in (False, True):
+                    entered, release = asyncio.Event(), asyncio.Event()
+                    async def parse(name, raw):
+                        entered.set()
+                        await release.wait()
+                        return parse_uploaded_document(name, raw)
+
+                    runtime.document_parser = parse
+                    tid = uid("thread")
+                    base = "/api/v1/threads/" + tid
+                    draft = {"thread_id": tid}
+                    (await client.post("/api/v1/threads", json=draft)).raise_for_status()
+                    upload = asyncio.create_task(client.post(base + "/files", files={"file": ("late.txt", b"late")}))
+                    try:
+                        await asyncio.wait_for(entered.wait(), 2)
+                        (await client.delete(base)).raise_for_status()
+                        if recreate:
+                            (await client.post("/api/v1/threads", json=draft)).raise_for_status()
+                    finally:
+                        release.set()
+                    self.assertEqual((await upload).status_code, 404)
+                    files = await client.get(base + "/files")
+                    if recreate:
+                        self.assertEqual(files.json()["files"], [])
+                    else:
+                        self.assertEqual(files.status_code, 404)
+                        late = await client.post(base + "/files", files={"file": ("next.txt", b"next")})
+                        self.assertEqual(late.status_code, 404)
+
+        asyncio.run(check())
+
     def test_upload_only_thread_and_historical_attachment_download(self):
         from agent_runtime.api import chat_stream
         model_prompts = []
@@ -530,6 +572,7 @@ class TestPluggableAclAndP0Fixes(unittest.TestCase):
         base = "/api/v1/threads/documents"
         endpoint = base + "/files"
         with TestClient(api, headers={"X-User-Id": "owner"}) as client:
+            client.post("/api/v1/threads", json={"thread_id": "documents"}).raise_for_status()
             def upload(content):
                 res = client.post(endpoint, files={"file": ("report.txt", content)})
                 res.raise_for_status()
@@ -622,6 +665,7 @@ class TestPluggableAclAndP0Fixes(unittest.TestCase):
         alice_h = {"X-User-Id": "u_alice", "X-User-Roles": "employee"}
         bob_h = {"X-User-Id": "u_bob", "X-User-Roles": "employee"}
         tid = "th_files_1"
+        client.post("/api/v1/threads", headers=alice_h, json={"thread_id": tid}).raise_for_status()
 
         doc_buf = io.BytesIO()
         doc = Document()

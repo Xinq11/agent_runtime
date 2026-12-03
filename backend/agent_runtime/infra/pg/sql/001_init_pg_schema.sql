@@ -51,6 +51,9 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS model_name text NOT NULL DEFAULT '';
+ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS depth integer NOT NULL DEFAULT 0,
+                       ADD COLUMN IF NOT EXISTS max_depth integer NOT NULL DEFAULT 1;
 CREATE INDEX IF NOT EXISTS agent_runs_request_lookup
     ON agent_runs (actor_id, thread_id, request_id, created_at DESC, run_id DESC);
 CREATE INDEX IF NOT EXISTS agent_runs_by_thread
@@ -90,9 +93,9 @@ CREATE TABLE IF NOT EXISTS tool_outputs (
     total_chars integer NOT NULL CHECK (total_chars >= 0),
     expires_at timestamptz NOT NULL,
     oss_key text,
-    thread_id text REFERENCES agent_threads ON DELETE CASCADE,
-    UNIQUE (resource_owner, ref_id)
+    thread_id text REFERENCES agent_threads ON DELETE CASCADE
 );
+ALTER TABLE tool_outputs DROP CONSTRAINT IF EXISTS tool_outputs_resource_owner_ref_id_key;
 CREATE INDEX IF NOT EXISTS tool_outputs_expiry
     ON tool_outputs (expires_at);
 

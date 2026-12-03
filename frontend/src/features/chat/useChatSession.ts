@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   abortChatRun,
   cancelMessageFeedback,
+  createDraftThread,
   deleteThread,
   downloadThreadFile,
   fetchAppMeta,
@@ -67,7 +68,8 @@ export function useChatSession() {
   const [items, setItems] = useState<ChatTurnItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
-  const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
+  const selectedTrace = useRef<string | null>(null);
+  const snapshotRequest = useRef(0);
   const [stateSnap, setStateSnap] = useState<RuntimeStateSnapshot | null>(null);
   const [appMeta, setAppMeta] = useState<AppMeta | null>(null);
   const [modelConfig, setModelConfig] = useState<ModelConfig>({
@@ -77,35 +79,38 @@ export function useChatSession() {
     has_api_key: false,
   });
 
-  const refreshAll = useCallback(
-    async (tid = activeThreadId, trId = selectedTraceId, draft = isDraftThread) => {
-    try {
-      const [ths, meta] = await Promise.all([
-        fetchThreads(),
-        fetchAppMeta().catch(() => null),
-      ]);
-      if (meta?.model_config) setModelConfig(meta.model_config);
-      setThreads(ths);
-      if (meta) setAppMeta(meta);
-      if (!draft) {
-        const snap = await fetchRuntimeState(tid, trId);
-        if (activeThreadIdRef.current === tid) setStateSnap(snap);
-        return snap;
-      } else {
-        if (activeThreadIdRef.current === tid) setStateSnap(null);
-        return null;
-      }
-    } catch {
-      // Backend may still be booting
-      return null;
-    }
-    },
-    [activeThreadId, isDraftThread, selectedTraceId]
-  );
+  const refreshCatalog = async () => {
+    const [threads, meta] = await Promise.all([
+      fetchThreads().catch(() => null),
+      fetchAppMeta().catch(() => null),
+    ]);
+    if (threads) setThreads(threads);
+    if (meta) setAppMeta(meta);
+    if (meta?.model_config) setModelConfig(meta.model_config);
+  };
 
-  useEffect(() => {
-    refreshAll();
-  }, [refreshAll]);
+  const loadSnapshot = async (tid: string, trace: string | null, signal?: AbortSignal) => {
+    const request = ++snapshotRequest.current;
+    const snap = await fetchRuntimeState(tid, trace, undefined, signal);
+    if (!signal?.aborted && request === snapshotRequest.current &&
+        tid === activeThreadIdRef.current && trace === selectedTrace.current) {
+      setStateSnap(snap);
+    }
+    return snap;
+  };
+
+  const refreshSnapshot = (tid: string) => loadSnapshot(tid, selectedTrace.current).catch(() => null);
+
+  const selectTrace = (trace: string) => {
+    if (selectedTrace.current === trace) return;
+    selectedTrace.current = trace;
+    return refreshSnapshot(activeThreadIdRef.current);
+  };
+
+  const refreshAll = async (tid: string) => {
+    const [snap] = await Promise.all([refreshSnapshot(tid), refreshCatalog()]);
+    return snap;
+  };
 
   const selectThread = async (threadId: string): Promise<void> => {
     cancelClientStream();
@@ -117,11 +122,11 @@ export function useChatSession() {
     setIsDraftThread(false);
     setLoading(true);
     setActiveRunId(null);
-    setSelectedTraceId(null);
+    selectedTrace.current = null;
     setStateSnap(null);
     setItems([]);
     try {
-      const snap = await fetchRuntimeState(threadId, null, undefined, ctrl.signal);
+      const snap = await loadSnapshot(threadId, null, ctrl.signal);
       const msgs = await fetchThreadMessages(threadId);
       if (ctrl.signal.aborted) return;
 
@@ -130,7 +135,6 @@ export function useChatSession() {
         setActiveRunId(snap.active_run.run_id);
       }
       setItems(rebuilt);
-      setStateSnap(snap);
       if (snap.active_run?.status === "running") {
         setActiveRunId(snap.active_run.run_id);
         await recoverFromHistory(snap.active_run.run_id, threadId, () => {}, ctrl.signal);
@@ -147,6 +151,7 @@ export function useChatSession() {
   };
 
   useEffect(() => {
+    void refreshCatalog();
     let previous: string | null = null;
     try { previous = sessionStorage.getItem(threadStorageKey); } catch { /* storage disabled */ }
     if (previous) void selectThread(previous);
@@ -164,7 +169,7 @@ export function useChatSession() {
     setLoading(false);
     setActiveRunId(null);
     setItems([]);
-    setSelectedTraceId(null);
+    selectedTrace.current = null;
     setStateSnap(null);
     setComposerFocusNonce((n) => n + 1);
   };
@@ -239,9 +244,9 @@ export function useChatSession() {
           }
           if (event === "meta") {
             if (typeof data.run_id === "string" && data.run_id) setActiveRunId(data.run_id);
-            if (typeof data.trace_id === "string") {
+            if (typeof data.trace_id === "string" && data.trace_id !== turnTraceId) {
               turnTraceId = data.trace_id;
-              setSelectedTraceId(data.trace_id);
+              selectTrace(data.trace_id);
             }
           }
           if (event === "error" && data.error_code === "attachment_version_unavailable") attachmentRejected = true;
@@ -262,7 +267,7 @@ export function useChatSession() {
         if (!saved) setItems(prev => prev.filter(item => item.id !== userId));
         setLoading(false);
         if (!pausedOnApproval) setActiveRunId(null);
-        await refreshAll(targetThreadId, turnTraceId, false);
+        await refreshAll(targetThreadId);
       } else {
         const ths = await fetchThreads().catch(() => null);
         if (ths) setThreads(ths);
@@ -291,7 +296,7 @@ export function useChatSession() {
     setLoading(true);
     if (ticket.run_id) setActiveRunId(ticket.run_id);
     let nextInterrupted = false;
-    let resumedTraceId: string | null = selectedTraceId;
+    let resumedTraceId: string | null = null;
 
     try {
       await streamApprovalResumeSSE({
@@ -302,9 +307,9 @@ export function useChatSession() {
         signal: ctrl.signal,
         onEvent: (event, data) => {
           if (ctrl.signal.aborted || activeThreadIdRef.current !== ticket.thread_id) return;
-          if (typeof data.trace_id === "string" && data.trace_id) {
+          if (typeof data.trace_id === "string" && data.trace_id && data.trace_id !== resumedTraceId) {
             resumedTraceId = data.trace_id;
-            setSelectedTraceId(data.trace_id);
+            selectTrace(data.trace_id);
           }
           if (event === "approval_required") {
             nextInterrupted = true;
@@ -324,7 +329,7 @@ export function useChatSession() {
       }));
     }
     if (ctrl.signal.aborted) return;
-    const snap = await refreshAll(ticket.thread_id, resumedTraceId, false);
+    const snap = await refreshAll(ticket.thread_id);
     if (ctrl.signal.aborted || activeThreadIdRef.current !== ticket.thread_id) return;
     if (!nextInterrupted) {
       const receipt = snap?.approvals.find(a => a.review_id === ticket.review_id);
@@ -377,13 +382,15 @@ export function useChatSession() {
     return null;
   };
 
-  const uploadAttachment = async (file: File) => {
-    const tid = activeThreadIdRef.current;
+  const uploadAttachment = async (file: File, firstInBatch: boolean) => {
+    // A multi-file selection keeps the callback from its original composer.
+    const tid = activeThreadId;
+    if (isDraftThread && firstInBatch) await createDraftThread(tid);
     const uploaded = await uploadThreadFile(tid, file);
     if (activeThreadIdRef.current === tid) {
       rememberThread(tid);
       setIsDraftThread(false);
-      await refreshAll(tid, selectedTraceId, false);
+      await refreshAll(tid);
     }
     return uploaded;
   };
@@ -404,12 +411,11 @@ export function useChatSession() {
     composerFocusNonce,
     items,
     loading,
-    selectedTraceId,
     stateSnap,
     modelConfig,
     appMeta,
-    setSelectedTraceId,
-    refreshAll,
+    selectTrace,
+    refreshInspector: () => isDraftThread ? Promise.resolve(null) : refreshSnapshot(activeThreadId),
     selectThread,
     newThread,
     removeThread,

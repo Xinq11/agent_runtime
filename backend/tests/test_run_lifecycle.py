@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from fastapi import HTTPException
 
-from agent_runtime import AgentRuntimeApp, ApprovalDecision, AuthScope, Message, RiskLevel, RunRecord, ToolCall, tool
+from agent_runtime import AgentRuntimeApp, ApprovalDecision, AuthScope, ExecutionContext, Message, RiskLevel, RunRecord, ToolCall, tool
 from agent_runtime.api.chat_stream import chat_sse
 from agent_runtime.api.schemas import ChatRequest
 from agent_runtime.framework.core.runs import RunConflictError, RunStateError
@@ -23,6 +23,52 @@ class TestRunLifecycle(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.store = reset_test_db()
         self.scope = AuthScope("u_alice", ("employee",))
+
+    async def test_approval_handoff_preserves_nesting_limits(self):
+        observed = []
+        @tool(risk_level=RiskLevel.HIGH_RISK)
+        def confirm() -> str:
+            return "ok"
+
+        class Model:
+            async def generate(self, *, ctx, messages, **kwargs):
+                observed.append((ctx.depth, ctx.max_depth))
+                if messages[-1].role == "tool":
+                    return Message("assistant", "done")
+                return Message("assistant", "", [ToolCall("confirm", "confirm", {})])
+
+        scope = AuthScope("owner", allowed_tools=("confirm",))
+        for depth, limit in [(0, 0), (1, 2)]:
+            tid = f"nested-{depth}"
+            ctx = ExecutionContext(tid, tid, scope, tid, depth=depth, max_depth=limit)
+            first = AgentRuntimeApp(model=Model(), tools=[confirm], store=self.store)
+            paused = await first.run_turn("confirm", ctx=ctx)
+            resumed = AgentRuntimeApp(model=Model(), tools=[confirm], store=self.store)
+            decision = ApprovalDecision(paused["__interrupt__"][0]["review_id"], True, scope.user_id)
+            done = await resumed.resume_approval(thread_id=tid, scope=scope, decision=decision)
+            self.assertEqual(done["status"], "completed")
+            self.assertEqual(observed[-2:], [(depth, limit)] * 2)
+            await resumed.compactor.drain()
+
+    async def test_stale_compactor_returns_durable_summary_and_reports_skipped_write(self):
+        from agent_runtime.framework.context.compaction import SessionCompactor
+        from agent_runtime.framework.context.memory import ContextBudget
+        from agent_runtime.infra.observability import ObservabilityHub
+
+        tid = "summary-conflict"
+        self.store.create_thread(self.scope, tid, tid)
+        for trace in ("first", "second"):
+            self.store.record_turn_start(tid, trace, trace)
+        messages = self.store.list_messages(tid)
+        obs = ObservabilityHub(self.store, emit_stdout_logs=False)
+        compactor = SessionCompactor(self.store, None, ContextBudget(), obs=obs)
+        ctx = ExecutionContext("trace", tid, self.scope, "req")
+        winner = await compactor._fold(ctx, "", 0, messages[:1], persist=True)
+        self.assertTrue(obs.recent_events[-1]["persisted"])
+        stale = await compactor._fold(ctx, "", 0, messages, persist=True)
+        self.assertFalse(obs.recent_events[-1]["persisted"])
+        self.assertEqual(stale, winner)
+        self.assertEqual(stale, self.store.get_summary(tid))
 
     async def test_abort_while_sync_write_is_in_flight_preserves_reconciliation_key(self):
         entered, release, committed = threading.Event(), threading.Event(), threading.Event()

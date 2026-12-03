@@ -67,6 +67,9 @@ class RunRecord:
     status: str = "running"  # running | paused | completed | cancelled | failed
     cancel_requested_at: Optional[float] = None
     error_detail: Optional[str] = None
+    model_name: str = ""
+    depth: int = 0
+    max_depth: int = 1
 
 
 @dataclass

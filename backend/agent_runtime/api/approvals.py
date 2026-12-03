@@ -5,7 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Request
 
 from agent_runtime.api.chat_stream import stream_run_sse
-from agent_runtime.api.deps import caller_scope_async
+from agent_runtime.api.deps import caller_scope_async, capacity_response
 from agent_runtime.api.schemas import ApprovalResumeRequest
 from agent_runtime.framework.context.memory import ContextWindowExceeded
 from agent_runtime.framework.core.contracts import ApprovalDecision, ModelNotConfiguredError
@@ -31,10 +31,11 @@ async def resume_approval_sse(review_id: str, req: Request, body: ApprovalResume
 
     decision = ApprovalDecision(review_id, body.approved, scope.user_id, body.reason)
 
-    async def open_stream(claim):
+    async def open_stream(claim, hold):
         return stream_run_sse(
             runtime,
             run_id=ticket.run_id,
+            hold_until_done=hold,
             thread_id=ticket.thread_id,
             execute_fn=lambda: runtime.execute_resume(ticket, claim),
             passthru_errors=(RunStateError, ValueError, ModelNotConfiguredError, ContextWindowExceeded),
@@ -42,7 +43,8 @@ async def resume_approval_sse(review_id: str, req: Request, body: ApprovalResume
         )
 
     try:
-        return await runtime.start_approval_resume(ticket, decision, open_stream)
+        with capacity_response():
+            return await runtime.start_approval_resume(ticket, decision, open_stream)
     except ApprovalExpiredError as exc:
         raise HTTPException(410, str(exc)) from exc
     except (RunStateError, ValueError) as exc:

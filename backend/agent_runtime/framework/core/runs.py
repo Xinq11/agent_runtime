@@ -136,6 +136,9 @@ class RunService:
         trace_id: str,
         request_id: str,
         run_id: Optional[str] = None,
+        model_name: str = "",
+        depth: int = 0,
+        max_depth: int = 1,
     ) -> RunRecord:
         rid = run_id or uid("run")
         rec = RunRecord(
@@ -145,6 +148,9 @@ class RunService:
             trace_id=trace_id,
             request_id=request_id,
             status="running",
+            model_name=model_name,
+            depth=depth,
+            max_depth=max_depth,
         )
         ok, err = self.store.create_run(rec, scope=scope)
         if not ok:

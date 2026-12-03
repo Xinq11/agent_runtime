@@ -50,7 +50,7 @@ interface ChatCanvasProps {
   onSend: SendChatMessage;
   onAbort?: (runId?: string) => void;
   onRemoveFile: (path: string, draftSha256: string) => Promise<void>;
-  onUploadFile: (file: File) => Promise<WorkspaceFileSummary>;
+  onUploadFile: (file: File, firstInBatch: boolean) => Promise<WorkspaceFileSummary>;
   onDownloadFile: (path: string, sha256?: string) => Promise<void>;
   onApprovalDecision: (itemId: string, ticket: ApprovalTicket, approved: boolean) => void;
   onSetFeedback: (

@@ -208,6 +208,13 @@ async def run_bounded_model_step(
     if ctx.check_cancelled():
         raise asyncio.CancelledError("Run cancelled by user")
     ctx.prompt_tokens = None
+    listener = ctx.on_event
+    review_output = mw is not None and mw.reviews_model_output
+    if review_output and listener is not None:
+        async def before_review(event):
+            if event.event != "token":
+                await listener(event)
+        ctx.on_event = before_review
     try:
         msg = await invoke_model_step(model=model, messages=messages, options=options, ctx=ctx)
     except TruncatedToolRequest:
@@ -216,6 +223,8 @@ async def run_bounded_model_step(
         if not options.can_retry_truncation(step=step, max_steps=max_steps, already_retried=already_retried):
             raise
         return None
+    finally:
+        ctx.on_event = listener
     if ctx.check_cancelled():
         raise asyncio.CancelledError("Run cancelled by user")
     if mw is not None:
@@ -229,6 +238,8 @@ async def run_bounded_model_step(
         msg = replace(msg, tool_calls=[
             replace(call, id=f"{batch_id}_{index}") for index, call in enumerate(msg.tool_calls)
         ])
+    if review_output and ctx.depth == 0 and msg.content:
+        await ctx.emit("token", {"text": msg.content})
     return msg
 
 async def run_model_tool_loop(ctx, generate, dispatch, *, step=0, pending=None):

@@ -211,12 +211,12 @@ class PgSessionsMixin:
 
     def save_summary_if_current(
         self, thread_id: str, summary_text: str, covered_up_to_msg_id: int, *, expected_cursor: Optional[int]
-    ) -> None:
+    ) -> bool:
         with self.transaction() as cur:
             # Reject stale workers, including after thread deletion/recreation.
             cur.execute("SELECT 1 FROM agent_threads WHERE thread_id=%s FOR UPDATE", (thread_id,))
             if not cur.fetchone():
-                return
+                return False
             cur.execute(
                 """INSERT INTO session_summaries (thread_id,summary_text,covered_up_to_msg_id)
                    SELECT %s,%s,%s WHERE EXISTS (
@@ -237,6 +237,7 @@ class PgSessionsMixin:
                     expected_cursor,
                 ),
             )
+            return cur.rowcount == 1
 
     def delete_thread(self, scope: AuthScope, thread_id: str) -> bool:
         """Delete a thread and all dependent messages, traces, spans, runs, approvals, and artifacts."""
@@ -263,14 +264,6 @@ class PgSessionsMixin:
                 "DELETE FROM agent_spans WHERE trace_id IN (SELECT trace_id FROM runtime_traces WHERE thread_id=%s)",
                 (thread_id,),
             )
-            cur.execute("DELETE FROM tool_outputs WHERE thread_id=%s", (thread_id,))
-            cur.execute("DELETE FROM tool_approvals WHERE thread_id=%s", (thread_id,))
-            cur.execute("DELETE FROM agent_runs WHERE thread_id=%s", (thread_id,))
-            cur.execute("DELETE FROM workspace_files WHERE thread_id=%s", (thread_id,))
-            cur.execute("DELETE FROM message_feedback WHERE thread_id=%s", (thread_id,))
-            cur.execute("DELETE FROM runtime_traces WHERE thread_id=%s", (thread_id,))
-            cur.execute("DELETE FROM session_summaries WHERE thread_id=%s", (thread_id,))
-            cur.execute("DELETE FROM session_messages WHERE thread_id=%s", (thread_id,))
             cur.execute(
                 "DELETE FROM agent_threads WHERE thread_id=%s AND actor_id=%s",
                 (thread_id, scope.user_id),

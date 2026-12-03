@@ -12,7 +12,7 @@ interface ComposerProps {
   onSend: SendChatMessage;
   onAbort?: () => void;
   onRemoveFile: (path: string, draftSha256: string) => Promise<void>;
-  onUploadFile?: (file: File) => Promise<WorkspaceFileSummary>;
+  onUploadFile?: (file: File, firstInBatch: boolean) => Promise<WorkspaceFileSummary>;
 }
 
 function formatBytes(bytes: number): string {
@@ -83,8 +83,8 @@ export const Composer: React.FC<ComposerProps> = ({
     setUploading(true);
     setUploadError("");
     try {
-      for (const file of files) {
-        const uploaded = await onUploadFile(file);
+      for (const [index, file] of files.entries()) {
+        const uploaded = await onUploadFile(file, index === 0);
         setAttachments((prev) => {
           const path = uploaded.logical_path || file.name;
           const filtered = prev.filter((a) => a.logical_path !== path);

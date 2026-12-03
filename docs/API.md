@@ -21,7 +21,8 @@
   - `409`：同一会话已有运行中/待审批 Run、或审批单状态冲突/已取消；
   - `413`：会话附件超过 10 MiB 体积上限；
   - `422`：请求体校验失败（如空消息、不支持的附件类型或非法路径）；
-  - `503`：外部/自定义权限控制器异常（fail-closed 拒绝服务）。
+  - `429`：自带 Nginx 入口收到同一来源 IP 的过多提交请求。
+  - `503`：运行或附件处理名额已满时附带 `Retry-After`。外部权限控制器异常时也会返回此状态码。
 
 ---
 
@@ -84,6 +85,8 @@
 ```
 成功时返回 `200 text/event-stream`。同一会话已有执行中或待审批的 Run 时，提交返回 `409`。客户端应保留会话 ID，收到 `meta` 后保存运行和 Trace ID。连接中断时先查询运行状态，避免再次提交同一条业务消息。
 
+新对话、审批恢复和附件上传在各自并发名额用尽时返回 HTTP `503`，响应头 `Retry-After` 使用秒数。客户端可在该时间后重试原请求。此次拒绝发生在创建运行、保存审批决定或接收附件正文之前。
+
 #### SSE v1 事件
 
 按空行分隔事件，解析 `data` 中的 JSON 信封，通过 `type` 和 `payload` 驱动界面。运行状态和最终消息可以从 PostgreSQL 对应的查询接口恢复。
@@ -143,7 +146,7 @@
 - `POST /api/v1/threads/{thread_id}/feedback` → 保存或更新点赞/点踩记录（入 PG `message_feedback` 表，按 `(thread_id, actor_id, trace_id)` 互斥幂等更新），请求体：`{ "trace_id": string, "rating": "up" | "down", "reason"?: string, "msg_id"?: number, "answer_excerpt"?: string }`。
 - `DELETE /api/v1/threads/{thread_id}/feedback/{trace_id}` → 取消指定回复的点赞/点踩记录。
 - `GET /api/v1/threads/{thread_id}/files` → 列出当前会话工作区文件（含用户上传附件与 Agent `write` 生成的报告，带版本与大小）。
-- `POST /api/v1/threads/{thread_id}/files` 接收 `multipart/form-data` 的 `file` 字段。单文件上限 10 MiB，支持文本、PDF、DOCX、XLSX 和 PNG/JPEG/WebP。原件写入本地文件目录，可提取的文档文本用于 `read` 分页。PDF 默认和文本模式都附对应的原页图，每次最多两页。使用返回的 next_offset 继续读取，或指定从 1 开始的页码。
+- `POST /api/v1/threads/{thread_id}/files` 接收 `multipart/form-data` 的 `file` 字段。新草稿首次上传前，先调用 `POST /api/v1/threads` 创建会话。同一批附件共用该会话。会话在上传期间被删除时，接口返回 `404`。单文件上限 10 MiB，支持文本、PDF、DOCX、XLSX 和 PNG/JPEG/WebP。原件写入本地文件目录，可提取的文档文本用于 `read` 分页。PDF 默认和文本模式都附对应的原页图，每次最多两页。使用返回的 next_offset 继续读取，或指定从 1 开始的页码。
 - 上传成功后会话即出现在历史列表。上传响应包含 `file.sha256`。HTTP 客户端可直接发送 `{"message":"请核对这张收据","thread_id":"会话 ID","attachment_hashes":{"uploads/receipt.png":"上传返回的 64 位摘要"}}`。Python 调用方通过 `ExecutionContext.attachment_hashes` 传入相同映射。历史消息的 `metadata.attachment_hashes` 保留发送时引用的内容。下载时传 `path` 和 `sha256` 可取指定内容，只传 `path` 则取当前版本。显式删除文件或整个会话会同时删除归档版本。
 - 同名文件覆盖时保留被消息引用的版本，并额外保留刚被覆盖的版本供草稿发送。更早且未被引用的草稿随下次覆盖回收。提交已回收版本时，SSE 错误事件和运行查询返回 `error_code=attachment_version_unavailable`。工作台在当前标签页保留正文，刷新后可重新选文件发送。
 - 对话内置工具 `read` 按路径默认读取最近一次在消息中发送的版本。传 `version=latest` 读取工作区当前内容，传历史消息中的完整 SHA-256 读取指定版本。

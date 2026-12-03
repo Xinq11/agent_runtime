@@ -25,7 +25,7 @@ class EnterpriseExpensePlugin(AgentPlugin):
     )
 
     def __init__(self, *, approval_writes: Optional[List[Dict[str, Any]]] = None) -> None:
-        self.approval_writes = approval_writes if approval_writes is not None else []
+        self.approval_writes = approval_writes
         self._rag_provider = ExpenseRagProvider()
         self._skill_provider = ExpenseSkillProvider()
 

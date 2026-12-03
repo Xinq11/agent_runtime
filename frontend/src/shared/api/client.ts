@@ -84,6 +84,13 @@ export async function cancelMessageFeedback(
   return res.json();
 }
 
+export async function createDraftThread(threadId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/threads`, {
+    method: "POST", headers: JSON_HEADERS, body: JSON.stringify({thread_id: threadId}),
+  });
+  await requireOk(res);
+}
+
 export async function uploadThreadFile(
   threadId: string,
   file: File

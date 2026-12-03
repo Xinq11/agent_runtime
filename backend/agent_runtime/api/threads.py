@@ -8,8 +8,9 @@ from dataclasses import asdict
 
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response
+from fastapi.routing import APIRoute
 
-from agent_runtime.api.deps import caller_scope_async, require_access_async, visible_files
+from agent_runtime.api.deps import caller_scope_async, capacity_response, require_access_async, visible_files
 from agent_runtime.api.schemas import CreateThreadRequest, MessageFeedbackRequest
 from agent_runtime.framework.core.config import log_event, call_sync_or_async, uid
 from agent_runtime.framework.core.security.models import workspace_resource
@@ -167,9 +168,34 @@ async def list_thread_files(thread_id: str, req: Request):
     return {"thread_id": thread_id, "files": rows}
 
 
-@router.post("/threads/{thread_id}/files", summary="上传附件到当前会话工作区（支持图片、文本与 PDF/Word/Excel）")
+class _UploadRoute(APIRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def upload(request: Request):
+            # FastAPI consumes multipart data before entering the endpoint.
+            with capacity_response():
+                async with request.app.state.runtime.upload_capacity.slot() as hold:
+                    task = asyncio.create_task(handle(request))
+                    hold(task)
+                    try:
+                        return await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        # A synchronous parser or file write may still be using the upload.
+                        await asyncio.gather(task, return_exceptions=True)
+                        raise
+
+        return upload
+
+
 async def upload_thread_file(thread_id: str, req: Request, file: UploadFile = File(...)):
     scope = await caller_scope_async(req)
+    runtime = req.app.state.runtime
+    store = runtime.store
+    try:
+        thread = await asyncio.to_thread(store.own_thread, scope, thread_id)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
     raw = await file.read(MAX_ATTACHMENT_BYTES + 1)
     if len(raw) > MAX_ATTACHMENT_BYTES:
         raise HTTPException(
@@ -188,13 +214,6 @@ async def upload_thread_file(thread_id: str, req: Request, file: UploadFile = Fi
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     await require_access_async(req, scope, "artifact:write", workspace_resource(thread_id, logical_path))
-    runtime = req.app.state.runtime
-    store = runtime.store
-    try:
-        await asyncio.to_thread(store.create_thread, scope, thread_id, "新对话")
-    except LookupError as exc:
-        raise HTTPException(404, str(exc)) from exc
-
     try:
         rec = await asyncio.to_thread(
             store.write_workspace_binary,
@@ -206,7 +225,10 @@ async def upload_thread_file(thread_id: str, req: Request, file: UploadFile = Fi
             actor_id=scope.user_id,
             content_type=parsed.content_type,
             max_files_per_thread=MAX_FILES_PER_THREAD,
+            expected_thread_created_at=thread["created_at"],
         )
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -220,6 +242,12 @@ async def upload_thread_file(thread_id: str, req: Request, file: UploadFile = Fi
         extracted_chars=rec.extracted_chars,
     )
     return {"ok": True, "file": _public_workspace_file(rec)}
+
+
+router.add_api_route(
+    "/threads/{thread_id}/files", upload_thread_file, methods=["POST"], route_class_override=_UploadRoute,
+    summary="上传附件到当前会话工作区（支持图片、文本与 PDF/Word/Excel）",
+)
 
 
 @router.get("/threads/{thread_id}/files/download", summary="下载当前会话工作区文件（原样安全下载）")

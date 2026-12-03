@@ -65,10 +65,9 @@ export default function App() {
         onApprovalDecision={session.decideApproval}
         onSetFeedback={session.setFeedback}
         onInspectTrace={(trId) => {
-          session.setSelectedTraceId(trId);
+          session.selectTrace(trId);
           setInspectorTab("trace");
           setInspectorOpen(true);
-          session.refreshAll(session.activeThreadId, trId, false);
         }}
       />
 
@@ -81,13 +80,8 @@ export default function App() {
         threadTitle={session.activeThreadTitle}
         isDraftThread={session.isDraftThread}
         state={session.stateSnap}
-        onRefresh={() =>
-          session.refreshAll(session.activeThreadId, session.selectedTraceId, session.isDraftThread)
-        }
-        onSelectTrace={(trId) => {
-          session.setSelectedTraceId(trId);
-          session.refreshAll(session.activeThreadId, trId, false);
-        }}
+        onRefresh={session.refreshInspector}
+        onSelectTrace={session.selectTrace}
       />
     </div>
   );

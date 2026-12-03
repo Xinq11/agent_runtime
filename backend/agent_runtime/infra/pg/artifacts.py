@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import datetime
 import hashlib
 import os
 import time
@@ -154,6 +155,7 @@ class PgArtifactsMixin:
         actor_id: str,
         content_type: str = "application/octet-stream",
         max_files_per_thread: int = 50,
+        expected_thread_created_at: Optional[datetime] = None,
     ) -> WorkspaceFileRecord:
         # Check the per-thread quota before writing files to disk
         with self.transaction() as cur:
@@ -176,7 +178,10 @@ class PgArtifactsMixin:
             if is_binary:
                 self.oss.put_text(extracted_oss_key, extracted_text)
             with self.transaction() as cur:
-                cur.execute("SELECT thread_id FROM agent_threads WHERE thread_id=%s FOR UPDATE", (thread_id,))
+                cur.execute("SELECT actor_id, created_at FROM agent_threads WHERE thread_id=%s FOR UPDATE", (thread_id,))
+                thread = cur.fetchone()
+                if thread is None or (expected_thread_created_at is not None and thread != (actor_id, expected_thread_created_at)):
+                    raise LookupError("对话不存在")
                 cur.execute(
                     "SELECT oss_key, extracted_oss_key, sha256 FROM workspace_files WHERE thread_id=%s AND logical_path=%s FOR UPDATE",
                     (thread_id, logical_path),

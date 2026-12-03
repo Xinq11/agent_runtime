@@ -18,6 +18,77 @@ const {ChartBlock} = require('../src/shared/components/ChartBlock.tsx');
 const {createElement} = require('react');
 const {renderToString} = require('react-dom/server');
 
+test('done replaces the streamed draft with the accepted final answer', () => {
+  const turns = [{id: 'reply', content: 'draft', activities: []}];
+  for (const answer of ['reviewed', '']) {
+    assert.equal(applyStreamEventToItem(turns, 'reply', 'done', {answer})[0].content, answer);
+  }
+});
+
+test('selecting two traces applies only the latest snapshot, even when it arrives first', async (t) => {
+  const react = require('react');
+  const {useChatSession} = require('../src/features/chat/useChatSession.ts');
+  const applied = [];
+  const useState = react.useState;
+  t.mock.method(react, 'useState', initial => {
+    const [value, setValue] = useState(initial);
+    return [value, next => {
+      if (next?.trace_id) applied.push(next.trace_id);
+      setValue(next);
+    }];
+  });
+  let session;
+  function CaptureSession() { session = useChatSession(); return null; }
+  renderToString(createElement(CaptureSession));
+  const pending = new Map();
+  t.mock.method(globalThis, 'fetch', url => new Promise(resolve => {
+    const trace = new URL(url, 'http://local').searchParams.get('trace_id');
+    assert.ok(trace && !pending.has(trace));
+    pending.set(trace, () => resolve(Response.json({trace_id: trace})));
+  }));
+  const first = session.selectTrace('A');
+  const second = session.selectTrace('B');
+  session.selectTrace('B');
+  pending.get('B')();
+  await second;
+  pending.get('A')();
+  await first;
+  assert.deepEqual(applied, ['B']);
+});
+
+test('uploads queued by one composer stay in its thread after navigation', async (t) => {
+  const {useChatSession} = require('../src/features/chat/useChatSession.ts');
+  const {File} = require('node:buffer');
+  let session;
+  function CaptureSession() {
+    session = useChatSession();
+    return null;
+  }
+  renderToString(createElement(CaptureSession));
+  const {activeThreadId, uploadAttachment} = session;
+  const urls = [];
+  let finishFirst;
+  const firstPending = new Promise(resolve => { finishFirst = resolve; });
+  t.mock.method(globalThis, 'fetch', async (url, {body}) => {
+    urls.push(url);
+    if (url === '/api/v1/threads') {
+      assert.equal(JSON.parse(body).thread_id, activeThreadId);
+      return Response.json({thread_id: activeThreadId});
+    }
+    if (urls.length === 2) await firstPending;
+    return Response.json({file: {logical_path: body.get('file').name}});
+  });
+  const batch = (async () => {
+    for (const [index, name] of ['first.png', 'second.png'].entries()) {
+      await uploadAttachment(new File([], name), index === 0);
+    }
+  })();
+  session.newThread();
+  finishFirst();
+  await batch;
+  assert.deepEqual(urls, ['/api/v1/threads', ...Array(2).fill(`/api/v1/threads/${activeThreadId}/files`)]);
+});
+
 test('chart cards render object titles and ignore malformed display labels', () => {
   const title = {text: 'Q3 费用'};
   for (const chart of [

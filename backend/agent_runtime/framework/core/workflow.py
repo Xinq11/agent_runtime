@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import asdict
 import time
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Optional
 
 
 from agent_runtime.framework.context.compaction import SessionCompactor
@@ -13,7 +13,6 @@ from agent_runtime.framework.context.memory import ContextBudget
 from agent_runtime.framework.context.session_request import prepare_session_request
 from agent_runtime.framework.core.config import log_event, open_span_async, persist_span, read_spans, uid
 from agent_runtime.framework.core.contracts import (
-    AuthScope,
     ExecutionContext,
     RiskLevel,
     SpanRecord,
@@ -36,27 +35,6 @@ _FINAL_STEP_CONVERGENCE_NOTICE = (
 )
 
 
-def run_context(
-    state: Dict[str, Any],
-    *,
-    on_event: Optional[Any] = None,
-    cancel_checker: Optional[Callable[[str], bool]] = None,
-) -> ExecutionContext:
-    rid = str(state.get("run_id") or "")
-    raw_scope = state["scope"]
-    scope = AuthScope(**{k: v for k, v in raw_scope.items() if k in AuthScope.__dataclass_fields__})
-    return ExecutionContext(
-        trace_id=state["trace_id"],
-        thread_id=state["thread_id"],
-        request_id=state["request_id"],
-        run_id=rid,
-        auth_scope=scope,
-        on_event=on_event,
-        parent_span_id=state["trace_id"] + "_root",
-        is_cancelled=(lambda: cancel_checker(rid)) if (cancel_checker and rid) else None,
-    )
-
-
 def build_agent_loop(
     *,
     store: Any,
@@ -68,16 +46,13 @@ def build_agent_loop(
     budget: Optional[ContextBudget] = None,
     compactor: Optional[SessionCompactor] = None,
     max_steps: int = 8,
-    on_event: Optional[Any] = None,
-    cancel_checker: Optional[Callable[[str], bool]] = None,
     access_controller: Optional[Any] = None,
 ):
     """Assemble a PG-backed agent turn with durable tool results."""
     mw = middlewares or MiddlewareChain()
     compactor = compactor or SessionCompactor(store, model, budget or ContextBudget())
 
-    async def run(state):
-        ctx = run_context(state, on_event=on_event, cancel_checker=cancel_checker)
+    async def run(state, *, ctx: ExecutionContext):
         counts = {}
         ctx.attachment_hashes = await asyncio.to_thread(store.latest_attachment_hashes, ctx.thread_id)
         if state.get("resume"):
@@ -127,7 +102,7 @@ def build_agent_loop(
             state["fixed_tokens"] = fixed_tokens
             model_cfg = getattr(model, "config", None)
             mode_name = getattr(model_cfg, "effective", "custom")
-            model_name = getattr(model_cfg, "model", type(model).__name__)
+            model_name = ctx.model_name or getattr(model_cfg, "model", type(model).__name__)
 
             async with open_span_async(
                 obs,

@@ -17,6 +17,33 @@ from tests._pg_harness import reset_test_db
 
 
 class ModelLoopTests(unittest.IsolatedAsyncioTestCase):
+    async def test_model_review_applies_before_streaming_to_app_and_request(self):
+        store = reset_test_db()
+        models, app_events, request_events = [], [], []
+
+        class Model:
+            async def generate(self, *, messages, tool_specs, ctx):
+                models.append(ctx.model_name)
+                await ctx.emit("token", {"text": "draft"})
+                return Message("assistant", "draft")
+
+        class Review(AgentMiddleware):
+            async def after_model(self, response, ctx):
+                return Message("assistant", "reviewed")
+
+        app = AgentRuntimeApp(model=Model(), store=store, middlewares=[Review()], on_event=app_events.append)
+        ctx = ExecutionContext("trace", "review", AuthScope("reader"), "request",
+                               model_name="chosen-model", on_event=request_events.append)
+        result = await app.run_turn("check", ctx=ctx)
+        await app.compactor.drain()
+        self.assertEqual(models, ["chosen-model"])
+        self.assertEqual(store.get_run(result["run_id"]).model_name, "chosen-model")
+        self.assertEqual(result["final_answer"], "reviewed")
+        self.assertEqual(store.list_messages("review")[-1].content, "reviewed")
+        self.assertEqual(request_events, app_events)
+        self.assertEqual([e.data["text"] for e in request_events if e.event == "token"], ["reviewed"])
+        self.assertEqual(request_events[0].event, "message_saved")
+
     async def test_same_provider_id_yields_separate_writes_receipts_and_events(self):
         store = reset_test_db()
         writes, events, requests = [], [], []

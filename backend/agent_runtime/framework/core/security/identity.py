@@ -9,6 +9,7 @@ The SDK ships zero built-in role hierarchies or gateway signature schemes:
 
 from __future__ import annotations
 
+from dataclasses import replace
 import os
 from typing import Any, Optional
 
@@ -39,7 +40,7 @@ class HeaderIdentityResolver:
             if raw_roles is not None
             else self._default_scope.roles
         )
-        return AuthScope(user_id=raw_user.strip(), roles=roles, attrs=self._default_scope.attrs)
+        return replace(self._default_scope, user_id=raw_user.strip(), roles=roles)
 
 
 def load_identity_resolver(

@@ -1,11 +1,12 @@
 """Regression coverage for the two compaction thresholds and user-turn boundaries."""
 import asyncio
+from dataclasses import replace
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from agent_runtime.framework.context.compaction import SessionCompactor
 from agent_runtime.framework.context.memory import ContextBudget
-from agent_runtime.framework.core.contracts import AuthScope, ExecutionContext, Message, ToolCall
+from agent_runtime.framework.core.contracts import AuthScope, ExecutionContext, Message, ToolCall, estimate_tokens
 
 
 class History:
@@ -78,12 +79,15 @@ class TestContextCompaction(unittest.IsolatedAsyncioTestCase):
         async def summarize(**kwargs):
             started.set()
             await release.wait()
+            kwargs["ctx"].check_cancelled()
             return Message("assistant", "先前任务已核验")
 
         model = AsyncMock()
         model.config = None
         model.generate.side_effect = summarize
         self.compactor.model = model
+        parent_cancel_check = Mock(return_value=False)
+        self.ctx.is_cancelled = parent_cancel_check
         self.compactor.schedule(self.ctx, fixed_tokens=100)
         await asyncio.wait_for(started.wait(), 2)
         self.compactor.schedule(self.ctx, fixed_tokens=100)
@@ -98,6 +102,43 @@ class TestContextCompaction(unittest.IsolatedAsyncioTestCase):
         self.assertIn("先前任务已核验", inputs[1].content)
         self.assertEqual(stats["summary_cursor"], 4)
         model.generate.assert_awaited_once()
+        parent_cancel_check.assert_not_called()
+        self.assertIs(self.ctx.is_cancelled, parent_cancel_check)
+
+    async def test_full_summary_leaves_room_for_new_receipt_on_fallback(self):
+        self.store.summary = ("原约束：人民币。" + "x" * 400, 1)
+        self.store.messages = [
+            Message("user", "提交审批", msg_id=2),
+            Message("tool", "x" * 4800, msg_id=3),
+            Message("assistant", "审批回执 APR-731", msg_id=4),
+            Message("user", "回执号是多少？", msg_id=5),
+        ]
+        model = AsyncMock()
+        model.config = None
+        model.generate.side_effect = RuntimeError("summarizer unavailable")
+        self.compactor.model = model
+        with self.assertLogs("agent_runtime.framework.context.compaction", level="WARNING"):
+            self.compactor.schedule(self.ctx, fixed_tokens=20)
+            await self.compactor.drain()
+        summary, cursor, recent = await self.compactor.load("thread")
+        self.assertEqual(cursor, 4)
+        self.assertIn("人民币", summary)
+        self.assertIn("APR-731", summary)
+        self.assertLessEqual(estimate_tokens(summary), self.budget.max_summary_tokens)
+        self.assertEqual([m.msg_id for m in recent], [5])
+
+    async def test_zero_summary_budget_keeps_durable_history(self):
+        self.compactor.budget = replace(self.budget, max_summary_tokens=0)
+        self.store.messages = [
+            Message("user", "x" * 6000, msg_id=1),
+            Message("user", "next", msg_id=2),
+        ]
+        self.compactor.schedule(self.ctx, fixed_tokens=20)
+        await self.compactor.drain()
+        self.assertEqual(self.store.summary, ("", 0))
+        _, stats = await self.prepare(overhead=500)
+        self.assertTrue(stats["emergency"])
+        self.assertEqual(stats["summary_cursor"], 0)
 
     async def test_hard_pressure_uses_temporary_summary_and_keeps_current_user(self):
         self.store.messages = [

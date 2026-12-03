@@ -135,7 +135,7 @@ export function applyStreamEventToItem(
   if (event === "done" && typeof data.answer === "string") {
     const answer = data.answer;
     return items.map((it) =>
-      it.id === asstId && (data.recovered || !it.content) ? { ...it, content: answer } : it
+      it.id === asstId ? { ...it, content: answer } : it
     );
   }
 

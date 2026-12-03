@@ -12,7 +12,7 @@ from typing import Any, Awaitable, Callable, Dict, Optional, Tuple, Type
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
-from agent_runtime.api.deps import caller_scope_async
+from agent_runtime.api.deps import caller_scope_async, capacity_response
 from agent_runtime.api.schemas import AbortRequest, ChatRequest
 from agent_runtime.framework.context.memory import ContextWindowExceeded
 from agent_runtime.framework.core.config import log_event
@@ -30,6 +30,7 @@ def stream_run_sse(
     run_id: str,
     thread_id: str,
     trace_id: str = "",
+    hold_until_done: Callable[[asyncio.Task], None],
     execute_fn: Callable[[], Awaitable[Dict[str, Any]]],
     require_api_key: bool = False,
     on_unentered_cancel: Optional[Callable[[], Awaitable[None]]] = None,
@@ -134,7 +135,7 @@ def stream_run_sse(
         finally:
             runtime.sse_broker.close(run_id)
 
-    asyncio.create_task(worker())
+    hold_until_done(asyncio.create_task(worker()))
 
     async def stream():
         async for ev in run_stream.subscribe():
@@ -197,6 +198,13 @@ async def chat_sse(req: Request, body: ChatRequest):
 
     scope = await caller_scope_async(req)
     runtime = req.app.state.runtime
+    with capacity_response():
+        async with runtime.run_capacity.slot() as hold:
+            return await _start_chat(runtime, body, scope, hold)
+
+
+async def _start_chat(runtime, body, scope, hold):
+    text = body.message
     run_service = runtime.run_service
 
     try:
@@ -223,6 +231,7 @@ async def chat_sse(req: Request, body: ChatRequest):
     return stream_run_sse(
         runtime,
         run_id=run_rec.run_id,
+        hold_until_done=hold,
         thread_id=tid,
         trace_id=trace,
         execute_fn=lambda: runtime.execute_run_state(

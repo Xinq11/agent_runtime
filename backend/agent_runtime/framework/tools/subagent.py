@@ -15,6 +15,7 @@ from agent_runtime.framework.core.model_step import (
     run_model_tool_loop,
     tool_result_to_message,
 )
+from agent_runtime.framework.tools.registry import ToolSpec
 
 _SUBAGENT_FINAL_NOTICE = "\n\n[运行时提示：子任务已达步数上限，请禁止再调用工具，直接汇总已有结论。]"
 _SUBAGENT_FALLBACK = "[SUBAGENT_MAX_STEPS] 子任务已达步数上限，请基于已有部分结论汇报。"
@@ -57,8 +58,8 @@ async def run_readonly_subagent(
     access_controller = getattr(tool_gateway, "access_controller", None)
     effective_model = (
         profile.model_name
-        or getattr(getattr(model_client, "config", None), "model", "")
         or parent_ctx.model_name
+        or getattr(getattr(model_client, "config", None), "model", "")
         or "default"
     )
     sys_prompt = (
@@ -170,7 +171,6 @@ def register_subagent_tool(
     model_client: Any,
     tool_gateway: Any,
     obs: Any,
-    tool_spec_cls: Any,
     budget: Optional[ContextBudget] = None,
 ) -> None:
     """Register a read-only Sub-Agent as a normal Tool on the shared ToolRegistry."""
@@ -187,7 +187,7 @@ def register_subagent_tool(
         )
 
     registry.register(
-        tool_spec_cls(
+        ToolSpec(
             name=f"call_{profile.subagent_name}",
             description=profile.description,
             risk_level=RiskLevel.READ,

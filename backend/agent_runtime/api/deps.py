@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 from fastapi import HTTPException, Request
 
+from agent_runtime.framework.core.capacity import CapacityExceeded
 from agent_runtime.framework.core.contracts import AuthScope
 from agent_runtime.framework.core.security import (
     AccessControlError,
@@ -61,3 +64,11 @@ async def visible_files(req, scope, thread_id, files):
     except AccessControlError as exc:
         raise HTTPException(503, str(exc)) from exc
     return [f for f in files if f["logical_path"] in paths]
+
+
+@contextmanager
+def capacity_response():
+    try:
+        yield
+    except CapacityExceeded as exc:
+        raise HTTPException(503, str(exc), headers={"Retry-After": "1"}) from exc

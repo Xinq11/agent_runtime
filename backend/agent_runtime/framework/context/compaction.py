@@ -13,7 +13,7 @@ from agent_runtime.framework.context.memory import (
     ContextBudget, ContextWindowExceeded, _msg_tokens, _truncate_to_token_budget, assemble_before_model,
 )
 from agent_runtime.framework.core.config import log_event
-from agent_runtime.framework.core.contracts import Message, estimate_tokens
+from agent_runtime.framework.core.contracts import Message, estimate_tokens, truncate_to_tokens
 
 
 def _request_messages(messages, trace_id):
@@ -82,12 +82,37 @@ _SUMMARY_PROMPT = (
 )
 
 
+def _fallback_summary(old, lines, cap):
+    excerpts = [line[:160] for line in lines[-12:]]
+    combined = "\n".join(filter(None, (old, *excerpts)))
+    if estimate_tokens(combined) <= cap:
+        return combined
+    # Keep the newest excerpts in chronological order and leave the rest for prior facts.
+    recent_budget = max((cap + 1) // 2, cap - estimate_tokens(old) - 2) if old else cap
+    while len(excerpts) > 1 and estimate_tokens("\n".join(excerpts)) > recent_budget:
+        excerpts.pop(0)
+    recent = truncate_to_tokens("\n".join(excerpts), recent_budget)
+    if not recent:
+        return ""
+    prior = truncate_to_tokens(old, cap - estimate_tokens(recent) - 2)
+    return "\n".join(filter(None, (prior, recent)))
+
+
 async def _summarize(previous, messages, model, ctx, budget) -> Tuple[str, bool]:
-    summary = _truncate_to_token_budget(previous, budget.max_summary_tokens)
     prompt = Message("system", _SUMMARY_PROMPT)
     # Reserve room for the previous digest on every incremental summarizer call.
     summary_cap = min(budget.max_summary_tokens, max(0, (budget.max_input_tokens - _msg_tokens(prompt) - 32) // 2))
-    summary = _truncate_to_token_budget(summary, summary_cap)
+    # Reserve space for cancellation facts before fitting either model output or excerpts.
+    labels = []
+    for msg in reversed(messages):
+        if "cancelled_request" in msg.metadata and msg.role == "system":
+            title = msg.metadata["cancelled_request"] or "该轮历史任务"
+            labels.append(_CANCEL_LABEL + json.dumps(title[:80], ensure_ascii=False))
+    labels.extend(line for line in previous.splitlines() if line.startswith(_CANCEL_LABEL))
+    boundary = truncate_to_tokens("\n".join(dict.fromkeys(labels)), summary_cap // 2)
+    body_cap = max(0, summary_cap - estimate_tokens(boundary) - (2 if boundary else 0))
+    body = "\n".join(line for line in previous.splitlines() if not line.startswith(_CANCEL_LABEL))
+    summary = _truncate_to_token_budget(body, body_cap)
     text_budget = max(1, budget.max_input_tokens - _msg_tokens(prompt) - summary_cap - 32)
     cfg = getattr(model, "config", None)
     can_call = model is not None and (cfg is None or bool(getattr(cfg, "api_key", "")))
@@ -100,21 +125,21 @@ async def _summarize(previous, messages, model, ctx, budget) -> Tuple[str, bool]
     async def merge(lines, old):
         nonlocal used_fallback
         transcript = "\n".join(lines)
-        if can_call and summary_cap:
+        if can_call and body_cap:
             try:
+                prior = "\n".join(filter(None, (boundary, old)))
                 reply = await model.generate(
-                    messages=[prompt, Message("user", f"已有摘要：{old}\n历史片段：\n{transcript}")],
+                    messages=[prompt, Message("user", f"已有摘要：{prior}\n历史片段：\n{transcript}")],
                     tool_specs=[], ctx=child,
                 )
                 if reply.content.strip():
-                    return _truncate_to_token_budget(reply.content.strip(), summary_cap)
+                    body = "\n".join(line for line in reply.content.splitlines() if not line.startswith(_CANCEL_LABEL))
+                    if body.strip():
+                        return _truncate_to_token_budget(body.strip(), body_cap)
             except Exception:
-                used_fallback = True
                 logging.getLogger(__name__).warning("Falling back to extractive history summary", exc_info=True)
-        else:
-            used_fallback = True
-        snippets = "\n".join(line[:160] for line in lines[-12:])
-        return _truncate_to_token_budget("\n".join(filter(None, (old, snippets))), summary_cap)
+        used_fallback = True
+        return _fallback_summary(old, lines, body_cap)
 
     batch = []
     size = 0
@@ -134,18 +159,7 @@ async def _summarize(previous, messages, model, ctx, budget) -> Tuple[str, bool]
         size += cost
     if batch:
         summary = await merge(batch, summary)
-    # Keep scoped cancellation facts even if the summarizer omits them or fallback clips a batch.
-    labels = []
-    for msg in reversed(messages):
-        if "cancelled_request" in msg.metadata and msg.role == "system":
-            title = msg.metadata["cancelled_request"] or "该轮历史任务"
-            labels.append(_CANCEL_LABEL + json.dumps(title[:80], ensure_ascii=False))
-    labels.extend(line for line in previous.splitlines() if line.startswith(_CANCEL_LABEL))
-    if labels:
-        boundary = _truncate_to_token_budget("\n".join(dict.fromkeys(labels)), summary_cap // 2)
-        body = "\n".join(line for line in summary.splitlines() if not line.startswith(_CANCEL_LABEL))
-        summary = _truncate_to_token_budget(f"{boundary}\n{body}".strip(), summary_cap)
-    return summary, used_fallback
+    return "\n".join(filter(None, (boundary, summary))), used_fallback
 
 
 class SessionCompactor:
@@ -183,7 +197,9 @@ class SessionCompactor:
     def schedule(self, ctx, fixed_tokens):
         if ctx.thread_id in self.tasks:
             return
-        self._start(ctx, self._after_turn(ctx, fixed_tokens))
+        # Post-turn work can outlive its run. Foreground emergency folds still inherit cancellation.
+        background = replace(ctx, is_cancelled=None, on_event=None)
+        self._start(background, self._after_turn(background, fixed_tokens))
 
     async def _after_turn(self, ctx, fixed_tokens):
         summary, cursor, messages = await self.load(ctx.thread_id)
@@ -201,12 +217,19 @@ class SessionCompactor:
             summary, messages, self.model if use_model else None, ctx, self.budget
         )
         new_cursor = messages[-1].msg_id
-        if persist and new_cursor is not None:
+        result_cursor = cursor
+        persist = (persist and new_cursor is not None and bool(merged)
+                   and not (used_fallback and merged == summary))
+        if persist:
             guarded_save = getattr(self.store, "save_summary_if_current", None)
             if guarded_save is not None:
-                await asyncio.to_thread(guarded_save, ctx.thread_id, merged, new_cursor, expected_cursor=cursor)
+                persist = await asyncio.to_thread(guarded_save, ctx.thread_id, merged, new_cursor, expected_cursor=cursor)
+                if not persist:
+                    merged, result_cursor = await asyncio.to_thread(self.store.get_summary, ctx.thread_id)
             else:
                 await asyncio.to_thread(self.store.save_summary, ctx.thread_id, merged, new_cursor)
+            if persist:
+                result_cursor = new_cursor
         elapsed = max(0.0, time.monotonic() - t0)
         outcome = "fallback" if used_fallback else "ok"
         log_event(
@@ -217,10 +240,10 @@ class SessionCompactor:
             trigger=trigger,
             outcome=outcome,
             folded_messages=len(messages),
-            persisted=bool(persist and new_cursor is not None),
+            persisted=persist,
             duration_ms=max(1, int(elapsed * 1000)),
         )
-        return merged
+        return merged, result_cursor
 
     async def budget_snapshot(
         self,
@@ -319,14 +342,16 @@ class SessionCompactor:
                 if cut:
                     persist = (tail >= max(1, budget.history_budget(fixed) * 8 // 90)
                                and ctx.thread_id not in self.tasks)
-                    summary = await self._fold(
+                    summary, cursor = await self._fold(
                         ctx, summary, cursor, history[:cut], persist=persist,
                         use_model=ctx.thread_id not in self.tasks,
                         trigger="emergency",
                     )
                     if persist and history[cut - 1].msg_id is not None:
-                        cursor = history[cut - 1].msg_id
-                    recent = recent[cut:]
+                        # Another worker may have persisted a shorter or longer prefix.
+                        recent = [m for m in recent if m.msg_id is None or m.msg_id > cursor]
+                    else:
+                        recent = recent[cut:]
                 # An oversized current tool group can be trimmed for this request only.
                 summary = _truncate_to_token_budget(summary, max(0, available - 16))
 

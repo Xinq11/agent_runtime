@@ -13,7 +13,7 @@ class PgRunsMixin:
     """Short-transaction durable run state machine replacing long-lived advisory locks."""
 
     _RUN_COLS = """run_id,thread_id,actor_id,trace_id,request_id,status,
-                   extract(epoch from cancel_requested_at)::float8,error_detail"""
+                   extract(epoch from cancel_requested_at)::float8,error_detail,model_name,depth,max_depth"""
 
     def record_write_dispatch(self, ctx, call_id, op_key):
         """Serialize external dispatch with abort so recovery can identify an unconfirmed write."""
@@ -94,8 +94,8 @@ class PgRunsMixin:
                     self._cancel_expired_approval(cur, *paused)
                 cur.execute(
                     """INSERT INTO agent_runs
-                       (run_id,thread_id,actor_id,trace_id,request_id,status,actor_scope)
-                       VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                       (run_id,thread_id,actor_id,trace_id,request_id,status,actor_scope,model_name,depth,max_depth)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                     (
                         rec.run_id,
                         rec.thread_id,
@@ -104,6 +104,9 @@ class PgRunsMixin:
                         rec.request_id,
                         rec.status,
                         json.dumps(asdict(scope)) if scope else None,
+                        rec.model_name,
+                        rec.depth,
+                        rec.max_depth,
                     ),
                 )
             return True, None

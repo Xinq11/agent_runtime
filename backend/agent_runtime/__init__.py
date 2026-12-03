@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from agent_runtime.framework.core.capacity import CapacityExceeded
 from agent_runtime.framework.core.contracts import (
     PROTOCOL_VERSION,
     ApprovalDecision,
@@ -69,6 +70,7 @@ __all__ = [
     "AppMetadata",
     "ApprovalDecision",
     "AuthScope",
+    "CapacityExceeded",
     "AuthenticationError",
     "AuthorizationError",
     "ExecutionContext",

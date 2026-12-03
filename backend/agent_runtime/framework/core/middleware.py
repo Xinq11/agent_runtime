@@ -28,6 +28,11 @@ class MiddlewareChain:
     def items(self) -> List[AgentMiddleware]:
         return list(self._items)
 
+    @property
+    def reviews_model_output(self) -> bool:
+        return any(getattr(mw.after_model, "__func__", None) is not AgentMiddleware.after_model
+                   for mw in self._items)
+
     async def run_transform_user_input(self, text: str, ctx: ExecutionContext) -> str:
         current = text
         for mw in self._items:

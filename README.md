@@ -18,6 +18,10 @@ docker compose up -d --build
 - 接口返回的数据结构和请求体可以在本地查看。[OpenAPI](http://localhost:8000/docs)
 - 用 `docker compose logs -f backend` 查看运行事件。已知 Trace ID 时，执行 `docker compose logs --no-log-prefix backend | grep -F '实际的 Trace ID'` 即可关联该次运行的模型和工具事件。历史步骤也可通过 `GET /api/v1/state?trace_id=...` 查询。
 
+每个后端 worker 默认最多同时执行 8 个 Agent 任务、处理 2 个附件上传。在 `.env` 设置正整数 `AGENT_MAX_CONCURRENT_RUNS` 和 `AGENT_MAX_CONCURRENT_UPLOADS` 后重新创建后端即可调整。新对话和审批恢复共享运行名额，暂停等待人工审批时释放名额。满载时对应入口返回 `503` 和 `Retry-After`，仍可查询和停止运行。多个 worker 的名额相加，请根据目标机器的压测结果调整。
+
+通过自带 Nginx 访问时，新对话、审批恢复和文件上传还共用每个来源 IP 每秒 10 次、突发额度 20 次的入口限制，超额返回 `429`。直接连接后端端口或使用自有网关时，入口限频由部署方配置。若 Nginx 前还有代理，请在可信代理上按真实客户端限频，或配置 Nginx 的可信来源 IP。[入口配置](frontend/nginx.conf)
+
 ## 试用费用助手
 
 在同一仓库叠加费用客户包的 Compose 配置。
@@ -53,7 +57,7 @@ async def main():
 asyncio.run(main())
 ```
 
-同一会话有执行中或待审批的运行时，再次提交会收到冲突。客户端可以查询现有运行并恢复显示。
+直接调用 SDK 时，复用同一个 `AgentRuntimeApp` 实例以共享并发名额。满载时 `run_turn` 和 `resume_approval` 会抛出 `agent_runtime.CapacityExceeded`。同一会话有执行中或待审批的运行时，再次提交会收到冲突。客户端可以查询现有运行并恢复显示。
 
 ## 客户二次开发与插件装配
 

@@ -82,8 +82,7 @@ def create_app(
                 try:
                     yield
                 finally:
-                    await runtime.run_service.shutdown()
-                    await runtime.compactor.drain()
+                    await runtime.shutdown()
         finally:
             await asyncio.to_thread(store.close_pool)
 
