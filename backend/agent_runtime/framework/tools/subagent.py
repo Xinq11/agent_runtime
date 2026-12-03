@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 from agent_runtime.framework.context.memory import ContextBudget, assemble_before_model
-from agent_runtime.framework.core.config import open_span_async
+from agent_runtime.framework.core.config import log_event, open_span_async
 from agent_runtime.framework.core.contracts import ExecutionContext, Message, RiskLevel
 from agent_runtime.framework.core.model_step import (
     filter_visible_tools,
@@ -143,15 +143,14 @@ async def run_readonly_subagent(
 
         if sub_span is not None:
             sub_span.attributes.update({"steps": steps_used, "reply_chars": len(final_answer)})
-        if hasattr(obs, "log_event"):
-            obs.log_event(
-                "subagent_done",
-                parent_ctx.trace_id,
-                parent_ctx.thread_id,
-                role=profile.subagent_name,
-                steps=steps_used,
-                chars=len(final_answer),
-            )
+        log_event(
+            obs, "subagent_done",
+            parent_ctx.trace_id,
+            parent_ctx.thread_id,
+            role=profile.subagent_name,
+            steps=steps_used,
+            chars=len(final_answer),
+        )
         await parent_ctx.emit(
             "subagent_status",
             {

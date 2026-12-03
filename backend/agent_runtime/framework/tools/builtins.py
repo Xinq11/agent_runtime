@@ -10,6 +10,8 @@ from typing import Any, Optional
 
 from agent_runtime.framework.core.contracts import ExecutionContext, RiskLevel, ToolResult
 from agent_runtime.framework.core.security import (
+    AccessControlError,
+    AuthorizationError,
     ResourceRef,
     enforce_check,
 )
@@ -85,7 +87,16 @@ def register_immutable_builtin_tools(
         if offset < 0 or limit < 1:
             return ToolResult("", "read", "[invalid_args] offset/limit invalid", ok=False, error_code="invalid_args")
 
-        content, meta, err = await asyncio.to_thread(store.read_workspace_file, ctx.thread_id, path)
+        version = args.get("version", "attached")
+        if version == "attached":
+            digest = ctx.attachment_hashes.get(path)
+        elif version == "latest":
+            digest = None
+        elif isinstance(version, str) and re.fullmatch("[0-9a-f]{64}", version):
+            digest = version
+        else:
+            return _read_error("invalid_args", "version 必须是 attached、latest 或附件的 SHA-256")
+        content, meta, err = await asyncio.to_thread(store.read_workspace_file, ctx.thread_id, path, sha256=digest)
         if err or content is None:
             return ToolResult("", "read", f"[{err or 'file_not_found'}] {path}", ok=False, error_code=err or "file_not_found")
         page = args.get("page", 1)
@@ -93,13 +104,12 @@ def register_immutable_builtin_tools(
         if type(page) is not int or page < 1 or mode not in ("text", "vision"):
             return _read_error("invalid_page", "页码从 1 开始，模式为 text 或 vision")
         if meta.content_type.startswith("image/") or (mode == "vision" and meta.content_type == "application/pdf"):
-            ref = {"path": path}
+            ref = {"path": path, "sha256": meta.sha256}
             if meta.content_type == "application/pdf":
                 total_pages = await asyncio.to_thread(store.workspace_pdf_page_count, meta)
                 if page > total_pages:
                     return _read_error("invalid_page", f"PDF 共 {total_pages} 页，请选择范围内的页码")
                 ref["page"] = page
-                ref["sha256"] = meta.sha256
             return ToolResult("", "read", f"[视觉读取 {path}]", metadata={"visuals": [ref]})
         visual_pages = []
         end = min(offset + limit, len(content))
@@ -151,8 +161,13 @@ def register_immutable_builtin_tools(
             return ToolResult("", "write", "[invalid_path] path cannot be directory root", ok=False, error_code="invalid_path")
 
         if access_controller is not None:
-            await enforce_check(access_controller, ctx.auth_scope, "artifact:write",
-                                workspace_resource(ctx.thread_id, path))
+            try:
+                await enforce_check(access_controller, ctx.auth_scope, "artifact:write",
+                                    workspace_resource(ctx.thread_id, path))
+            except AuthorizationError as exc:
+                return ToolResult("", "write", f"[permission_denied] {exc.reason}", ok=False, error_code="permission_denied")
+            except AccessControlError as exc:
+                return ToolResult("", "write", f"[acl_error] {exc}", ok=False, error_code="acl_error")
         content = args["content"]
         if not isinstance(content, str):
             return ToolResult("", "write", "[invalid_args] content must be string", ok=False, error_code="invalid_args")
@@ -168,13 +183,15 @@ def register_immutable_builtin_tools(
             actor_id=ctx.auth_scope.user_id,
             content_type=content_type,
         )
-        return {
+        receipt = {
             "path": rec.logical_path,
             "version": rec.version,
             "size_bytes": rec.size_bytes,
             "oss_key": rec.oss_key,
-            "sha256": rec.sha256[:16],
+            "sha256": rec.sha256,
         }
+        return ToolResult("", "write", json.dumps(receipt, ensure_ascii=False),
+                          metadata={"written_file": {"path": rec.logical_path, "sha256": rec.sha256}})
 
     async def handle_read_output(args: dict, ctx: ExecutionContext) -> Any:
         if not isinstance(args["ref_id"], str):
@@ -209,6 +226,7 @@ def register_immutable_builtin_tools(
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "default": "."},
+                    "version": {"type": "string", "description": "默认 attached 读取最近发送的同名附件，指定历史消息的 SHA-256 读取当时版本，latest 读取工作区当前文件。"},
                     "page": {"type": "integer", "minimum": 1},
                     "mode": {"type": "string", "enum": ["text", "vision"]},
                     "offset": {"type": "integer", "default": 0},

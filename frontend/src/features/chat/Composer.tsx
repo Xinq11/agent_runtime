@@ -1,14 +1,17 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ArrowUp, FileText, Loader2, Paperclip, Square, X } from "lucide-react";
-import { ModelConfig, WorkspaceFileSummary } from "../../shared/types/runtime";
+import { newChatRequestId } from "../../shared/api/client";
+import { ChatTurnItem, ModelConfig, SendChatMessage, WorkspaceFileSummary } from "../../shared/types/runtime";
 
 interface ComposerProps {
+  history: ChatTurnItem[];
+  threadId: string;
   loading: boolean;
   focusNonce?: number;
   modelConfig: ModelConfig;
-  onSend: (text: string) => void;
+  onSend: SendChatMessage;
   onAbort?: () => void;
-  onRemoveFile: (path: string) => Promise<void>;
+  onRemoveFile: (path: string, draftSha256: string) => Promise<void>;
   onUploadFile?: (file: File) => Promise<WorkspaceFileSummary>;
 }
 
@@ -19,6 +22,8 @@ function formatBytes(bytes: number): string {
 }
 
 export const Composer: React.FC<ComposerProps> = ({
+  history,
+  threadId,
   loading,
   focusNonce,
   modelConfig,
@@ -27,8 +32,39 @@ export const Composer: React.FC<ComposerProps> = ({
   onUploadFile,
   onRemoveFile,
 }) => {
-  const [input, setInput] = useState("");
-  const [attachments, setAttachments] = useState<WorkspaceFileSummary[]>([]);
+  const draftKey = `ar:attachment-draft:${threadId}`;
+  const [input, setInput] = useState(() => {
+    try { return sessionStorage.getItem(draftKey) ?? ""; } catch { return ""; }
+  });
+  const [attachments, setAttachments] = useState<WorkspaceFileSummary[]>(() => {
+    try {
+      const stored = JSON.parse(sessionStorage.getItem(draftKey + ":files") ?? "[]");
+      return Array.isArray(stored) ? stored.filter(file => typeof file?.logical_path === "string" && /^[a-f0-9]{64}$/.test(file.sha256)) : [];
+    } catch { return []; }
+  });
+  const [pending, setPending] = useState<{id: string; input: string; hashes: Record<string, string>} | null>(() => {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(draftKey + ":pending") ?? "null");
+      return typeof saved?.id === "string" && saved.hashes && typeof saved.hashes === "object" ? saved : null;
+    } catch { return null; }
+  });
+  useEffect(() => {
+    try {
+      if (input) sessionStorage.setItem(draftKey, input);
+      else sessionStorage.removeItem(draftKey);
+      if (attachments.length) sessionStorage.setItem(draftKey + ":files", JSON.stringify(attachments));
+      else sessionStorage.removeItem(draftKey + ":files");
+      if (pending) sessionStorage.setItem(draftKey + ":pending", JSON.stringify(pending));
+      else sessionStorage.removeItem(draftKey + ":pending");
+    } catch { /* Keep the in-memory draft when browser storage is unavailable. */ }
+  }, [draftKey, input, attachments, pending]);
+  useEffect(() => {
+    if (!pending || !history.some(item => item.requestId && item.requestId === pending.id)) return;
+    // History also acknowledges a submission when the browser missed the live SSE frame.
+    setInput(current => current === pending.input ? "" : current);
+    setAttachments(files => files.filter(file => pending.hashes[file.logical_path] !== file.sha256));
+    setPending(null);
+  }, [history, pending]);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState("");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -62,21 +98,25 @@ export const Composer: React.FC<ComposerProps> = ({
     }
   };
 
-  const submit = () => {
+  const submit = async () => {
     const trimmed = input.trim();
     if ((!trimmed && attachments.length === 0) || loading || uploading) return;
-    const paths = attachments.map((a) => a.logical_path).filter(Boolean);
-    const attachmentNote =
-      paths.length > 0 ? `[已上传工作区附件: ${paths.join(", ")}]` : "";
-    const finalPrompt = trimmed
-      ? attachmentNote
-        ? `${trimmed}\n\n${attachmentNote}`
-        : trimmed
-      : `请读取并分析我刚上传的附件。\n\n${attachmentNote}`;
-    setInput("");
-    setAttachments([]);
+    const finalPrompt = trimmed || "请读取并分析我刚上传的附件。";
     setUploadError("");
-    onSend(finalPrompt);
+    const hashes = Object.fromEntries(attachments.map(file => [file.logical_path, file.sha256]));
+    const sameSubmission = pending?.input === input && JSON.stringify(pending.hashes) === JSON.stringify(hashes);
+    const id = sameSubmission ? pending.id : newChatRequestId();
+    setPending({id, input, hashes});
+    const outcome = await onSend(finalPrompt, hashes, () => {
+      setInput(current => current === input ? "" : current);
+      setAttachments([]);
+      setPending(null);
+    }, id);
+    if (outcome) setPending(null);
+    if (outcome === "attachment_expired") {
+      setAttachments([]);
+      setUploadError("附件版本已失效，请重新选择文件后发送。");
+    }
   };
 
   return (
@@ -112,7 +152,7 @@ export const Composer: React.FC<ComposerProps> = ({
                     onClick={async () => {
                       setUploading(true);
                       try {
-                        await onRemoveFile(p);
+                        await onRemoveFile(p, att.sha256);
                         setAttachments((prev) => prev.filter((x) => x.logical_path !== p));
                       } catch (err) {
                         setUploadError(err instanceof Error ? err.message : "删除附件失败");

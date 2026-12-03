@@ -23,6 +23,9 @@ from agent_runtime.framework.core.contracts import (
     ToolCall,
     ToolResult,
     TruncatedToolRequest,
+    WriteOutcomeUnknown,
+    WriteReceiptError,
+    WriteReconciliationRequired,
     WorkspaceFileRecord,
 )
 from agent_runtime.framework.core.middleware import MiddlewareChain
@@ -38,6 +41,7 @@ from agent_runtime.framework.core.protocols import (
     SkillMeta,
     SkillProvider,
 )
+from agent_runtime.framework.core.runs import RunConflictError
 from agent_runtime.framework.core.security import (
     AccessControlError,
     AccessController,
@@ -82,6 +86,7 @@ __all__ = [
     "RagResult",
     "ResourceRef",
     "RiskLevel",
+    "RunConflictError",
     "RunRecord",
     "SkillMeta",
     "SkillProvider",
@@ -92,6 +97,9 @@ __all__ = [
     "ToolResult",
     "ToolSpec",
     "TruncatedToolRequest",
+    "WriteOutcomeUnknown",
+    "WriteReceiptError",
+    "WriteReconciliationRequired",
     "WorkspaceFileRecord",
     "load_access_controller",
     "load_extension",

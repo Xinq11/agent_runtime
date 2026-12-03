@@ -67,6 +67,7 @@ def tool_result_to_message(result: ToolResult) -> Message:
         metadata={
             **({"visuals": result.metadata["visuals"]} if result.tool_name == "read" and result.ok and "visuals" in result.metadata else {}),
             "ok": result.ok,
+            **{key: result.metadata[key] for key in ("op_key", "idempotency_key", "written_file") if key in result.metadata},
             "ref_id": result.ref_id,
             "truncated": result.truncated,
         },

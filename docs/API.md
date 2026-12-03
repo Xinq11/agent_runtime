@@ -53,7 +53,7 @@
   "sdk_version": "1.0.0",
   "protocol_version": "1.0",
   "extensions": ["enterprise_expense"],
-  "sse_events": ["meta", "token", "tool_status", "subagent_status", "approval_required", "done", "cancelled", "error"],
+  "sse_events": ["meta", "message_saved", "token", "tool_status", "subagent_status", "approval_required", "done", "cancelled", "error"],
   "app_name": "Agent Runtime",
   "subtitle": "Workspace",
   "plugin_name": "enterprise_expense",
@@ -91,6 +91,7 @@
 | `type`（事件名） | 触发时机 | `payload` 核心字段 | 是否终态 |
 |---|---|---|---|
 | `meta` | Run 登记成功后首帧 | `run_id`, `thread_id`, `trace_id`, `mode`, `model` | 否 |
+| `message_saved` | 用户消息和所选附件版本已保存，客户端可以清除本次草稿 | `trace_id` | 否 |
 | `token` | LLM 流式增量文本 | `text` | 否 |
 | `tool_status` | 工具开始/结束/暂停 | `tool`, `tool_call_id`, `phase` (`started`/`done`/`paused`), `status`, `args`, `ok`, `truncated`, `ref_id`, `oss_key`, `preview` | 否 |
 | `subagent_status` | 只读子 Agent 启动/完成 | `role`, `phase` (`started`/`done`), `goal` / `chars` | 否 |
@@ -110,7 +111,15 @@
 
 ### 3.3 断线或刷新后的状态恢复
 
+同一用户在同一会话内只能提交一次相同的 `request_id`，包括原运行结束之后。重复提交返回 HTTP `409`，响应头 `Location` 指向原运行，可通过 GET 查询。Python SDK 抛出 `agent_runtime.RunConflictError`，其 `run_id` 指向原运行。发送新一轮消息时应生成新的 `request_id`。
+
 在收到首帧前断线时，使用发送时生成的 `request_id` 查询 `GET /api/v1/state?thread_id={tid}&request_id={rid}`。返回的 `requested_run_id` 对应该用户在此会话的原请求，包含已结束的运行；暂未查到时为 `null`。客户端短暂轮询此查询，避免重复提交。取得 Run ID 后，用 `GET /api/v1/runs/{run_id}` 查询 `status`。只有会话 ID 时，用 `GET /api/v1/state?thread_id={tid}` 查询 `active_run`。运行期间可间隔轮询。进入 `paused` 时从状态快照的 `approvals` 读取待处理票据。运行进入 `completed`、`cancelled` 或 `failed` 后，从 `GET /api/v1/threads/{tid}/messages` 加载已持久化的对话。
+
+读工具超时返回 `timeout`。写工具超时返回 `write_outcome_unknown`，本轮运行停止。SSE 的 `error` 事件和运行的 `error_detail` 包含业务操作 ID，Python SDK 调用 `run_turn` 或 `resume_approval` 时可从 `agent_runtime.WriteOutcomeUnknown.op_key` 获取。下游请求在读写、关闭连接或等待响应时发生传输错误，也会进入待核对状态。客户工具可抛出 `WriteOutcomeUnknown` 或 `WriteReceiptError`，SDK 会保留异常携带的业务操作 ID。工具已正常返回、回执编码或保存失败时，错误码为 `write_receipt_error`，Python SDK 抛出 `WriteReceiptError`，同样停止后续写入并提供操作 ID。SDK 在派发下一个写操作前保存本次回执。回执落库失败同样会停止派发，并保留核对用的操作 ID。接入方应据此查询下游业务回执，再决定是否发起新请求。
+
+写工具也可以返回 `ToolResult`，在 `error_code` 中填写 `write_outcome_unknown` 或 `write_receipt_error`，在 `metadata.op_key` 中填写下游业务单号。SDK 异常、SSE 错误消息和运行的 `error_detail` 都会保留该单号。业务单号与 `ctx.op_key` 不同时，工具历史会同时保存业务单号（`metadata.op_key`）和 SDK 派发时的幂等键（`metadata.idempotency_key`）。
+
+使用内置 PostgreSQL 存储时，SDK 在调用写工具前记录操作 ID。用户中止运行后，已派发且尚无回执的写入会在会话历史里标记为 `write_outcome_unknown`，对应工具消息的 `metadata.op_key` 可用于核对。运行停止后，下游系统仍可能完成该写入。
 
 ### 3.4 高危审批
 
@@ -131,7 +140,10 @@
 - `DELETE /api/v1/threads/{thread_id}/feedback/{trace_id}` → 取消指定回复的点赞/点踩记录。
 - `GET /api/v1/threads/{thread_id}/files` → 列出当前会话工作区文件（含用户上传附件与 Agent `write` 生成的报告，带版本与大小）。
 - `POST /api/v1/threads/{thread_id}/files` 接收 `multipart/form-data` 的 `file` 字段。单文件上限 10 MiB，支持文本、PDF、DOCX、XLSX 和 PNG/JPEG/WebP。原件写入本地文件目录，可提取的文档文本用于 `read` 分页。PDF 默认和文本模式都附对应的原页图，每次最多两页。使用返回的 next_offset 继续读取，或指定从 1 开始的页码。
-- `DELETE /api/v1/threads/{thread_id}/files?path={logical_path}` 删除指定工作区文件及其提取文本。
+- 上传成功后会话即出现在历史列表。上传响应包含 `file.sha256`。HTTP 客户端可直接发送 `{"message":"请核对这张收据","thread_id":"会话 ID","attachment_hashes":{"uploads/receipt.png":"上传返回的 64 位摘要"}}`。Python 调用方通过 `ExecutionContext.attachment_hashes` 传入相同映射。历史消息的 `metadata.attachment_hashes` 保留发送时引用的内容。下载时传 `path` 和 `sha256` 可取指定内容，只传 `path` 则取当前版本。显式删除文件或整个会话会同时删除归档版本。
+- 同名文件覆盖时保留被消息引用的版本，并额外保留刚被覆盖的版本供草稿发送。更早且未被引用的草稿随下次覆盖回收。提交已回收版本时，SSE 错误事件和运行查询返回 `error_code=attachment_version_unavailable`。工作台在当前标签页保留正文，刷新后可重新选文件发送。
+- 对话内置工具 `read` 按路径默认读取最近一次在消息中发送的版本。传 `version=latest` 读取工作区当前内容，传历史消息中的完整 SHA-256 读取指定版本。
+- `DELETE /api/v1/threads/{thread_id}/files?path={logical_path}` 删除指定工作区文件的所有版本及提取文本。输入框移除草稿时传入 `draft_sha256`，仅清理摘要匹配、未被消息引用且只有一个版本的文件。
 - `GET /api/v1/threads/{thread_id}/files/download?path={logical_path}` → 校验会话归属与路径安全后原样下载文件（强制 `Content-Disposition: attachment` + RFC 5987 UTF-8 文件名、`nosniff` 与 `CSP sandbox` 防 Stored XSS）。
 - `DELETE /api/v1/threads/{thread_id}` → 若存在活跃 Run 先尝试中止，再级联删除该会话在 PG 中的全部记录（并同步清理工作区的本地原件与提取文本）。
 - `GET /api/v1/state?thread_id={tid}&trace_id={tr}` → 严格校验创建者归属（支持按 `thread_id` 或单独按 `trace_id` 查询，非本人记录一律返 `404`），返回单会话 Trace 瀑布图 `spans`、压缩摘要游标 `summary`、`context_budget`、当前 `active_run`、`workspace_files`、审批记录 `approvals` 和近期事件 `events`。

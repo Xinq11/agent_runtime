@@ -19,6 +19,7 @@ import httpx
 from agent_runtime import __version__ as SDK_VERSION
 from agent_runtime.api import approvals, chat_stream, state, system, threads
 from agent_runtime.framework.agent.app import AgentRuntimeApp, load_extension
+from agent_runtime.framework.core.config import log_event
 from agent_runtime.framework.core.protocols import AgentPlugin
 from agent_runtime.framework.core.security import load_access_controller, load_identity_resolver
 from agent_runtime.infra.llm.provider import OpenAICompatibleProvider
@@ -64,13 +65,14 @@ def create_app(
                 )
                 await asyncio.to_thread(runtime.bootstrap_extensions)
                 await asyncio.to_thread(runtime.run_service.reap_stale_runs, reason="startup_recovery")
+                await runtime.recover_approval_handoffs()
                 identity_resolver = load_identity_resolver(default_scope=runtime.default_identity())
 
                 app.state.runtime = runtime
                 app.state.identity_resolver = identity_resolver
 
-                obs.log_event(
-                    "server_started",
+                log_event(
+                    obs, "server_started",
                     "system",
                     "system",
                     model=model.config.model,
@@ -105,8 +107,8 @@ def create_app(
         obs = getattr(runtime, "obs", None) if runtime is not None else None
         if path not in skip and obs is not None:
             dur_ms = max(1, int((time.monotonic() - t0) * 1000))
-            obs.log_event(
-                "http_request",
+            log_event(
+                obs, "http_request",
                 "http",
                 req.query_params.get("thread_id", "-"),
                 method=req.method,

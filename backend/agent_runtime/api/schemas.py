@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
 from pydantic import BaseModel, Field
 
 
 class ChatRequest(BaseModel):
+    attachment_hashes: dict[str, Annotated[str, Field(pattern="^[a-f0-9]{64}$")]] = Field(
+        default_factory=dict, description="附件路径及上传时的 SHA-256"
+    )
     thread_id: Optional[str] = Field(default=None, description="会话 ID；不传则由服务端生成")
     message: Optional[str] = Field(default=None, description="用户输入正文")
     request_id: Optional[str] = Field(default=None, description="客户端幂等请求 ID")
@@ -21,7 +24,6 @@ class AbortRequest(BaseModel):
 class ApprovalResumeRequest(BaseModel):
     approved: bool = Field(..., description="true=同意执行，false=拒绝执行")
     thread_id: Optional[str] = Field(default=None, description="可选校验 thread_id")
-    approver_id: Optional[str] = Field(default=None, description="审批人 ID（兼容字段，服务端始终取已验证调用主体）")
     reason: str = Field(default="", description="审批备注")
 
 

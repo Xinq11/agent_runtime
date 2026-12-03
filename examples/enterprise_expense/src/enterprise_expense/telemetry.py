@@ -19,6 +19,8 @@ _METRIC_STATUS_ALLOWLIST = frozenset(
         "ok",
         "error",
         "timeout",
+        "write_outcome_unknown",
+        "write_receipt_error",
         "cancelled",
         "approval_required",
         "permission_denied",

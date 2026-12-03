@@ -18,12 +18,21 @@ test('pie and funnel accept named slices in a series, at the root, or paired wit
   for (const type of ['pie', 'funnel']) {
     for (const shape of [
       {series:[{name:'费用构成',data}]},
+      {data: [], series:[{data}]},
       {data},
       {x:data.map(p=>p.name),series:[{data:data.map(p=>p.value)}]},
     ]) {
       assert.deepEqual(tryParseChartSpec(JSON.stringify({type,...shape})).data, data);
     }
   }
+});
+test('completed write activity keeps the exact file reference sent by the server', () => {
+  const file = {path:'reports/q3.md',sha256:'a'.repeat(64)};
+  const items = [{id:'a',role:'assistant',content:'',ts:0}];
+  const [turn] = applyStreamEventToItem(items,'a','tool_status',{
+    tool:'write',tool_call_id:'one',phase:'done',ok:true,written_file:file,
+  });
+  assert.deepEqual(turn.activities[0].writtenFile,file);
 });
 function json(data, status = 200) { return Response.json(data, {status}); }
 function stream(...events) {
@@ -61,6 +70,16 @@ test('successful turn uses a single POST', async () => {
   const {calls, events} = await send([stream(meta, token, done)]);
   assert.equal(calls.length, 1);
   assert.deepEqual(events.map(([type]) => type), ['meta', 'token', 'done']);
+});
+test('409 for a retained request recovers its saved message, while another active request stays a conflict', async () => {
+  await assert.rejects(send([json({detail:'busy'}, 409)]), /busy/);
+  const {calls,events} = await send([
+    new Response('', {status:409, headers:{Location:'../runs/run-1'}}),
+    json({requested_run_id:'run-1'}), json({status:'failed', trace_id:'tr', message_saved:true, error_detail:'model unavailable'}),
+  ]);
+  assert.equal(calls.filter(([,init]) => init?.method === 'POST').length, 1);
+  assert.equal(events[0][1].message_saved, true);
+  assert.equal(events.at(-1)[0], 'error');
 });
 test('incomplete stream uses the persisted answer from the original trace',async()=>{
   const {events}=await send([stream(meta,token),json({status:'completed',trace_id:'tr'}),json({messages:[
@@ -175,4 +194,25 @@ test('custom echarts option forces richText tooltip rendering against HTML injec
     },
   });
   assert.equal(opt.tooltip.renderMode, 'richText');
+});
+
+test('missing pie slices preserve usable values without inventing amounts', () => {
+  const parse = shape => tryParseChartSpec(JSON.stringify({type:'pie', ...shape}));
+  const slice = {name:'住宿',value:10};
+  assert.deepEqual(parse({data:[null,slice]}).data,[slice]);
+  assert.deepEqual(parse({x:['住宿','机票'],series:[{data:[10,null]}]}).data,[slice]);
+  assert.equal(parse({data:[null]}),null);
+  assert.equal(parse({data:[{name:'住宿',value:'unknown'}]}),null);
+});
+
+test('stale attachment rejection is identifiable on the live stream and on reconnect', async () => {
+  const error = {error_code:'attachment_version_unavailable',error:'请重新上传'};
+  for (const responses of [
+    [stream(meta,[2,'error',error])],
+    [stream(meta),json({status:'failed',error_code:error.error_code,error_detail:error.error})],
+  ]) {
+    const {events}=await send(responses);
+    assert.equal(events.at(-1)[0],'error');
+    assert.equal(events.at(-1)[1].error_code,error.error_code);
+  }
 });

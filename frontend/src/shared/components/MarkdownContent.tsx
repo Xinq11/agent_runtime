@@ -171,6 +171,12 @@ export const MarkdownContent: React.FC<MarkdownContentProps> = ({ content }) => 
               if (chartSpec) {
                 return <ChartBlock spec={chartSpec} />;
               }
+              if (lang === "chart" || lang === "echarts") {
+                return <>
+                  <span role="status">图表数据不完整或格式无效，原始数据如下。</span>
+                  <CodeBlock language={lang} code={text} />
+                </>;
+              }
             }
 
             if (isBlock) {

@@ -11,7 +11,7 @@ from typing import Any, Optional, Sequence
 
 import httpx
 
-from agent_runtime.framework.core.config import ModelSettings
+from agent_runtime.framework.core.config import log_event, ModelSettings
 from agent_runtime.framework.core.contracts import (
     ExecutionContext,
     Message,
@@ -70,8 +70,7 @@ class OpenAICompatibleProvider:
             yield temp_client
 
     def _log(self, event, ctx, **fields):
-        if self.obs is not None:
-            self.obs.log_event(event, ctx.trace_id, ctx.thread_id, **fields)
+        log_event(self.obs, event, ctx.trace_id, ctx.thread_id, **fields)
 
     def _retry_delay(self, attempt: int, response: Optional[httpx.Response] = None) -> float:
         if response is not None:
@@ -103,11 +102,13 @@ class OpenAICompatibleProvider:
                 if self.access_controller:
                     await enforce_check(self.access_controller, ctx.auth_scope, "artifact:read",
                                         ResourceRef("artifact", id=path, attrs={"thread_id": ctx.thread_id}))
-                raw, record, error = await asyncio.to_thread(self.store.read_workspace_bytes, ctx.thread_id, path)
+                digest = ref["sha256"]
+                raw, record, error = await asyncio.to_thread(self.store.read_workspace_bytes, ctx.thread_id, path,
+                                                             sha256=digest if path.startswith("uploads/") else None)
                 if error:
                     blocks.append({"type": "text", "text": f"[附件已不可用: {path}]"})
                     continue
-                if ref.get("sha256") and ref["sha256"] != record.sha256:
+                if digest and digest != record.sha256:
                     blocks.append({"type": "text", "text": f"[附件已更新，请重新读取 {path}]"})
                     continue
                 try:

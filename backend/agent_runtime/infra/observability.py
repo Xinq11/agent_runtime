@@ -12,6 +12,7 @@ import time
 from typing import Any, AsyncIterator, Deque, Dict, Optional
 import uuid
 
+from agent_runtime.framework.core.config import persist_span
 from agent_runtime.framework.core.contracts import SpanRecord
 
 
@@ -109,4 +110,4 @@ class ObservabilityHub:
                 if custom_start
                 else max(1, int((time.monotonic() - t0) * 1000))
             )
-            await asyncio.to_thread(self.store.save_span, rec)
+            await persist_span(self.store, rec)

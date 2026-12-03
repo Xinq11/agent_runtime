@@ -11,12 +11,13 @@ from typing import Any, Callable, Dict, Optional
 from agent_runtime.framework.context.compaction import SessionCompactor
 from agent_runtime.framework.context.memory import ContextBudget
 from agent_runtime.framework.context.session_request import prepare_session_request
-from agent_runtime.framework.core.config import open_span_async, uid
+from agent_runtime.framework.core.config import log_event, open_span_async, persist_span, uid
 from agent_runtime.framework.core.contracts import (
     AuthScope,
     ExecutionContext,
     RiskLevel,
     SpanRecord,
+    WriteReceiptError,
     estimate_tokens,
 )
 from agent_runtime.framework.core.middleware import MiddlewareChain
@@ -78,9 +79,12 @@ def build_agent_loop(
     async def run(state):
         ctx = run_context(state, on_event=on_event, cancel_checker=cancel_checker)
         counts = {}
+        ctx.attachment_hashes = await asyncio.to_thread(store.latest_attachment_hashes, ctx.thread_id)
         if state.get("resume"):
-            history = await asyncio.to_thread(store.list_messages, ctx.thread_id)
-            turn = [m for m in history if m.metadata.get("trace_id") == ctx.trace_id]
+            turn = await asyncio.to_thread(store.list_turn_messages, ctx.thread_id, ctx.trace_id)
+            user = next((m for m in turn if m.role == "user"), None)
+            if user is not None:
+                ctx.attachment_hashes.update(user.metadata.get("attachment_hashes", {}))
             assistants = [m for m in turn if m.role == "assistant"]
             if not assistants:
                 raise ValueError("找不到已持久化的待审批工具调用")
@@ -162,8 +166,8 @@ def build_agent_loop(
                         }
                     )
 
-            obs.log_event(
-                "llm_done",
+            log_event(
+                obs, "llm_done",
                 ctx.trace_id,
                 ctx.thread_id,
                 step=step_num,
@@ -186,17 +190,19 @@ def build_agent_loop(
                 group = high_risk if spec and spec.risk_level == RiskLevel.HIGH_RISK else ordinary
                 group.append(call)
 
-            async def save_results(results):
-                for result in results:
+            async def save_result(result):
+                try:
                     await asyncio.to_thread(store.save_turn_messages, ctx.thread_id, ctx.trace_id,
                                             [tool_result_to_message(result)],
                                             step_key=f"tool:{step}:{result.tool_call_id}")
+                except Exception as exc:
+                    result.raise_for_write_failure()
+                    key = result.metadata.get("op_key")
+                    if key and result.ok:
+                        raise WriteReceiptError(f"写入回执未能保存，请核对操作 ID {key}。", key) from exc
+                    raise
 
-            results = []
-            try:
-                await gateway.execute_batch(ordinary, ctx, counts, completed_sink=results)
-            finally:
-                await save_results(results)
+            await gateway.execute_batch(ordinary, ctx, counts, on_result=save_result)
             tickets = []
             for call in high_risk:
                 try:
@@ -204,7 +210,8 @@ def build_agent_loop(
                 except ApprovalRequired as pause:
                     tickets.append(asdict(pause.ticket))
                 else:
-                    await save_results([result])
+                    await save_result(result)
+                    result.raise_for_write_failure()
             completed.clear()
             return tickets[:1]
 
@@ -218,7 +225,7 @@ def build_agent_loop(
                                    parent_span_id=ctx.parent_span_id):
             compactor.schedule(ctx, state.get("fixed_tokens", estimate_tokens(system_prompt) + 4))
             await mw.run_after_turn(final.content, ctx)
-        obs.log_event("turn_done", ctx.trace_id, ctx.thread_id)
+        log_event(obs, "turn_done", ctx.trace_id, ctx.thread_id)
         return {**state, "final_answer": final.content}
     return run
 
@@ -261,7 +268,7 @@ async def invoke_phase(
                 raise
             finally:
                 root.duration_ms = max(1, int(time.time() * 1000) - start_ms)
-                await asyncio.to_thread(store.save_span, root)
+                await persist_span(store, root)
 
     # Approval resume phase: record human-wait interval separately so `gapRow` never counts
     # human review time as scheduling overhead, and update root span status cleanly.
@@ -283,7 +290,7 @@ async def invoke_phase(
                     resume_ms - wait_start,
                     "ok",
                 )
-                await asyncio.to_thread(store.save_span, wait_sp)
+                await persist_span(store, wait_sp)
 
     terminal_status = "error"
     try:
@@ -315,4 +322,4 @@ async def invoke_phase(
             max(1, end_ms - root_start),
             terminal_status,
         )
-        await asyncio.to_thread(store.save_span, updated_root)
+        await persist_span(store, updated_root)

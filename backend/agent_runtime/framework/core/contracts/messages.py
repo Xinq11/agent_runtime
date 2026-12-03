@@ -7,6 +7,8 @@ import hashlib
 import json
 from typing import Any, Dict, List, Optional
 
+from .runtime import WriteOutcomeUnknown, WriteReceiptError
+
 
 @dataclass
 class ToolCall:
@@ -38,6 +40,18 @@ class ToolResult:
     ref_id: Optional[str] = None
     error_code: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def raise_for_write_failure(self) -> None:
+        if self.error_code == "write_outcome_unknown":
+            raise WriteOutcomeUnknown(self.content, self.metadata["op_key"])
+        if self.error_code == "write_receipt_error":
+            raise WriteReceiptError(self.content, self.metadata["op_key"])
+
+
+class AttachmentVersionUnavailable(ValueError):
+    """The uploaded revision selected for this turn is no longer available."""
+
+    code = "attachment_version_unavailable"
 
 
 def canonical_hash(obj: Any) -> str:

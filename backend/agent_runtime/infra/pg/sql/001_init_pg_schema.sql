@@ -51,6 +51,8 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+CREATE INDEX IF NOT EXISTS agent_runs_request_lookup
+    ON agent_runs (actor_id, thread_id, request_id, created_at DESC, run_id DESC);
 CREATE INDEX IF NOT EXISTS agent_runs_by_thread
     ON agent_runs (thread_id, created_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS agent_runs_active_per_thread
@@ -106,6 +108,13 @@ CREATE TABLE IF NOT EXISTS workspace_files (
     extracted_chars integer NOT NULL DEFAULT 0,
     updated_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (thread_id, logical_path)
+);
+
+CREATE TABLE IF NOT EXISTS workspace_upload_versions (
+    LIKE workspace_files,
+    PRIMARY KEY (thread_id, logical_path, sha256),
+    FOREIGN KEY (thread_id, logical_path)
+        REFERENCES workspace_files(thread_id, logical_path) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS message_feedback (

@@ -6,32 +6,13 @@ import {
   ApprovalTicket,
   ChatTurnItem,
   ModelConfig,
+  SendChatMessage,
   WorkspaceFileSummary,
 } from "../../shared/types/runtime";
 import type { InspectorTab } from "../trace/TraceDrawer";
 import { ActivityAccordion } from "./ActivityAccordion";
 import { ApprovalCard } from "./ApprovalCard";
 import { Composer } from "./Composer";
-
-const ATTACHMENT_LINE_RE = /\[已上传工作区附件:\s*([^\]]+)\]/g;
-
-function parseUserMessageAttachments(content: string): {
-  text: string;
-  attachments: string[];
-} {
-  const attachments: string[] = [];
-  const text = content
-    .replace(ATTACHMENT_LINE_RE, (_m, raw: string) => {
-      raw
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .forEach((p) => attachments.push(p));
-      return "";
-    })
-    .trim();
-  return { text, attachments };
-}
 
 function fileExtBadge(path: string): string {
   const name = path.split("/").pop() || path;
@@ -66,11 +47,11 @@ interface ChatCanvasProps {
   modelConfig: ModelConfig;
   inspectorOpen: boolean;
   onOpenInspector: (tab: InspectorTab) => void;
-  onSend: (text: string) => void;
+  onSend: SendChatMessage;
   onAbort?: (runId?: string) => void;
-  onRemoveFile: (path: string) => Promise<void>;
+  onRemoveFile: (path: string, draftSha256: string) => Promise<void>;
   onUploadFile: (file: File) => Promise<WorkspaceFileSummary>;
-  onDownloadFile: (path: string) => Promise<void>;
+  onDownloadFile: (path: string, sha256?: string) => Promise<void>;
   onApprovalDecision: (itemId: string, ticket: ApprovalTicket, approved: boolean) => void;
   onSetFeedback: (
     itemId: string,
@@ -108,6 +89,8 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [items, loading]);
+
+  const [downloadError, setDownloadError] = useState<{itemId: string; text: string} | null>(null);
 
   const handleCopy = async (item: ChatTurnItem) => {
     if (!item.content) return;
@@ -233,21 +216,22 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
           ) : (
             items.map((item, idx) => {
               if (item.role === "user") {
-                const { text, attachments } = parseUserMessageAttachments(item.content);
+                const text = item.content;
+                const attachments = Object.entries(item.attachmentHashes ?? {});
                 return (
                   <div key={item.id} className="flex justify-end">
                     <div className="max-w-[82%] flex flex-col items-end gap-1.5">
                       {attachments.length > 0 && (
                         <div className="flex flex-wrap justify-end gap-1.5">
-                          {attachments.map((fp) => {
+                          {attachments.map(([fp, sha256]) => {
                             const name = fp.split("/").pop() || fp;
                             const ext = fileExtBadge(fp);
                             return (
                               <button
                                 key={fp}
                                 type="button"
-                                onClick={() => onDownloadFile(fp)}
-                                title={`下载 ${fp}`}
+                                onClick={() => onDownloadFile(fp, sha256)}
+                                title={`下载发送时的 ${fp}`}
                                 className="interactive-btn inline-flex items-center gap-2 px-3 py-2 rounded-xl border text-left"
                                 style={{
                                   background: "var(--surface)",
@@ -327,28 +311,24 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
 
                   {!isStreamingCurrent &&
                     (() => {
-                      const writtenPaths = Array.from(
-                        new Set(
-                          (item.activities || [])
-                            .filter(
-                              (a) =>
-                                a.name === "write" &&
-                                a.phase === "done" &&
-                                a.args &&
-                                typeof a.args.path === "string" &&
-                                a.args.path.trim()
-                            )
-                            .map((a) => String(a.args!.path).trim())
-                        )
+                      const files = (item.activities || []).flatMap(a =>
+                        a.name === "write" && a.ok && a.writtenFile ? [a.writtenFile] : []
                       );
-                      if (!writtenPaths.length) return null;
+                      if (!files.length) return null;
                       return (
                         <div className="flex flex-wrap gap-2 pt-0.5">
-                          {writtenPaths.map((fp) => (
+                          {files.map(({path: fp, sha256}, index) => (
                             <button
-                              key={fp}
+                              key={index}
                               type="button"
-                              onClick={() => onDownloadFile(fp)}
+                              onClick={async () => {
+                                setDownloadError(null);
+                                try {
+                                  await onDownloadFile(fp, sha256);
+                                } catch (error) {
+                                  setDownloadError({itemId: item.id, text: error instanceof Error ? error.message : "文件下载失败"});
+                                }
+                              }}
                               className="interactive-btn inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-[12px]"
                               style={{
                                 background: "var(--surface)",
@@ -370,6 +350,8 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
                         </div>
                       );
                     })()}
+
+                  {downloadError?.itemId === item.id && <p role="alert">{downloadError.text}</p>}
 
                   {showActions && (
                     <div className="pt-0.5 space-y-2">
@@ -496,6 +478,8 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
 
       <Composer
         key={activeThreadId}
+        history={items}
+        threadId={activeThreadId}
         loading={loading}
         focusNonce={focusNonce}
         modelConfig={modelConfig}

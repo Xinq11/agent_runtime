@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import asdict, replace
+import logging
 import os
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -14,9 +15,12 @@ from uuid import NAMESPACE_URL, uuid5
 from agent_runtime.framework.context.compaction import SessionCompactor
 from agent_runtime.framework.context.memory import ContextBudget
 from agent_runtime.framework.core.config import call_sync_or_async, uid
+from agent_runtime.framework.core.contracts.messages import AttachmentVersionUnavailable
 from agent_runtime.framework.core.contracts import (
     ApprovalDecision,
+    ApprovalTicket,
     AuthScope,
+    WriteReconciliationRequired,
     ExecutionContext,
     RunRecord,
     SSEEvent,
@@ -104,6 +108,7 @@ class AgentRuntimeApp:
             access_controller if access_controller is not None else NoopAccessController()
         )
         self.run_service = RunService(self.store, obs=self.obs)
+        self._approval_owners: set[asyncio.Task] = set()
         self.sse_broker = RunEventBroker()
         if budget is not None:
             self.budget = budget
@@ -209,8 +214,12 @@ class AgentRuntimeApp:
         async def _dispatch_event(event: SSEEvent) -> None:
             self.sse_broker.publish(event)
             if on_event is not None:
-                await call_sync_or_async(on_event, event)
+                try:
+                    await call_sync_or_async(on_event, event)
+                except Exception:
+                    logging.getLogger(__name__).exception("Event listener failed for %s", event.event)
 
+        self._dispatch_event = _dispatch_event
         self.compactor = SessionCompactor(self.store, self.model, self.budget, obs=self.obs)
         self.execute_loop = build_agent_loop(
             store=self.store,
@@ -312,6 +321,7 @@ class AgentRuntimeApp:
         request_id: str,
         start_ms: Optional[int] = None,
         user_text: Optional[str] = None,
+        attachment_hashes: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """Execute the turn for both the Python SDK and the SSE endpoint."""
         t0 = start_ms if start_ms is not None else int(time.time() * 1000)
@@ -322,16 +332,14 @@ class AgentRuntimeApp:
             "request_id": request_id,
             "scope": asdict(scope),
             "messages": [],
-            "persisted_count": 0,
             "step": 0,
-            "counts": {},
             "start_ms": t0,
         }
         return await self._run_phase(run_id, state,
-                                     trace_id, t0, user_text=user_text)
+                                     trace_id, t0, user_text=user_text, attachment_hashes=attachment_hashes)
 
     async def _run_phase(self, run_id, payload, trace_id, start_ms, *, user_text=None,
-                         review_id=None):
+                         review_id=None, attachment_hashes=None):
         """Own the task and lease until graph output and its durable status are recorded."""
         service = self.run_service
         if run_id:
@@ -346,16 +354,25 @@ class AgentRuntimeApp:
                     raise RunStateError(f"运行当前状态为 {rec.status}")
             try:
                 if user_text is not None:
-                    await asyncio.to_thread(self.store.record_turn_start, payload["thread_id"], trace_id, user_text)
+                    await asyncio.to_thread(self.store.record_turn_start, payload["thread_id"], trace_id,
+                                            user_text, attachment_hashes=attachment_hashes)
+                    await self._dispatch_event(SSEEvent("message_saved", {"trace_id": trace_id}, run_id=run_id))
                 result = await invoke_phase(self.execute_loop, self.store, payload, trace_id, start_ms,
                                             obs=self.obs, is_resume=bool(review_id))
             except Exception as exc:
                 if run_id:
-                    rec = await asyncio.to_thread(service.get_run_by_id, run_id)
-                    if rec.status == "cancelled":
-                        return cancelled
-                    await asyncio.to_thread(service.mark_finished, run_id, status="failed",
-                                            error_detail=type(exc).__name__)
+                    try:
+                        rec = await asyncio.to_thread(service.get_run_by_id, run_id)
+                        if rec.status == "cancelled":
+                            return cancelled
+                        detail = str(exc) if isinstance(exc, WriteReconciliationRequired) else type(exc).__name__
+                        if isinstance(exc, AttachmentVersionUnavailable):
+                            detail = f"{exc.code}: {exc}"
+                        await asyncio.to_thread(service.mark_finished, run_id, status="failed", error_detail=detail)
+                    except Exception as storage_error:
+                        if isinstance(exc, WriteReconciliationRequired):
+                            raise exc from storage_error
+                        raise
                 raise
 
             tickets = result.get("__interrupt__", [])
@@ -404,6 +421,7 @@ class AgentRuntimeApp:
         return await self.execute_run_state(
             run_id=run.run_id, scope=ctx.auth_scope, thread_id=ctx.thread_id,
             trace_id=ctx.trace_id, request_id=ctx.request_id, user_text=user_text,
+            attachment_hashes=ctx.attachment_hashes,
         )
 
     async def abort_run(
@@ -427,10 +445,16 @@ class AgentRuntimeApp:
         decision: ApprovalDecision,
         scope: Optional[AuthScope] = None,
     ) -> Dict[str, Any]:
-        """Single unified approval-resume path for both Python SDK and HTTP API."""
         caller = scope or self.default_identity()
-        ticket = await asyncio.to_thread(self.store.get_approval_ticket, decision.review_id)
-        if ticket is None or ticket.thread_id != thread_id:
+        ticket = await self.authorize_approval(decision.review_id, caller, thread_id=thread_id or "")
+        decision = replace(decision, approver_id=caller.user_id)
+        return await self.start_approval_resume(ticket, decision)
+
+    async def authorize_approval(
+        self, review_id: str, caller: AuthScope, *, thread_id: Optional[str]
+    ) -> ApprovalTicket:
+        ticket = await asyncio.to_thread(self.store.get_approval_ticket, review_id)
+        if ticket is None or (thread_id is not None and ticket.thread_id != thread_id):
             raise RunNotFoundError("审批单不存在")
 
         await enforce_check(
@@ -439,25 +463,50 @@ class AgentRuntimeApp:
             "approval:decide",
             ResourceRef(
                 kind="approval",
-                id=decision.review_id,
+                id=review_id,
                 owner_id=ticket.actor_id,
-                attrs={
-                    "tool_name": ticket.tool_name,
-                    "thread_id": thread_id,
-                },
+                attrs={"tool_name": ticket.tool_name, "thread_id": ticket.thread_id},
             ),
         )
+        return ticket
 
-        decision = replace(decision, approver_id=caller.user_id)
-        original_scope = await self.claim_resume(ticket, decision)
-        return await self.execute_resume(ticket, original_scope)
+    async def start_approval_resume(self, ticket, decision, start=None):
+        # Disconnecting the SDK or HTTP caller does not cancel an accepted decision.
+        task = self._schedule_approval(ticket, decision=decision, start=start)
+        return await asyncio.shield(task)
 
-    async def claim_resume(self, ticket, decision):
-        return await asyncio.to_thread(self.store.begin_approval_resume, ticket.run_id, decision)
+    async def recover_approval_handoffs(self):
+        """Schedule persisted decisions left without an executor when a process exited."""
+        tickets = await asyncio.to_thread(self.store.list_unclaimed_approval_decisions)
+        for ticket in tickets:
+            self._schedule_approval(ticket)
 
-    async def execute_resume(self, ticket, original_scope):
-        run = await asyncio.to_thread(self.run_service.get_run_by_id, ticket.run_id)
-        state = dict(run_id=run.run_id, thread_id=run.thread_id, trace_id=run.trace_id,
-                     request_id=run.request_id, scope=original_scope, resume=True,
-                     messages=[], step=0)
-        return await self._run_phase(run.run_id, state, run.trace_id, int(time.time() * 1000), review_id=ticket.review_id)
+    def _schedule_approval(self, ticket, *, decision=None, start=None):
+        async def handoff():
+            if decision is not None:
+                await asyncio.to_thread(self.store.begin_approval_resume, ticket.run_id, decision)
+            claim = await asyncio.to_thread(
+                self.store.acquire_approval_execution, ticket.run_id, ticket.review_id)
+            if start is not None:
+                return await start(claim)
+            return await self.execute_resume(ticket, claim)
+
+        def finished(task):
+            self._approval_owners.discard(task)
+            if not task.cancelled():
+                error = task.exception()
+                if error is not None and not isinstance(error, RunStateError):
+                    logging.getLogger(__name__).error("Approval execution failed: %s", ticket.review_id,
+                                                      exc_info=error)
+
+        owner = asyncio.create_task(handoff())
+        self._approval_owners.add(owner)
+        owner.add_done_callback(finished)
+        return owner
+
+    async def execute_resume(self, ticket, claim):
+        scope, trace_id, request_id = claim
+        state = dict(run_id=ticket.run_id, thread_id=ticket.thread_id, trace_id=trace_id,
+                     request_id=request_id, scope=scope, resume=True, messages=[], step=0)
+        return await self._run_phase(ticket.run_id, state, trace_id, int(time.time() * 1000),
+                                     review_id=ticket.review_id)

@@ -66,7 +66,7 @@ class PgApprovalsMixin:
             return ApprovalTicket(*row) if row else None
 
     def begin_approval_resume(self, run_id, decision: ApprovalDecision):
-        """Claim the current pending ticket and return the original actor scope."""
+        """Persist an immutable decision while the run is still available for handoff."""
         with self.transaction() as cur:
             cur.execute("SELECT status,resume_review_id,actor_scope FROM agent_runs WHERE run_id=%s FOR UPDATE",
                         (run_id,))
@@ -81,18 +81,41 @@ class PgApprovalsMixin:
                 raise RunStateError("旧运行缺少执行身份，请先取消后重新发起")
             if not decision.approver_id or type(decision.approved) is not bool:
                 raise ValueError("invalid_approval_decision")
+            verdict = "approved" if decision.approved else "rejected"
             cur.execute(
                 """UPDATE tool_approvals SET decision=%s, approver_id=%s
-                   WHERE review_id=%s AND run_id=%s AND decision='pending'""",
-                ("approved" if decision.approved else "rejected", decision.approver_id,
-                 decision.review_id, run_id),
+                   WHERE review_id=%s AND run_id=%s AND consumed_at IS NULL
+                     AND (decision='pending' OR (decision=%s AND approver_id=%s))""",
+                (verdict, decision.approver_id, decision.review_id, run_id,
+                 verdict, decision.approver_id),
             )
             if cur.rowcount != 1:
                 raise RunStateError("该审批已处理或与运行不匹配")
-            cur.execute("""UPDATE agent_runs SET status='running', resume_review_id=%s,
-                           updated_at=clock_timestamp() WHERE run_id=%s""",
-                        (decision.review_id, run_id))
-            return run[2]
+            cur.execute("""UPDATE agent_runs SET resume_review_id=%s
+                           WHERE run_id=%s""", (decision.review_id, run_id))
+
+    def list_unclaimed_approval_decisions(self):
+        with self.transaction() as cur:
+            cur.execute(f"""SELECT {self._TICKET} FROM tool_approvals a
+                            WHERE decision IN ('approved','rejected') AND consumed_at IS NULL
+                              AND EXISTS (SELECT 1 FROM agent_runs r WHERE r.status='paused'
+                                  AND r.resume_review_id=a.review_id AND r.run_id=a.run_id)""")
+            return [ApprovalTicket(*row) for row in cur.fetchall()]
+
+    def acquire_approval_execution(self, run_id, review_id):
+        """Exactly one executor may take a saved decision, including after restart."""
+        with self.transaction() as cur:
+            cur.execute("""UPDATE agent_runs r SET status='running', updated_at=clock_timestamp()
+                           FROM tool_approvals a
+                           WHERE r.run_id=%s AND r.status='paused' AND r.resume_review_id=%s
+                             AND a.run_id=r.run_id AND a.review_id=r.resume_review_id
+                             AND a.decision IN ('approved','rejected') AND a.consumed_at IS NULL
+                           RETURNING r.actor_scope, r.trace_id, r.request_id""",
+                        (run_id, review_id))
+            row = cur.fetchone()
+            if not row:
+                raise RunStateError("审批已被接管或运行已结束")
+            return row
 
     def finish_approval_resume(self, run_id, review_id, status, next_review_id):
         with self.transaction() as cur:

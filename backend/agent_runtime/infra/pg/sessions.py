@@ -6,6 +6,7 @@ from dataclasses import asdict
 import json
 from typing import Any, Dict, List, Optional, Tuple
 
+from agent_runtime.framework.core.contracts.messages import AttachmentVersionUnavailable
 from agent_runtime.framework.core.config import uid
 from agent_runtime.framework.core.contracts import AuthScope, Message, ToolCall
 
@@ -56,32 +57,61 @@ class PgSessionsMixin:
                    (SELECT count(*) FROM session_messages m WHERE m.thread_id=t.thread_id) AS message_count
             FROM agent_threads t
             WHERE t.actor_id=%s
-              AND EXISTS (SELECT 1 FROM session_messages m WHERE m.thread_id=t.thread_id)
+              AND (EXISTS (SELECT 1 FROM session_messages m WHERE m.thread_id=t.thread_id)
+                   OR EXISTS (SELECT 1 FROM workspace_files f WHERE f.thread_id=t.thread_id))
             ORDER BY t.created_at DESC
             LIMIT %s
             """,
             (scope.user_id, limit),
         )
 
-    def record_turn_start(self, thread_id: str, trace_id: str, user_text: str) -> None:
-        metadata = {"trace_id": trace_id}
-        # The chat client sends uploaded paths in a trailing attachment list.
-        _, separator, suffix = user_text.rpartition("[已上传工作区附件: ")
-        if separator and suffix.endswith("]"):
-            images = [path for path in suffix[:-1].split(", ") if path.startswith("uploads/")
-                      and path.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))]
-            if images:
-                metadata["visuals"] = [{"path": path} for path in dict.fromkeys(images)]
+    def latest_attachment_hashes(self, thread_id: str) -> Dict[str, str]:
         with self.transaction() as cur:
+            cur.execute(
+                """SELECT DISTINCT ON (pin.key) pin.key, pin.value
+                   FROM session_messages m CROSS JOIN LATERAL
+                        jsonb_each_text(m.metadata->'attachment_hashes') pin
+                   WHERE m.thread_id=%s AND m.role='user'
+                   ORDER BY pin.key, m.msg_id DESC""",
+                (thread_id,),
+            )
+            return dict(cur.fetchall())
+
+    def record_turn_start(self, thread_id: str, trace_id: str, user_text: str, attachment_hashes=None) -> None:
+        metadata = {"trace_id": trace_id}
+        requested = attachment_hashes or {}
+        if any(not p.startswith("uploads/") for p in requested):
+            raise AttachmentVersionUnavailable("附件必须来自此会话的 uploads 目录。")
+        with self.transaction() as cur:
+            if requested:
+                # Pinning, draft collection, and overwrites must agree on the same revision.
+                cur.execute("SELECT 1 FROM agent_threads WHERE thread_id=%s FOR UPDATE", (thread_id,))
+                cur.execute(
+                    """SELECT r.key FROM jsonb_each_text(%s::jsonb) r
+                       WHERE NOT EXISTS (SELECT 1 FROM workspace_files f
+                           WHERE f.thread_id=%s AND f.logical_path=r.key AND f.sha256=r.value)
+                       AND NOT EXISTS (SELECT 1 FROM workspace_upload_versions v
+                           WHERE v.thread_id=%s AND v.logical_path=r.key AND v.sha256=r.value)
+                       LIMIT 1""", (json.dumps(requested), thread_id, thread_id),
+                )
+                if cur.fetchone():
+                    raise AttachmentVersionUnavailable("所选附件版本已不可用，请重新上传后发送。")
+                metadata["attachment_hashes"] = requested
+                images = [{"path": p, "sha256": digest} for p, digest in requested.items()
+                          if p.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))]
+                if images:
+                    metadata["visuals"] = images
             cur.execute("""UPDATE agent_threads SET title=%s
                            WHERE thread_id=%s AND title='新对话'""",
                         (user_text.strip()[:48] or "新对话", thread_id))
             # Serialize the first message with abort, even if the executor thread is still running.
-            cur.execute("SELECT status FROM agent_runs WHERE thread_id=%s AND trace_id=%s FOR UPDATE",
+            cur.execute("SELECT status, request_id FROM agent_runs WHERE thread_id=%s AND trace_id=%s FOR UPDATE",
                         (thread_id, trace_id))
             run = cur.fetchone()
             if run and run[0] != "running":
                 raise ValueError("该运行已结束")
+            if run:
+                metadata["request_id"] = run[1]
             cur.execute("INSERT INTO runtime_traces(trace_id,thread_id) VALUES (%s,%s)", (trace_id, thread_id))
             cur.execute(
                 "INSERT INTO session_messages(thread_id,role,content,metadata) VALUES (%s,'user',%s,%s::jsonb)",
@@ -142,6 +172,9 @@ class PgSessionsMixin:
     def list_messages(self, thread_id: str, after_msg_id: int = 0) -> List[Message]:
         return self._read_messages(thread_id, after_msg_id, "metadata")
 
+    def list_turn_messages(self, thread_id: str, trace_id: str) -> List[Message]:
+        return self._read_messages(thread_id, 0, "metadata", trace_id)
+
     def list_context_messages(self, thread_id: str, after_msg_id: int = 0) -> List[Message]:
         """Read messages and their durable cancellation state in one database snapshot."""
         metadata_sql = """(metadata - 'user_aborted_run') || CASE WHEN metadata->>'trace_id' IN (
@@ -150,12 +183,15 @@ class PgSessionsMixin:
         ) THEN '{"user_aborted_run":true}'::jsonb ELSE '{}'::jsonb END"""
         return self._read_messages(thread_id, after_msg_id, metadata_sql)
 
-    def _read_messages(self, thread_id: str, after_msg_id: int, metadata_sql: str) -> List[Message]:
+    def _read_messages(self, thread_id: str, after_msg_id: int, metadata_sql: str,
+                       trace_id: Optional[str] = None) -> List[Message]:
+        turn_filter = "AND metadata->>'trace_id'=%(trace)s" if trace_id is not None else ""
         with self.transaction() as cur:
             cur.execute(
                 f"""SELECT role,content,tool_calls,tool_call_id,name,msg_id,{metadata_sql}
-                    FROM session_messages WHERE thread_id=%(thread)s AND msg_id>%(after)s ORDER BY msg_id""",
-                {"thread": thread_id, "after": after_msg_id},
+                    FROM session_messages WHERE thread_id=%(thread)s AND msg_id>%(after)s
+                    {turn_filter} ORDER BY msg_id""",
+                {"thread": thread_id, "after": after_msg_id, "trace": trace_id},
             )
             return [
                 Message(role, body, [ToolCall(**c) for c in calls], cid, name, mid, meta)
@@ -217,8 +253,9 @@ class PgSessionsMixin:
             oss_keys.update(r[0] for r in cur.fetchall() if r[0])
 
             cur.execute(
-                "SELECT oss_key, extracted_oss_key FROM workspace_files WHERE thread_id=%s",
-                (thread_id,),
+                """SELECT oss_key, extracted_oss_key FROM workspace_files WHERE thread_id=%s
+                   UNION ALL SELECT oss_key, extracted_oss_key FROM workspace_upload_versions WHERE thread_id=%s""",
+                (thread_id, thread_id),
             )
             oss_keys.update(k for row in cur.fetchall() for k in row if k)
 

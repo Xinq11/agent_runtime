@@ -12,6 +12,7 @@ from typing import Any, List, Optional, Tuple
 from agent_runtime.framework.context.memory import (
     ContextBudget, ContextWindowExceeded, _msg_tokens, _truncate_to_token_budget, assemble_before_model,
 )
+from agent_runtime.framework.core.config import log_event
 from agent_runtime.framework.core.contracts import Message, estimate_tokens
 
 
@@ -19,6 +20,10 @@ def _request_messages(messages, trace_id):
     """Keep durable attachment references, materializing only this request's visuals."""
     result = []
     for message in messages:
+        if message.role == "user" and message.metadata.get("attachment_hashes"):
+            pins = message.metadata["attachment_hashes"]
+            versions = "\n".join(f"{path} sha256={digest}" for path, digest in pins.items())
+            message = replace(message, content=f"{message.content}\n\n[已关联的附件版本]\n{versions}")
         if message.metadata.get("visuals"):
             source = message.metadata.get("trace_id", trace_id if message.msg_id is None else None)
             if not trace_id or source != trace_id:
@@ -60,18 +65,11 @@ def _mark_cancelled_turns(history: List[Message]) -> List[Message]:
     """Place the boundary after a whole tool batch; share its last real message's cursor."""
     marked = []
     request = None
-    cancelled = False
     for i, msg in enumerate(history):
         if msg.role == "user":
-            request = msg
-            cancelled = False
+            request = msg if msg.metadata.get("user_aborted_run") else None
         marked.append(msg)
-        # Older user rows lack trace_id, but a tagged tool result still identifies their turn.
-        if request and msg.metadata.get("user_aborted_run"):
-            trace = msg.metadata.get("trace_id")
-            if trace and request.metadata.get("trace_id", trace) == trace:
-                cancelled = True
-        if cancelled and (i + 1 == len(history) or history[i + 1].role == "user"):
+        if request is not None and (i + 1 == len(history) or history[i + 1].role == "user"):
             marked.append(Message("system", _CANCEL_NOTICE, msg_id=msg.msg_id,
                                   metadata={"cancelled_request": request.content}))
     return marked
@@ -211,19 +209,17 @@ class SessionCompactor:
                 await asyncio.to_thread(self.store.save_summary, ctx.thread_id, merged, new_cursor)
         elapsed = max(0.0, time.monotonic() - t0)
         outcome = "fallback" if used_fallback else "ok"
-        if self.obs is not None:
-            log_fn = getattr(self.obs, "log_event", None)
-            if log_fn is not None:
-                log_fn(
-                    "context_compacted",
-                    ctx.trace_id,
-                    ctx.thread_id,
-                    trigger=trigger,
-                    outcome=outcome,
-                    folded_messages=len(messages),
-                    persisted=bool(persist and new_cursor is not None),
-                    duration_ms=max(1, int(elapsed * 1000)),
-                )
+        log_event(
+            self.obs,
+            "context_compacted",
+            ctx.trace_id,
+            ctx.thread_id,
+            trigger=trigger,
+            outcome=outcome,
+            folded_messages=len(messages),
+            persisted=bool(persist and new_cursor is not None),
+            duration_ms=max(1, int(elapsed * 1000)),
+        )
         return merged
 
     async def budget_snapshot(

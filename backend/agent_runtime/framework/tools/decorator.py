@@ -11,6 +11,7 @@ Supports both sync and async functions with optional `ctx: ExecutionContext` inj
 from __future__ import annotations
 
 import inspect
+from types import UnionType
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union, get_args, get_origin, get_type_hints
 
 from agent_runtime.framework.core.config import call_sync_or_async
@@ -20,12 +21,17 @@ from agent_runtime.framework.tools.gateway import ToolSpec
 
 def _python_type_to_json_schema(tp: Any) -> Dict[str, Any]:
     origin = get_origin(tp)
-    if origin is Union:
+    if origin in (Union, UnionType):
         non_none = [arg for arg in get_args(tp) if arg is not type(None)]
         if len(non_none) == 1:
-            return _python_type_to_json_schema(non_none[0])
-        return {"type": "string"}
-    if tp is str or tp is Any:
+            schema = _python_type_to_json_schema(non_none[0])
+            return {**schema, "type": [schema["type"], "null"]} if "type" in schema else schema
+        return {"anyOf": [_python_type_to_json_schema(arg) for arg in get_args(tp)]}
+    if tp is type(None):
+        return {"type": "null"}
+    if tp is Any:
+        return {}
+    if tp is str:
         return {"type": "string"}
     if tp is bool:
         return {"type": "boolean"}
@@ -33,18 +39,24 @@ def _python_type_to_json_schema(tp: Any) -> Dict[str, Any]:
         return {"type": "integer"}
     if tp is float:
         return {"type": "number"}
-    if origin in (list, tuple, set) or tp in (list, tuple):
+    if origin in (list, tuple, set) or tp in (list, tuple, set):
         args = get_args(tp)
-        item_schema = _python_type_to_json_schema(args[0]) if args else {"type": "string"}
+        if origin is tuple and args and args[-1] is not Ellipsis:
+            return {"type": "array", "prefixItems": [_python_type_to_json_schema(arg) for arg in args],
+                    "minItems": len(args), "maxItems": len(args)}
+        item_schema = _python_type_to_json_schema(args[0]) if args else {}
         return {"type": "array", "items": item_schema}
     if origin is dict or tp is dict:
+        args = get_args(tp)
+        if len(args) == 2:
+            return {"type": "object", "additionalProperties": _python_type_to_json_schema(args[1])}
         return {"type": "object"}
     return {"type": "string"}
 
 
 def _build_schema_from_callable(
     fn: Callable[..., Any],
-) -> Tuple[Dict[str, Any], bool]:
+) -> Tuple[Dict[str, Any], Optional[str]]:
     sig = inspect.signature(fn)
     try:
         hints = get_type_hints(fn)
@@ -53,16 +65,18 @@ def _build_schema_from_callable(
 
     required: List[str] = []
     properties: Dict[str, Any] = {}
-    wants_ctx = False
+    context_param = None
 
     for param_name, param in sig.parameters.items():
         if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
             continue
         ann = hints.get(param_name, param.annotation)
         if param_name == "ctx" or ann is ExecutionContext:
-            wants_ctx = True
+            context_param = param_name
             continue
         prop_schema = _python_type_to_json_schema(ann if ann is not inspect.Parameter.empty else str)
+        if param.default is None and isinstance(prop_schema.get("type"), str):
+            prop_schema["type"] = [prop_schema["type"], "null"]
         if param.default is not inspect.Parameter.empty and param.default is not None:
             prop_schema["default"] = param.default
         properties[param_name] = prop_schema
@@ -75,7 +89,7 @@ def _build_schema_from_callable(
         "required": required,
         "additionalProperties": False,
     }
-    return json_schema, wants_ctx
+    return json_schema, context_param
 
 
 def tool(
@@ -90,14 +104,14 @@ def tool(
     """Turn a regular Python function into a `ToolSpec` with automatic JSON Schema."""
 
     def _decorate(func: Callable[..., Any]) -> ToolSpec:
-        schema, wants_ctx = _build_schema_from_callable(func)
+        schema, context_param = _build_schema_from_callable(func)
         tool_name = name or func.__name__
         doc = (description or inspect.getdoc(func) or tool_name).strip().splitlines()[0]
 
         async def _adapter(args: Dict[str, Any], ctx: ExecutionContext) -> Any:
             kwargs = dict(args)
-            if wants_ctx:
-                kwargs["ctx"] = ctx
+            if context_param is not None:
+                kwargs[context_param] = ctx
             return await call_sync_or_async(func, **kwargs)
 
         return ToolSpec(

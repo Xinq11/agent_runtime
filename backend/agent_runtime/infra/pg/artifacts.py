@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import os
 import time
@@ -9,6 +10,16 @@ from typing import List, Optional, Tuple
 
 from agent_runtime.framework.core.config import uid
 from agent_runtime.framework.core.contracts import ToolOutputBlob, WorkspaceFileRecord
+
+
+_REFERENCED_UPLOAD = """EXISTS (
+    SELECT 1 FROM session_messages m WHERE m.thread_id=v.thread_id AND (
+        m.metadata->'attachment_hashes'->>v.logical_path = v.sha256 OR
+        m.metadata->'written_file' = jsonb_build_object('path', v.logical_path, 'sha256', v.sha256) OR
+        m.metadata->'visuals' @> jsonb_build_array(jsonb_build_object(
+            'path', v.logical_path, 'sha256', v.sha256))
+    )
+)"""
 
 
 def _default_output_ttl_sec() -> int:
@@ -156,10 +167,8 @@ class PgArtifactsMixin:
                     raise ValueError(f"单会话工作区文件数已达上限（{max_files_per_thread} 个）")
 
         digest = hashlib.sha256(raw_bytes).hexdigest()
-        oss_key = f"workspaces/{thread_id}/{uid('wf')}/{logical_path}"
+        oss_key = f"workspaces/{thread_id}/blobs/{uid('wf')}"
         extracted_oss_key = f"{oss_key}.extracted.txt" if is_binary else oss_key
-        if is_binary and content_type == "application/pdf":
-            extracted_oss_key = f"{oss_key}.layout.txt"
         extracted_chars = len(extracted_text)
         superseded_keys: set[str] = set()
         try:
@@ -169,7 +178,7 @@ class PgArtifactsMixin:
             with self.transaction() as cur:
                 cur.execute("SELECT thread_id FROM agent_threads WHERE thread_id=%s FOR UPDATE", (thread_id,))
                 cur.execute(
-                    "SELECT oss_key, extracted_oss_key FROM workspace_files WHERE thread_id=%s AND logical_path=%s FOR UPDATE",
+                    "SELECT oss_key, extracted_oss_key, sha256 FROM workspace_files WHERE thread_id=%s AND logical_path=%s FOR UPDATE",
                     (thread_id, logical_path),
                 )
                 prev = cur.fetchone()
@@ -178,7 +187,25 @@ class PgArtifactsMixin:
                     if int(cur.fetchone()[0]) >= max_files_per_thread:
                         raise ValueError(f"单会话工作区文件数已达上限（{max_files_per_thread} 个）")
                 else:
-                    superseded_keys = {k for k in prev if k and k not in (oss_key, extracted_oss_key)}
+                    superseded_keys = {key for key in prev[:2] if key}
+                    cur.execute(
+                        """INSERT INTO workspace_upload_versions
+                           SELECT * FROM workspace_files WHERE thread_id=%s AND logical_path=%s
+                           ON CONFLICT (thread_id,logical_path,sha256) DO NOTHING""",
+                        (thread_id, logical_path),
+                    )
+                    if cur.rowcount:
+                        superseded_keys.clear()
+                    if logical_path.startswith("uploads/"):
+                        # Keep the previous draft for a second tab and every revision used in history.
+                        cur.execute(
+                            f"""DELETE FROM workspace_upload_versions v
+                               WHERE v.thread_id=%s AND v.logical_path=%s AND v.sha256<>%s
+                                 AND NOT {_REFERENCED_UPLOAD}
+                               RETURNING oss_key, extracted_oss_key""",
+                            (thread_id, logical_path, prev[2]),
+                        )
+                        superseded_keys.update(key for row in cur.fetchall() for key in row if key)
                 cur.execute(
                     """INSERT INTO workspace_files
                        (thread_id,logical_path,version,oss_key,sha256,size_bytes,
@@ -226,45 +253,49 @@ class PgArtifactsMixin:
             extracted_chars=extracted_chars,
         )
 
-    def read_workspace_file(
-        self, thread_id: str, logical_path: str
-    ) -> Tuple[Optional[str], Optional[WorkspaceFileRecord], Optional[str]]:
-        rows = self.rows(
-            """SELECT thread_id,logical_path,version,oss_key,sha256,size_bytes,
-                      content_type,updated_by,extracted_oss_key,extracted_chars
-               FROM workspace_files WHERE thread_id=%s AND logical_path=%s""",
-            (thread_id, logical_path),
-        )
-        if not rows:
-            return None, None, "file_not_found"
-        rec = WorkspaceFileRecord(**rows[0])
-        text_key = rec.extracted_oss_key or rec.oss_key
-        content = self.oss.get_text(text_key)
-        if (rec.content_type == "application/pdf" and text_key.endswith(".extracted.txt")
-                and content.startswith("[Page 1/")):
-            from agent_runtime.infra.documents import extract_pdf_text
+    @contextmanager
+    def _workspace_record(self, thread_id: str, logical_path: str, sha256: Optional[str]):
+        columns = """thread_id,logical_path,version,oss_key,sha256,size_bytes,
+                     content_type,updated_by,extracted_oss_key,extracted_chars"""
+        with self.transaction() as cur:
+            # Overwrite and deletion both lock this row before retiring any blob keys.
+            cur.execute(f"""SELECT {columns} FROM workspace_files
+                            WHERE thread_id=%s AND logical_path=%s FOR SHARE""",
+                        (thread_id, logical_path))
+            row = cur.fetchone()
+            record = WorkspaceFileRecord(*row) if row else None
+            if record and sha256 and record.sha256 != sha256:
+                cur.execute(f"""SELECT {columns} FROM workspace_upload_versions
+                                WHERE thread_id=%s AND logical_path=%s AND sha256=%s""",
+                            (thread_id, logical_path, sha256))
+                row = cur.fetchone()
+                record = WorkspaceFileRecord(*row) if row else None
+            yield record
 
-            content = extract_pdf_text(self.oss.get_bytes(rec.oss_key))
-        return content, rec, None
+    def read_workspace_file(
+        self, thread_id: str, logical_path: str, *, sha256: Optional[str] = None
+    ) -> Tuple[Optional[str], Optional[WorkspaceFileRecord], Optional[str]]:
+        with self._workspace_record(thread_id, logical_path, sha256) as rec:
+            if rec is None:
+                return None, None, "file_not_found"
+            text_key = rec.extracted_oss_key or rec.oss_key
+            return self.oss.get_text(text_key), rec, None
 
     def workspace_pdf_page_count(self, record: WorkspaceFileRecord) -> int:
         from agent_runtime.infra.vision import pdf_page_count
 
-        return pdf_page_count(self.oss.get_bytes(record.oss_key))
+        raw, _, error = self.read_workspace_bytes(record.thread_id, record.logical_path, sha256=record.sha256)
+        if error:
+            raise FileNotFoundError(record.logical_path)
+        return pdf_page_count(raw)
 
     def read_workspace_bytes(
-        self, thread_id: str, logical_path: str
+        self, thread_id: str, logical_path: str, *, sha256: Optional[str] = None
     ) -> Tuple[Optional[bytes], Optional[WorkspaceFileRecord], Optional[str]]:
-        rows = self.rows(
-            """SELECT thread_id,logical_path,version,oss_key,sha256,size_bytes,
-                      content_type,updated_by,extracted_oss_key,extracted_chars
-               FROM workspace_files WHERE thread_id=%s AND logical_path=%s""",
-            (thread_id, logical_path),
-        )
-        if not rows:
-            return None, None, "file_not_found"
-        rec = WorkspaceFileRecord(**rows[0])
-        return self.oss.get_bytes(rec.oss_key), rec, None
+        with self._workspace_record(thread_id, logical_path, sha256) as rec:
+            if rec is None:
+                return None, None, "file_not_found"
+            return self.oss.get_bytes(rec.oss_key), rec, None
 
     def list_workspace_files(self, thread_id: str) -> List[WorkspaceFileRecord]:
         rows = self.rows(
@@ -275,8 +306,23 @@ class PgArtifactsMixin:
         )
         return [WorkspaceFileRecord(**r) for r in rows]
 
-    def delete_workspace_file(self, thread_id: str, logical_path: str) -> None:
+    def delete_workspace_file(
+        self, thread_id: str, logical_path: str, *, draft_sha256: Optional[str] = None
+    ) -> None:
         with self.transaction() as cur:
+            cur.execute("SELECT thread_id FROM agent_threads WHERE thread_id=%s FOR UPDATE", (thread_id,))
+            if draft_sha256 is not None:
+                # Removing a draft may only reclaim a single unreferenced upload.
+                cur.execute(
+                    f"""SELECT 1 FROM workspace_files v WHERE thread_id=%s AND logical_path=%s
+                        AND version=1 AND sha256=%s AND NOT {_REFERENCED_UPLOAD}""",
+                    (thread_id, logical_path, draft_sha256),
+                )
+                if not cur.fetchone():
+                    return
+            cur.execute("SELECT oss_key, extracted_oss_key FROM workspace_upload_versions WHERE thread_id=%s AND logical_path=%s",
+                        (thread_id, logical_path))
+            archived = cur.fetchall()
             cur.execute(
                 "DELETE FROM workspace_files WHERE thread_id=%s AND logical_path=%s RETURNING oss_key, extracted_oss_key",
                 (thread_id, logical_path),
@@ -284,5 +330,5 @@ class PgArtifactsMixin:
             row = cur.fetchone()
             if not row:
                 raise LookupError("文件不存在")
-        for key in set(filter(None, row)):
+        for key in {key for keys in [row, *archived] for key in keys if key}:
             self.oss.delete_object(key)

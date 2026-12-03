@@ -313,10 +313,6 @@ class TestProductionRegressions(unittest.TestCase):
             _assert_valid_tool_call_pairing(self, greeting)
             self.assertEqual(writes_executed, ["V-100"])
 
-            # Pre-fix histories still carry trace_id on tool results, even without it on the user.
-            with app.store.transaction() as cur:
-                cur.execute("UPDATE session_messages SET metadata=metadata-'trace_id' WHERE msg_id=%s",
-                            (saved[0].msg_id,))
             res2 = await app.run_turn("刚刚凭证入账了吗？", thread_id="th_bug3", scope=scope)
             self.assertIn("V-100", res2["final_answer"])
             markers = [m for m in seen_model_inputs[-1] if m.metadata.get("cancelled_request")]

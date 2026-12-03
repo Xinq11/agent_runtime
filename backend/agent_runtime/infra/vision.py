@@ -27,7 +27,13 @@ def image_data_url(raw: bytes, *, page: int | None = None) -> str:
             if source.width * source.height > 40_000_000:
                 raise DocumentValidationError("image_too_large", "图片像素超过上限")
             source.thumbnail((1536, 1536))
-            image = ImageOps.exif_transpose(source).convert("RGB")
+            oriented = ImageOps.exif_transpose(source)
+            if "A" in oriented.getbands() or "transparency" in oriented.info:
+                rgba = oriented.convert("RGBA")
+                image = Image.new("RGB", rgba.size, "white")
+                image.paste(rgba, mask=rgba.getchannel("A"))
+            else:
+                image = oriented.convert("RGB")
     else:
         import pypdfium2 as pdfium
 

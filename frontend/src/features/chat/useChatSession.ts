@@ -22,20 +22,22 @@ import {
   ChatTurnItem,
   ModelConfig,
   RuntimeStateSnapshot,
+  SendChatMessage,
   ThreadSummary,
 } from "../../shared/types/runtime";
-import { applyStreamEventToItem } from "./sseReducer";
+import { applyStreamEventToItem, writtenFileRef } from "./sseReducer";
 
 function uid(prefix: string) {
   return `${prefix}_${Math.random().toString(16).slice(2, 10)}`;
 }
 
 const threadStorageKey = "agent-runtime.selected-thread";
+const draftThreadStorageKey = "agent-runtime.draft-thread";
 
-function rememberThread(threadId: string | null) {
+function rememberThread(threadId: string, draft = false) {
   try {
-    if (threadId) sessionStorage.setItem(threadStorageKey, threadId);
-    else sessionStorage.removeItem(threadStorageKey);
+    sessionStorage.setItem(draft ? draftThreadStorageKey : threadStorageKey, threadId);
+    sessionStorage.removeItem(draft ? threadStorageKey : draftThreadStorageKey);
   } catch {
     // Browsers can disable per-tab storage.
   }
@@ -43,7 +45,11 @@ function rememberThread(threadId: string | null) {
 
 export function useChatSession() {
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
-  const [activeThreadId, setActiveThreadId] = useState<string>(() => uid("th"));
+  const [activeThreadId, setActiveThreadId] = useState<string>(() => {
+    try {
+      return sessionStorage.getItem(threadStorageKey) || sessionStorage.getItem(draftThreadStorageKey) || uid("th");
+    } catch { return uid("th"); }
+  });
   const activeThreadIdRef = useRef(activeThreadId);
   activeThreadIdRef.current = activeThreadId;
   const streamAbortRef = useRef<AbortController | null>(null);
@@ -123,23 +129,15 @@ export function useChatSession() {
 
       const flushAssistantGroup = (group: Array<Record<string, unknown>>) => {
         if (group.length === 0) return;
-        const toolResultsById = new Map<string, { content: string; ok?: boolean }>();
-        for (const m of group) {
-          if (m.role === "tool" && m.tool_call_id) {
-            const meta =
-              m.metadata && typeof m.metadata === "object"
-                ? (m.metadata as Record<string, unknown>)
-                : null;
-            toolResultsById.set(String(m.tool_call_id), {
-              content: String(m.content || ""),
-              ok: typeof meta?.ok === "boolean" ? meta.ok : undefined,
-            });
-          }
-        }
-
         const activities: ActivityBlock[] = [];
         const assistantMsgs = group.filter((m) => m.role === "assistant");
-        for (const am of assistantMsgs) {
+        // A tool call ID is scoped to its assistant message.
+        for (const [index, am] of group.entries()) {
+          if (am.role !== "assistant") continue;
+          const toolResultsById = new Map<string, Record<string, unknown>>();
+          for (let i = index + 1; i < group.length && group[i].role === "tool"; i++) {
+            toolResultsById.set(String(group[i].tool_call_id), group[i]);
+          }
           const calls = Array.isArray(am.tool_calls)
             ? (am.tool_calls as Array<Record<string, unknown>>)
             : [];
@@ -149,8 +147,9 @@ export function useChatSession() {
             const isSubagent = rawName.startsWith("call_");
             const normalizedName = isSubagent ? rawName.slice(5) : rawName;
             const toolEntry = toolResultsById.get(tcId);
-            const rawResult = toolEntry?.content || "";
-            const isError = toolEntry?.ok === false || rawResult.startsWith("[cancelled]");
+            const meta = toolEntry?.metadata as Record<string, unknown> | undefined;
+            const rawResult = String(toolEntry?.content || "");
+            const isError = meta?.ok === false || rawResult.startsWith("[cancelled]");
             activities.push({
               id: `hist_act_${tcId}`,
               toolCallId: tcId,
@@ -162,6 +161,7 @@ export function useChatSession() {
                   ? (tc.args as Record<string, unknown>)
                   : undefined,
               ok: !isError,
+              writtenFile: writtenFileRef(meta?.written_file),
               preview: rawResult ? rawResult.slice(0, 320) : undefined,
             });
           }
@@ -218,6 +218,8 @@ export function useChatSession() {
           rebuilt.push({
             id: `hist_u_${m.msg_id ?? rebuilt.length}`,
             role: "user",
+            requestId: (m.metadata as {request_id?: string} | undefined)?.request_id,
+            attachmentHashes: (m.metadata as {attachment_hashes?: Record<string, string>} | undefined)?.attachment_hashes,
             content: String(m.content || ""),
             msgId: typeof m.msg_id === "number" ? m.msg_id : undefined,
             ts: Date.now() + rebuilt.length,
@@ -297,13 +299,14 @@ export function useChatSession() {
     let previous: string | null = null;
     try { previous = sessionStorage.getItem(threadStorageKey); } catch { /* storage disabled */ }
     if (previous) void selectThread(previous);
+    else rememberThread(activeThreadIdRef.current, true);
     return cancelClientStream;
   }, []);
 
   const newThread = () => {
-    rememberThread(null);
     cancelClientStream();
     const nextId = uid("th");
+    rememberThread(nextId, true);
     activeThreadIdRef.current = nextId;
     setActiveThreadId(nextId);
     setIsDraftThread(true);
@@ -320,22 +323,16 @@ export function useChatSession() {
       cancelClientStream();
     }
     await deleteThread(threadId);
+    try {
+      sessionStorage.removeItem(`ar:attachment-draft:${threadId}`);
+      sessionStorage.removeItem(`ar:attachment-draft:${threadId}:files`);
+      sessionStorage.removeItem(`ar:attachment-draft:${threadId}:pending`);
+    } catch { /* Storage is optional. */ }
     setThreads((prev) => prev.filter((t) => t.thread_id !== threadId));
-    if (activeThreadIdRef.current === threadId) {
-      rememberThread(null);
-      const nextId = uid("th");
-      activeThreadIdRef.current = nextId;
-      setActiveThreadId(nextId);
-      setIsDraftThread(true);
-      setLoading(false);
-      setActiveRunId(null);
-      setItems([]);
-      setSelectedTraceId(null);
-      setStateSnap(null);
-    }
+    if (activeThreadIdRef.current === threadId) newThread();
   };
 
-  const sendMessage = async (text: string) => {
+  const sendMessage: SendChatMessage = async (text, attachmentHashes, onSaved, requestId) => {
     const targetThreadId = activeThreadId;
     const wasDraft = isDraftThread;
     rememberThread(targetThreadId);
@@ -359,9 +356,10 @@ export function useChatSession() {
     }
 
     const asstId = uid("a");
+    const userId = uid("u");
     setItems((prev) => [
       ...prev,
-      { id: uid("u"), role: "user", content: text, ts: Date.now() },
+      { id: userId, role: "user", content: text, attachmentHashes, ts: Date.now() },
       { id: asstId, role: "assistant", content: "", activities: [], ts: Date.now() },
     ]);
     setLoading(true);
@@ -370,14 +368,24 @@ export function useChatSession() {
     streamAbortRef.current = ctrl;
     let turnTraceId: string | null = null;
     let pausedOnApproval = false;
+    let attachmentRejected = false;
+    let saved = false;
+    let rejected = false;
 
     try {
       await streamChatSSE({
         threadId: targetThreadId,
+        requestId,
         message: text,
+        attachmentHashes,
         signal: ctrl.signal,
         onEvent: (event, data) => {
           if (ctrl.signal.aborted || activeThreadIdRef.current !== targetThreadId) return;
+          if (!saved && (["message_saved", "done", "approval_required"].includes(event) ||
+                         (event === "meta" && data.message_saved === true))) {
+            saved = true;
+            onSaved?.();
+          }
           if (event === "meta") {
             if (typeof data.run_id === "string" && data.run_id) setActiveRunId(data.run_id);
             if (typeof data.trace_id === "string") {
@@ -385,6 +393,8 @@ export function useChatSession() {
               setSelectedTraceId(data.trace_id);
             }
           }
+          if (event === "error" && data.error_code === "attachment_version_unavailable") attachmentRejected = true;
+          if (!saved && (event === "error" || event === "cancelled")) rejected = true;
           if (event === "approval_required") {
             pausedOnApproval = true;
           }
@@ -393,11 +403,12 @@ export function useChatSession() {
       });
     } catch (err) {
       if (!ctrl.signal.aborted && activeThreadIdRef.current === targetThreadId) {
-        const msg = `连接后端失败：${err instanceof Error ? err.message : String(err)}`;
+        const msg = `发送失败：${err instanceof Error ? err.message : String(err)}`;
         setItems((prev) => prev.map((it) => (it.id === asstId ? { ...it, content: msg } : it)));
       }
     } finally {
       if (!ctrl.signal.aborted && activeThreadIdRef.current === targetThreadId) {
+        if (!saved) setItems(prev => prev.filter(item => item.id !== userId));
         setLoading(false);
         if (!pausedOnApproval) setActiveRunId(null);
         await refreshAll(targetThreadId, turnTraceId, false);
@@ -406,6 +417,8 @@ export function useChatSession() {
         if (ths) setThreads(ths);
       }
     }
+    if (attachmentRejected) return "attachment_expired";
+    if (rejected) return "rejected";
   };
 
   const abortRun = async (runId?: string) => {
@@ -549,8 +562,8 @@ export function useChatSession() {
     return uploaded;
   };
 
-  const downloadFile = async (path: string) => {
-    await downloadThreadFile(activeThreadIdRef.current, path);
+  const downloadFile = async (path: string, sha256?: string) => {
+    await downloadThreadFile(activeThreadIdRef.current, path, sha256);
   };
 
   const activeThreadTitle = isDraftThread
@@ -579,7 +592,7 @@ export function useChatSession() {
     decideApproval,
     setFeedback,
     uploadAttachment,
-    removeAttachment: (path: string) => removeThreadFile(activeThreadId, path),
+    removeAttachment: (path: string, sha256: string) => removeThreadFile(activeThreadId, path, sha256),
     downloadFile,
   };
 }

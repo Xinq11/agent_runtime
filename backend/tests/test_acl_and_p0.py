@@ -199,10 +199,15 @@ class TestPluggableAclAndP0Fixes(unittest.TestCase):
             "X-User-Id": "u_boss",
             "X-User-Roles": "manager",
         }
+        wrong_thread = client.post(
+            f"/api/v1/approvals/{review_id}/resume/sse", headers=boss_hdr,
+            json={"approved": True, "thread_id": "other-thread"},
+        )
+        self.assertEqual(wrong_thread.status_code, 404)
         r_ok = client.post(
             f"/api/v1/approvals/{review_id}/resume/sse",
             headers=boss_hdr,
-            json={"approved": True, "thread_id": "th_pay", "approver_id": "spoofed_ceo"},
+            json={"approved": True, "approver_id": "spoofed_ceo"},
         )
         self.assertEqual(r_ok.status_code, 200)
         self.assertIn("event: done", r_ok.text)
@@ -471,6 +476,92 @@ class TestPluggableAclAndP0Fixes(unittest.TestCase):
         self.assertEqual(r_del.status_code, 200)
         self.assertTrue(r_del.json()["deleted"])
         self.assertEqual(len(client.get("/api/v1/threads/th_fb_1/feedback", headers=alice_h).json()["feedback"]), 0)
+
+    def test_generated_report_download_is_pinned_to_the_successful_write(self):
+        import hashlib
+        import json
+        from agent_runtime.api import chat_stream
+
+        path = "reports/q3.md"
+        def router(ctx, text, results, names):
+            if results and results[-1].metadata.get("trace_id") == ctx.trace_id:
+                return Message("assistant", "done")
+            return Message("assistant", "", tool_calls=[ToolCall("write1", "write", {"path": path, "content": text})])
+
+        runtime = AgentRuntimeApp(store=get_test_store(), model=EchoTestModel(router))
+        app = _make_http_app(runtime)
+        app.include_router(chat_stream.router, prefix="/api/v1")
+        base = "/api/v1/threads/reports"
+        with TestClient(app, headers={"X-User-Id": "report-owner"}) as client:
+            for text in ("第一版", "第二版", "第三版"):
+                response = client.post("/api/v1/chat/sse", json={"thread_id": "reports", "message": text})
+                events = [json.loads(line[5:]) for line in response.text.splitlines() if line.startswith("data:")]
+                self.assertEqual(events[-1]["type"], "done")
+                ref, = [e["payload"]["written_file"] for e in events if "written_file" in e["payload"]]
+                self.assertEqual(ref, {"path": path, "sha256": hashlib.sha256(text.encode()).hexdigest()})
+
+            history = client.get(base + "/messages").json()["messages"]
+            pins = [m["metadata"]["written_file"] for m in history if m["role"] == "tool"]
+            self.assertEqual(len(pins), 3)
+            for ref, text in zip(pins, ("第一版", "第二版", "第三版")):
+                download = client.get(base + "/files/download", params=ref)
+                self.assertEqual((download.status_code, download.content), (200, text.encode()))
+            self.assertEqual(client.get(base + "/files/download", params={"path": path}).content, "第三版".encode())
+            self.assertEqual(client.delete(base + "/files", params={"path": path}).status_code, 200)
+            self.assertEqual(client.get(base + "/files/download", params=pins[0]).status_code, 404)
+
+    def test_upload_only_thread_and_historical_attachment_download(self):
+        from agent_runtime.api import chat_stream
+        model_prompts = []
+
+        class ReadAttachment:
+            async def generate(self, *, messages, **kwargs):
+                if messages[-1].role == "tool":
+                    return Message("assistant", messages[-1].content)
+                model_prompts.append(messages[-1].content)
+                return Message("assistant", "", tool_calls=[ToolCall("read1", "read", {"path": "uploads/report.txt"})])
+
+        runtime = AgentRuntimeApp(store=get_test_store(), model=ReadAttachment())
+        api = _make_http_app(runtime)
+        api.include_router(chat_stream.router, prefix="/api/v1")
+        base = "/api/v1/threads/documents"
+        endpoint = base + "/files"
+        with TestClient(api, headers={"X-User-Id": "owner"}) as client:
+            def upload(content):
+                res = client.post(endpoint, files={"file": ("report.txt", content)})
+                res.raise_for_status()
+                return res.json()["file"]
+            first = upload(b"first")
+            self.assertIn("documents", [t["thread_id"] for t in client.get("/api/v1/threads").json()["threads"]])
+            second = upload(b"second")
+            path, digest = first["logical_path"], first["sha256"]
+            payload = {"thread_id": "documents", "message": "请读取附件",
+                       "attachment_hashes": {path: digest}}
+            self.assertIn("event: done", client.post("/api/v1/chat/sse", json=payload).text)
+            history = client.get(base + "/messages").json()["messages"]
+            self.assertIn("first", history[-1]["content"])
+            self.assertNotIn("second", history[-1]["content"])
+            msg = history[0]
+            self.assertEqual(msg["content"], "请读取附件")
+            self.assertIn(path, model_prompts[0])
+            self.assertEqual(msg["metadata"]["attachment_hashes"], {path: digest})
+            client.delete(endpoint, params={"path": path, "draft_sha256": second["sha256"]}).raise_for_status()
+            download = endpoint + "/download"
+            self.assertEqual(client.get(download, params={"path": path, "sha256": digest}).content, b"first")
+            self.assertEqual(client.get(download, params={"path": path}).content, b"second")
+            self.assertEqual(client.get(download, params={"path": path, "sha256": "0"*64}).status_code, 404)
+            second_record = runtime.store.list_workspace_files("documents")[0]
+            upload(b"third")
+            upload(b"fourth")
+            self.assertEqual(client.get(download, params={"path": path, "sha256": digest}).content, b"first")
+            self.assertEqual(client.get(download, params={"path": path, "sha256": second["sha256"]}).status_code, 404)
+            with self.assertRaises(FileNotFoundError):
+                runtime.store.oss.get_bytes(second_record.oss_key)
+            stale = client.post("/api/v1/chat/sse", json={**payload, "attachment_hashes": {path: second["sha256"]}})
+            self.assertIn("所选附件版本已不可用", stale.text)
+            self.assertEqual(len(model_prompts), 1)
+            self.assertEqual(client.delete(endpoint, params={"path": path}).status_code, 200)
+            self.assertEqual(client.get(download, params={"path": path, "sha256": digest}).status_code, 404)
 
     def test_workspace_policy_uses_stored_path_across_http_and_tools(self):
         from agent_runtime.infra.documents import parse_uploaded_document

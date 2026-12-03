@@ -4,6 +4,14 @@ function shortId(prefix: string) {
   return `${prefix}_${Math.random().toString(16).slice(2, 10)}`;
 }
 
+export function writtenFileRef(value: unknown): ActivityBlock["writtenFile"] {
+  if (!value || typeof value !== "object") return undefined;
+  const {path, sha256} = value as Record<string, unknown>;
+  if (typeof path === "string" && typeof sha256 === "string" && /^[a-f0-9]{64}$/.test(sha256)) {
+    return {path, sha256};
+  }
+}
+
 /**
  * Pure reducer applying a single SSE v1 event payload to the assistant turn item.
  */
@@ -95,6 +103,7 @@ export function applyStreamEventToItem(
         ok: typeof data.ok === "boolean" ? data.ok : undefined,
         truncated: Boolean(data.truncated),
         refId: data.ref_id ? String(data.ref_id) : undefined,
+        writtenFile: writtenFileRef(data.written_file),
         ossKey: data.oss_key ? String(data.oss_key) : undefined,
         preview: data.preview ? String(data.preview) : undefined,
       };

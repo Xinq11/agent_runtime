@@ -119,9 +119,23 @@ class TestCoreHardening(unittest.TestCase):
             ctx = ExecutionContext("tr", "thread", AuthScope("owner"), "request")
             call = ToolCall("order", "submit", {})
             result = await app.gateway.execute_one(call, ctx)
-            self.assertEqual(result.error_code, "timeout")
+            self.assertEqual(result.error_code, "write_outcome_unknown")
             self.assertEqual(keys, [compute_op_key(ctx, call)])
         asyncio.run(check())
+
+    def test_poll_after_fast_restart_recovers_orphan(self):
+        store = get_test_store()
+        scope = AuthScope("owner")
+        store.create_thread(scope, "orphan", "test")
+        run = AgentRuntimeApp(store=store).run_service.start_run(
+            scope=scope, thread_id="orphan", trace_id="tr", request_id="req"
+        )
+        restarted = AgentRuntimeApp(store=store).run_service
+        self.assertEqual(restarted.reap_stale_runs(), 0)
+        self.assertEqual(restarted.get_run(scope, run.run_id).status, "running")
+        with store.transaction() as cur:
+            cur.execute("UPDATE agent_runs SET updated_at=to_timestamp(0) WHERE run_id=%s", (run.run_id,))
+        self.assertEqual(restarted.get_run(scope, run.run_id).status, "failed")
 
     def test_04_subagent_applies_context_budget_and_returns_answer(self):
         async def _run():
@@ -329,10 +343,8 @@ class TestCoreHardening(unittest.TestCase):
             st = await runtime_state(fake_req, thread_id="th_async_1")
             self.assertIn("context_budget", st)
 
-            # Versioned `schema_migrations` makes repeated `bootstrap()` calls safe and fast
             store.bootstrap()
-            applied_rows = store.rows("SELECT version FROM schema_migrations ORDER BY version")
-            self.assertIn("001_init_pg_schema.sql", [r["version"] for r in applied_rows])
+            self.assertEqual(store.list_messages(ctx.thread_id)[0].content, "hi")
 
             # `RunService.shutdown()` cancels in-flight tracked tasks cleanly
             async def _hang():

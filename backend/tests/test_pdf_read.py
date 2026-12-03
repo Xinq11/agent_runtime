@@ -39,6 +39,21 @@ def fixture_pdf():
 
 
 class TestPdfRead(unittest.IsolatedAsyncioTestCase):
+    def test_transparent_black_text_survives_vision_conversion(self):
+        import base64
+        from PIL import Image, ImageDraw
+        from agent_runtime.infra.vision import image_data_url
+
+        png = Image.new("RGBA", (96, 32), (0, 0, 0, 0))
+        ImageDraw.Draw(png).text((5, 5), "Report", fill=(0, 0, 0, 255))
+        raw = BytesIO()
+        png.save(raw, format="PNG")
+        encoded = image_data_url(raw.getvalue()).split(",", 1)[1]
+        with Image.open(BytesIO(base64.b64decode(encoded))) as actual:
+            lo, hi = actual.convert("L").getextrema()
+            self.assertLess(lo, 40)
+            self.assertGreater(hi, 245)
+
     async def test_text_and_default_reads_send_matching_page_images(self):
         raw = fixture_pdf()
         plain = PdfReader(BytesIO(raw)).pages[0].extract_text()

@@ -6,6 +6,7 @@ import asyncio
 from contextlib import suppress
 from dataclasses import asdict
 import logging
+from urllib.parse import quote
 from typing import Any, Awaitable, Callable, Dict, Optional, Tuple, Type
 
 from fastapi import APIRouter, HTTPException, Request
@@ -14,7 +15,9 @@ from fastapi.responses import StreamingResponse
 from agent_runtime.api.deps import caller_scope_async
 from agent_runtime.api.schemas import AbortRequest, ChatRequest
 from agent_runtime.framework.context.memory import ContextWindowExceeded
-from agent_runtime.framework.core.contracts import ModelNotConfiguredError, SSEEvent
+from agent_runtime.framework.core.config import log_event
+from agent_runtime.framework.core.contracts import ModelNotConfiguredError, SSEEvent, WriteReconciliationRequired
+from agent_runtime.framework.core.contracts.messages import AttachmentVersionUnavailable
 from agent_runtime.framework.core.runs import RunConflictError, RunNotFoundError
 
 log = logging.getLogger("agent-runtime.chat")
@@ -64,16 +67,16 @@ def stream_run_sse(
             if trace_id:
                 meta_payload["trace_id"] = trace_id
             run_stream.publish(SSEEvent("meta", meta_payload))
-            if log_lifecycle and obs is not None and hasattr(obs, "log_event"):
-                obs.log_event("turn_start", trace_id, thread_id, run_id=run_id)
+            if log_lifecycle:
+                log_event(obs, "turn_start", trace_id, thread_id, run_id=run_id)
 
             entered_execution = True
             final = await execute_fn()
             resolved_trace = final.get("trace_id") or trace_id
             resolved_run = final.get("run_id") or run_id
             if final.get("status") == "cancelled":
-                if log_lifecycle and obs is not None and hasattr(obs, "log_event"):
-                    obs.log_event("turn_cancelled", resolved_trace, thread_id, run_id=resolved_run)
+                if log_lifecycle:
+                    log_event(obs, "turn_cancelled", resolved_trace, thread_id, run_id=resolved_run)
                 run_stream.publish(
                     SSEEvent("cancelled", {"run_id": resolved_run, "thread_id": thread_id, "trace_id": resolved_trace})
                 )
@@ -104,8 +107,8 @@ def stream_run_sse(
         except asyncio.CancelledError:
             if not entered_execution and on_unentered_cancel is not None:
                 await on_unentered_cancel()
-            if log_lifecycle and obs is not None and hasattr(obs, "log_event"):
-                obs.log_event("turn_cancelled", trace_id, thread_id, run_id=run_id)
+            if log_lifecycle:
+                log_event(obs, "turn_cancelled", trace_id, thread_id, run_id=run_id)
             with suppress(Exception):
                 run_stream.publish(
                     SSEEvent("cancelled", {"run_id": run_id, "thread_id": thread_id, "trace_id": trace_id})
@@ -114,15 +117,17 @@ def stream_run_sse(
             log.exception("SSE run failed: run_id=%s trace_id=%s", run_id, trace_id)
             if not entered_execution and on_unentered_error is not None:
                 await on_unentered_error(type(exc).__name__)
-            if log_lifecycle and obs is not None and hasattr(obs, "log_event"):
-                obs.log_event("turn_error", trace_id, thread_id, run_id=run_id, error=type(exc).__name__)
+            if log_lifecycle:
+                log_event(obs, "turn_error", trace_id, thread_id, run_id=run_id, error=type(exc).__name__)
             if isinstance(exc, HTTPException):
                 detail = exc.detail
-            elif isinstance(exc, passthru_errors):
+            elif isinstance(exc, (WriteReconciliationRequired, AttachmentVersionUnavailable, *passthru_errors)):
                 detail = str(exc)
             else:
                 detail = error_fallback
             err_payload: Dict[str, Any] = {"error": detail, "run_id": run_id}
+            if isinstance(exc, AttachmentVersionUnavailable):
+                err_payload["error_code"] = exc.code
             if trace_id:
                 err_payload["trace_id"] = trace_id
             run_stream.publish(SSEEvent("error", err_payload))
@@ -149,7 +154,17 @@ async def get_run(run_id: str, req: Request):
         rec = await asyncio.to_thread(req.app.state.runtime.run_service.get_run, scope, run_id)
     except RunNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
-    return asdict(rec)
+    result = asdict(rec)
+    resolve_trace = getattr(req.app.state.runtime.store, "resolve_trace_thread", None)
+    if resolve_trace is not None:
+        try:
+            result["message_saved"] = await asyncio.to_thread(resolve_trace, scope, rec.trace_id) == rec.thread_id
+        except LookupError:
+            result["message_saved"] = False
+    prefix = AttachmentVersionUnavailable.code + ": "
+    if (rec.error_detail or "").startswith(prefix):
+        result.update(error_code=AttachmentVersionUnavailable.code, error_detail=rec.error_detail[len(prefix):])
+    return result
 
 
 @router.post("/chat/abort", status_code=202, summary="主动中止正在执行或待审批的 Run")
@@ -163,15 +178,14 @@ async def abort_chat(req: Request, body: AbortRequest):
     except RunNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
     obs = getattr(runtime, "obs", None)
-    if obs is not None and hasattr(obs, "log_event"):
-        obs.log_event(
-            "turn_aborted",
-            rec.trace_id,
-            rec.thread_id,
-            run_id=rec.run_id,
-            status=rec.status,
-            msg=f"Run {rec.run_id} abort requested -> status={rec.status}",
-        )
+    log_event(
+        obs, "turn_aborted",
+        rec.trace_id,
+        rec.thread_id,
+        run_id=rec.run_id,
+        status=rec.status,
+        msg=f"Run {rec.run_id} abort requested -> status={rec.status}",
+    )
     return {"ok": True, "run": asdict(rec)}
 
 
@@ -195,7 +209,8 @@ async def chat_sse(req: Request, body: ChatRequest):
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
     except RunConflictError as exc:
-        raise HTTPException(409, str(exc)) from exc
+        headers = {"Location": f"../runs/{quote(exc.run_id, safe='')}"} if exc.run_id else None
+        raise HTTPException(409, str(exc), headers=headers) from exc
 
     tid, trace, request_id = ctx.thread_id, ctx.trace_id, ctx.request_id
 
@@ -217,6 +232,7 @@ async def chat_sse(req: Request, body: ChatRequest):
             trace_id=trace,
             request_id=request_id,
             user_text=text,
+            attachment_hashes=body.attachment_hashes,
         ),
         require_api_key=True,
         on_unentered_cancel=_on_cancel,

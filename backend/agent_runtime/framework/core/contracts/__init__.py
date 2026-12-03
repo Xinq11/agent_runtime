@@ -27,6 +27,9 @@ from agent_runtime.framework.core.contracts.runtime import (
     RunRecord,
     SpanRecord,
     TruncatedToolRequest,
+    WriteOutcomeUnknown,
+    WriteReceiptError,
+    WriteReconciliationRequired,
 )
 
 __all__ = [
@@ -46,6 +49,9 @@ __all__ = [
     "ToolOutputBlob",
     "ToolResult",
     "TruncatedToolRequest",
+    "WriteOutcomeUnknown",
+    "WriteReceiptError",
+    "WriteReconciliationRequired",
     "WorkspaceFileRecord",
     "canonical_hash",
     "estimate_tokens",

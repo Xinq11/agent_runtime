@@ -77,6 +77,10 @@ class TestNativeAgentLoop(unittest.TestCase):
                 auth_scope=scope,
             )
 
+            app.store.create_thread(scope, ctx.thread_id, "审批恢复")
+            app.store.save_turn_messages(
+                ctx.thread_id, "earlier-trace", [Message("assistant", "上一轮答复")], step_key="answer"
+            )
             paused = await app.run_turn("记录草稿并转账 50000 到 ACC-88", ctx=ctx)
             self.assertIn("__interrupt__", paused)
             self.assertEqual(write_side_effects, ["准备付款50000"])
@@ -101,6 +105,8 @@ class TestNativeAgentLoop(unittest.TestCase):
 
             # Saved session history in PG must have no duplicate tool messages after replay
             saved = app.store.list_messages("th_lg_replay_1")
+            self.assertEqual(saved[0].content, "上一轮答复")
+            self.assertEqual(app.store.list_turn_messages(ctx.thread_id, ctx.trace_id), saved[1:])
             tool_ids = [m.tool_call_id for m in saved if m.role == "tool"]
             self.assertEqual(tool_ids, ["call_w1", "call_hr1"])
 

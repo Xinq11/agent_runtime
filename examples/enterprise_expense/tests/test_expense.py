@@ -170,9 +170,35 @@ class TestExpensePlugin(unittest.TestCase):
         self.assertTrue(store.delete_thread(scope, "legacy_thread"))
         self.assertEqual(store.rows("SELECT approval_id FROM oa_approvals"), [])
 
+    def test_expense_summary_reconciles_to_details(self):
+        from collections import Counter
+        from enterprise_expense.tools import create_expense_tools
+
+        async def check():
+            query = create_expense_tools(None)[0]
+            args = {"region": "华东区", "quarter": "Q3"}
+            details = await query.handler({**args, "verbose": True}, None)
+            summary = await query.handler(args, None)
+            counts, monthly, categories = Counter(), Counter(), Counter()
+            amounts = []
+            for line in details.splitlines():
+                fields = line.split(" | ")
+                amount = int(fields[-1].removeprefix("超标 ¥").replace(",", ""))
+                amounts.append(amount)
+                counts[fields[3]] += 1
+                monthly[fields[3]] += amount
+                categories[fields[4]] += amount
+            self.assertIn(f"共 {len(amounts)} 笔，合计 ¥{sum(amounts):,}，最高单笔 ¥{max(amounts):,}", summary)
+            for month, amount in monthly.items():
+                self.assertIn(f"{month} {counts[month]} 笔 ¥{amount:,}", summary)
+            for category, amount in categories.items():
+                self.assertIn(f"{category} ¥{amount:,}", summary)
+        asyncio.run(check())
+
     def test_02_truncation_spill_and_cross_user_acl_denial(self):
         async def _run():
             app, _writes = build_full_app()
+            app.gateway.max_result_tokens = 140
             alice_scope = AuthScope(user_id="u_alice", roles=("employee",))
             ctx = ExecutionContext(
                 trace_id=uid("tr"),

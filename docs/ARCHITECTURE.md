@@ -4,7 +4,7 @@ Python 应用通过 `AgentRuntimeApp` 提交请求，参考 HTTP 服务把同一
 
 ## 服务启动
 
-FastAPI 在应用生命周期内打开 PostgreSQL 连接池、执行核心迁移，创建模型客户端并装配运行时。客户插件可以注册业务工具、中间件、子 Agent 和 HTTP 路由，并通过 `bootstrap_store` 初始化自己的表。装配结束后工具注册表冻结。HTTP 服务退出时回收运行任务、等待摘要任务并关闭连接池。[服务入口](../backend/agent_runtime/api/main.py) · [SDK 装配](../backend/agent_runtime/framework/agent/app.py)
+FastAPI 在应用生命周期内打开 PostgreSQL 连接池、初始化核心表，创建模型客户端并装配运行时。客户插件可以注册业务工具、中间件、子 Agent 和 HTTP 路由，并通过 `bootstrap_store` 初始化自己的表。装配结束后工具注册表冻结。HTTP 服务退出时回收运行任务、等待摘要任务并关闭连接池。[服务入口](../backend/agent_runtime/api/main.py) · [SDK 装配](../backend/agent_runtime/framework/agent/app.py)
 
 ## 一轮差旅审批怎样执行
 

@@ -9,14 +9,18 @@ import json
 import math
 from typing import Any, List, Optional
 
+import httpx
+
 from agent_runtime.framework.core.contracts import ApprovalTicket
 
-from agent_runtime.framework.core.config import call_sync_or_async, open_span_async
+from agent_runtime.framework.core.config import call_sync_or_async, log_event, open_span_async
 from agent_runtime.framework.core.contracts import (
     ExecutionContext,
     RiskLevel,
     ToolCall,
     ToolResult,
+    WriteReceiptError,
+    WriteReconciliationRequired,
     canonical_hash,
     estimate_tokens,
     truncate_to_tokens,
@@ -50,7 +54,7 @@ def _matches_json_type(value: Any, expected: str) -> bool:
     if expected == "integer":
         return isinstance(value, int) and not isinstance(value, bool)
     if expected == "number":
-        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+        return type(value) is int or (isinstance(value, float) and math.isfinite(value))
     if expected == "boolean":
         return isinstance(value, bool)
     if expected == "array":
@@ -62,29 +66,39 @@ def _matches_json_type(value: Any, expected: str) -> bool:
     return True
 
 
-def _validate_schema_types(args: dict, schema: Optional[dict], required_args: tuple) -> Optional[str]:
-    if not isinstance(schema, dict):
-        return None
-    props = schema.get("properties")
-    if not isinstance(props, dict):
-        return None
-    for key, val in args.items():
-        prop = props.get(key)
-        if not isinstance(prop, dict):
-            continue
-        expected = prop.get("type")
-        if not expected:
-            continue
-        if val is None and key not in required_args:
-            continue
-        allowed_types = expected if isinstance(expected, list) else [expected]
-        if not any(_matches_json_type(val, t) for t in allowed_types):
-            return f"arg '{key}' expected {expected}, got {type(val).__name__}"
+def _schema_error(value: Any, schema: dict, path: str) -> Optional[str]:
+    alternatives = schema.get("anyOf")
+    if alternatives and all(_schema_error(value, option, path) for option in alternatives):
+        return f"arg '{path}' does not match any allowed type"
+    expected = schema.get("type")
+    types = expected if isinstance(expected, list) else [expected]
+    if expected and not any(_matches_json_type(value, typ) for typ in types):
+        return f"arg '{path}' expected {expected}, got {type(value).__name__}"
+    if isinstance(value, list):
+        if len(value) < schema.get("minItems", 0) or len(value) > schema.get("maxItems", math.inf):
+            return f"invalid array length for '{path}'"
+        prefix = schema.get("prefixItems", ())
+        for index, item in enumerate(value):
+            field = prefix[index] if index < len(prefix) else schema.get("items")
+            if isinstance(field, dict):
+                error = _schema_error(item, field, f"{path}[{index}]")
+                if error:
+                    return error
+    if isinstance(value, dict):
+        properties = schema.get("properties", {})
+        for key in schema.get("required", ()):
+            if key not in value:
+                return f"missing argument '{path}.{key}'"
+        for key, item in value.items():
+            field = properties.get(key, schema.get("additionalProperties"))
+            child_path = f"{path}.{key}" if path else key
+            if field is False:
+                return f"unexpected argument '{child_path}'"
+            if isinstance(field, dict):
+                error = _schema_error(item, field, child_path)
+                if error:
+                    return error
     return None
-
-
-async def _invoke(spec: ToolSpec, args: dict, ctx: ExecutionContext) -> Any:
-    return await call_sync_or_async(spec.handler, args, ctx)
 
 
 def compute_op_key(ctx: ExecutionContext, call: ToolCall) -> str:
@@ -150,6 +164,8 @@ class ToolGateway:
                 oss_key=result.metadata.get("oss_key"),
                 preview=result.content[:240],
             )
+            if result.ok and "written_file" in result.metadata:
+                fields["written_file"] = result.metadata["written_file"]
             return result
         except ApprovalRequired:
             status = "approval_required"
@@ -158,8 +174,8 @@ class ToolGateway:
             status = "cancelled"
             raise
         finally:
-            if self.tracer is not None and hasattr(self.tracer, "log_event"):
-                self.tracer.log_event("tool_status", ctx.trace_id, ctx.thread_id, tool=call.name, known_tool=bool(self.registry.get(call.name)), status=status)
+            log_event(self.tracer, "tool_status", ctx.trace_id, ctx.thread_id,
+                      tool=call.name, known_tool=spec is not None, status=status)
             await ctx.emit(
                 "tool_status",
                 {**fields, "phase": "paused" if status == "approval_required" else "done", "status": status},
@@ -229,7 +245,7 @@ class ToolGateway:
         try:
             if not _json_value(call.args):
                 return _error(call, "invalid_args", "expected JSON values")
-            type_err = _validate_schema_types(call.args, spec.parameters_schema, spec.required_args)
+            type_err = _schema_error(call.args, spec.parameters_schema or {}, "")
             if type_err:
                 return _error(call, "invalid_args", type_err)
             args = deepcopy(call.args)
@@ -269,29 +285,66 @@ class ToolGateway:
                 op_key=op_key,
                 tool_call_id=call.id,
             )
+            record_dispatch = getattr(self.store, "record_write_dispatch", None)
+            if op_key and ctx.run_id and record_dispatch is not None:
+                if not await asyncio.to_thread(record_dispatch, ctx, call.id, op_key):
+                    raise asyncio.CancelledError("Run ended before write dispatch")
+            receipt_key = op_key
             try:
-                value = await asyncio.wait_for(_invoke(spec, args, child), spec.timeout_sec)
-                result = await asyncio.to_thread(self._format_result, call, spec, ctx, value)
+                value = await asyncio.wait_for(call_sync_or_async(spec.handler, args, child), spec.timeout_sec)
             except asyncio.CancelledError:
                 raise
-            except AuthorizationError as exc:
-                result = _error(call, "permission_denied", exc.reason)
-            except AccessControlError as exc:
-                result = _error(call, "acl_error", str(exc))
-            except asyncio.TimeoutError:
-                result = _error(call, "timeout", "工具执行超时。")
+            except WriteReconciliationRequired as exc:
+                if not op_key:
+                    raise
+                receipt_key = exc.op_key or op_key
+                code = "write_receipt_error" if isinstance(exc, WriteReceiptError) else "write_outcome_unknown"
+                result = _error(call, code, f"{exc}（操作 ID {receipt_key}）")
             except Exception as exc:
-                result = _error(call, "tool_error", type(exc).__name__)
+                # Inside a write handler an exception cannot prove the downstream did not commit.
+                if op_key:
+                    result = _error(call, "write_outcome_unknown",
+                                    f"写入结果待核对（{type(exc).__name__}）。请使用操作 ID {op_key} 查询业务系统后再决定是否重试。")
+                elif isinstance(exc, AuthorizationError):
+                    result = _error(call, "permission_denied", exc.reason)
+                elif isinstance(exc, AccessControlError):
+                    result = _error(call, "acl_error", str(exc))
+                elif isinstance(exc, (asyncio.TimeoutError, httpx.TimeoutException)):
+                    result = _error(call, "timeout", "工具执行超时。")
+                else:
+                    result = _error(call, "tool_error", type(exc).__name__)
+            else:
+                try:
+                    if op_key and isinstance(value, ToolResult):
+                        business_key = value.metadata.get("op_key")
+                        if isinstance(business_key, str) and business_key.strip():
+                            receipt_key = business_key
+                    result = await asyncio.to_thread(self._format_result, call, spec, ctx, value)
+                    if op_key and result.error_code in ("write_outcome_unknown", "write_receipt_error"):
+                        result.ok = False
+                        prefix = f"[{result.error_code}]"
+                        if not result.content.startswith(prefix):
+                            result.content = f"{prefix} {result.content}"
+                        result.content += f"（操作 ID {receipt_key}）"
+                except Exception as exc:
+                    if op_key:
+                        result = _error(call, "write_receipt_error",
+                                        f"写入调用已返回，但回执处理失败（{type(exc).__name__}）。"
+                                        f"请用操作 ID {receipt_key} 核对，勿自动重试。")
+                    else:
+                        result = _error(call, "tool_error", type(exc).__name__)
             if span is not None:
                 span.status = "ok" if result.ok else "error"
                 span.attributes.update({"truncated": result.truncated, "error_code": result.error_code})
             if op_key:
-                result.metadata["op_key"] = op_key
+                result.metadata["op_key"] = receipt_key
+                if op_key != receipt_key:
+                    result.metadata["idempotency_key"] = op_key
             return result
 
     def _format_result(self, call, spec, ctx, value) -> ToolResult:
         if isinstance(value, ToolResult):
-            result = replace(value, tool_call_id=call.id, tool_name=call.name)
+            result = replace(value, tool_call_id=call.id, tool_name=call.name, metadata=dict(value.metadata))
         else:
             text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
             result = ToolResult(call.id, call.name, text)
@@ -332,12 +385,18 @@ class ToolGateway:
         max_parallel=4,
         *,
         completed_sink: Optional[List[ToolResult]] = None,
+        on_result=None,
     ) -> List[ToolResult]:
         if max_parallel < 1:
             raise ValueError("max_parallel must be positive")
         counts = loop_counts if loop_counts is not None else {}
         results = completed_sink if completed_sink is not None else []
         pending = []
+
+        async def record(result):
+            results.append(result)
+            if on_result is not None:
+                await on_result(result)
 
         async def drain_reads():
             if not pending:
@@ -350,7 +409,7 @@ class ToolGateway:
                 # A cancelled gather has no return value, but finished siblings still do.
                 for task in tasks:
                     if task.done() and not task.cancelled() and task.exception() is None:
-                        results.append(task.result())
+                        await record(task.result())
             for outcome in outcomes:
                 if isinstance(outcome, BaseException):
                     raise outcome
@@ -359,7 +418,9 @@ class ToolGateway:
             spec = self.registry.get(call.name)
             if spec and spec.risk_level != RiskLevel.READ:
                 await drain_reads()
-                results.append(await self.execute_one(call, ctx, counts))
+                result = await self.execute_one(call, ctx, counts)
+                await record(result)
+                result.raise_for_write_failure()
             else:
                 pending.append(call)
                 if len(pending) == max_parallel:

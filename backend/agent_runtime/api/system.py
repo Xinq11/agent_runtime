@@ -63,6 +63,7 @@ async def app_meta(req: Request):
         "extensions": [e.name for e in runtime.extensions],
         "sse_events": [
             "meta",
+            "message_saved",
             "token",
             "tool_status",
             "subagent_status",

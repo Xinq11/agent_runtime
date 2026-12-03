@@ -17,12 +17,16 @@ import os
 import time
 from typing import Any, Dict, Optional
 
-from agent_runtime.framework.core.config import uid
+from agent_runtime.framework.core.config import log_event, uid
 from agent_runtime.framework.core.contracts import AuthScope, RunRecord
 
 
 class RunConflictError(RuntimeError):
-    """Raised when a thread already has an active running/paused run."""
+    """An active run or an already admitted request prevents a new execution."""
+
+    def __init__(self, message: str, *, run_id: Optional[str] = None):
+        super().__init__(message)
+        self.run_id = run_id
 
 
 class RunNotFoundError(LookupError):
@@ -82,16 +86,15 @@ class RunService:
             return 0
         threshold = self._stale_run_timeout_sec if stale_after_sec is None else max(0.0, float(stale_after_sec))
         reaped = int(reaper(stale_after_sec=threshold, thread_id=thread_id) or 0)
-        if reaped > 0 and self.obs is not None:
-            log_fn = getattr(self.obs, "log_event", None)
-            if log_fn is not None:
-                log_fn(
-                    "stale_runs_recovered",
-                    "system",
-                    thread_id or "system",
-                    count=reaped,
-                    reason=reason,
-                )
+        if reaped > 0:
+            log_event(
+                self.obs,
+                "stale_runs_recovered",
+                "system",
+                thread_id or "system",
+                count=reaped,
+                reason=reason,
+            )
         return reaped
 
     def heartbeat_run(self, run_id: str) -> bool:
@@ -145,7 +148,9 @@ class RunService:
             if self.reap_stale_runs(thread_id=thread_id, reason="conflict_recovery") > 0:
                 ok, err = self.store.create_run(rec, scope=scope)
         if not ok:
-            raise RunConflictError(err or "当前对话已有正在执行或待审批的任务")
+            lookup = getattr(self.store, "find_request_run_id", None)
+            original = lookup(scope.user_id, thread_id, request_id) if lookup else None
+            raise RunConflictError(err or "当前对话已有正在执行或待审批的任务", run_id=original)
         return rec
 
     def attach_task(self, run_id: str, task: asyncio.Task) -> None:
@@ -184,7 +189,15 @@ class RunService:
         rec = self.store.get_run(run_id)
         if not rec or rec.actor_id != scope.user_id:
             raise RunNotFoundError("运行记录不存在")
+        if self._recover_polled_run(rec):
+            rec = self.store.get_run(run_id)
+            if rec is None:
+                raise RunNotFoundError("运行记录不存在")
         return rec
+
+    def _recover_polled_run(self, rec: RunRecord) -> bool:
+        return (rec.status == "running" and rec.run_id not in self._tasks
+                and self.reap_stale_runs(thread_id=rec.thread_id, reason="poll_recovery") > 0)
 
     def get_run_by_id(self, run_id: str) -> RunRecord:
         """Internal run lookup used only after explicit `approval:decide` authorization."""
@@ -196,6 +209,8 @@ class RunService:
     def get_active_run_for_thread(self, scope: AuthScope, thread_id: str) -> Optional[RunRecord]:
         rec = self.store.get_active_run(thread_id)
         if not rec or rec.actor_id != scope.user_id:
+            return None
+        if self._recover_polled_run(rec):
             return None
         return rec
 

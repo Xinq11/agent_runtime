@@ -87,26 +87,8 @@ class PgBase:
             return [SpanRecord(*row) for row in cursor.fetchall()]
 
     def bootstrap(self) -> None:
-        sql_pkg = files("agent_runtime.infra.pg").joinpath("sql")
+        schema = files("agent_runtime.infra.pg").joinpath("sql", "001_init_pg_schema.sql")
         with self.transaction() as cur:
-            cur.execute("SELECT pg_advisory_xact_lock(hashtext('agent_runtime.schema_migrations'))")
-            cur.execute(
-                """CREATE TABLE IF NOT EXISTS schema_migrations (
-                       version text PRIMARY KEY,
-                       applied_at timestamptz NOT NULL DEFAULT now()
-                   )"""
-            )
-            cur.execute("SELECT version FROM schema_migrations")
-            applied = {row[0] for row in cur.fetchall()}
-            for fname in ("001_init_pg_schema.sql", "002_native_runs.sql", "003_remove_legacy_tool_runs.sql"):
-                if fname in applied:
-                    continue
-                mig = sql_pkg.joinpath(fname)
-                if not mig.is_file():
-                    raise FileNotFoundError(f"Missing packaged SQL migration: {fname}")
-                cur.execute(mig.read_text(encoding="utf-8"), prepare=False)
-                cur.execute(
-                    "INSERT INTO schema_migrations(version) VALUES (%s) ON CONFLICT DO NOTHING",
-                    (fname,),
-                )
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext('agent_runtime.schema'))")
+            cur.execute(schema.read_text(encoding="utf-8"), prepare=False)
         self.oss.check_available()

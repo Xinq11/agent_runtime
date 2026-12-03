@@ -120,6 +120,7 @@ class ExecutionContext:
     is_cancelled: Optional[Callable[[], bool]] = None
     # Provider-reported input usage for the current model attempt, when available.
     prompt_tokens: Optional[int] = None
+    attachment_hashes: Dict[str, str] = field(default_factory=dict)
     # Derived sub-agents and resumed phases get a fresh context with their own permissions.
     prepared_input: Optional[Tuple[str, str, Tuple[str, ...]]] = field(default=None, init=False, repr=False, compare=False)
 
@@ -153,6 +154,7 @@ class ExecutionContext:
             depth=self.depth + 1,
             max_depth=self.max_depth,
             parent_span_id=parent_span_id,
+            attachment_hashes=self.attachment_hashes.copy(),
             on_event=self.on_event,
             is_cancelled=self.is_cancelled,
         )

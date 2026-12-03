@@ -2,11 +2,21 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any, Dict, List, Optional
 
 from agent_runtime.framework.core.config import uid
 from agent_runtime.framework.core.contracts import ExecutionContext, RiskLevel, canonical_hash
 from agent_runtime.framework.tools.decorator import tool
+
+
+# (quarter-relative month, expense category, amount over policy in yuan)
+_EXPENSE_ROWS = (
+    (1, "住宿超标", 10000), (1, "机票超标", 7000), (1, "餐饮交通", 4000),
+    (2, "住宿超标", 14200), (2, "住宿超标", 5300), (2, "机票超标", 6000), (2, "餐饮交通", 3000),
+    (3, "住宿超标", 8500), (3, "住宿超标", 8000), (3, "机票超标", 6000),
+    (3, "机票超标", 5000), (3, "餐饮交通", 5000),
+)
 
 
 def create_expense_tools(store: Any, *, approval_writes: Optional[List[Dict[str, Any]]] = None):
@@ -15,14 +25,24 @@ def create_expense_tools(store: Any, *, approval_writes: Optional[List[Dict[str,
     @tool(risk_level=RiskLevel.READ)
     async def bi_query(region: str, quarter: str, verbose: bool = False) -> str:
         """按大区及季度查询差旅超标数据；默认 verbose=False 已返回完整汇总、分月明细与费用构成，仅在用户明确要求逐条原始流水明细时再传 verbose=True。"""
+        area = region.removesuffix("区") + "区"
         if verbose:
             return "\n".join(
-                f"ROW#{i:03} | {region} {quarter} | E{i:04} | 超标 ¥{1200 + i * 37}" for i in range(1, 95)
+                f"ROW#{i:03} | {area} {quarter} | E{i:04} | 第{month}月 | {category} | 超标 ¥{amount:,}"
+                for i, (month, category, amount) in enumerate(_EXPENSE_ROWS, 1)
             )
+        counts, monthly, categories = Counter(), Counter(), Counter()
+        for month, category, amount in _EXPENSE_ROWS:
+            counts[month] += 1
+            monthly[month] += amount
+            categories[category] += amount
+        total = sum(monthly.values())
+        highest = max(amount for _, _, amount in _EXPENSE_ROWS)
+        months = "；".join(f"第{m}月 {counts[m]} 笔 ¥{monthly[m]:,}" for m in sorted(monthly))
+        breakdown = "、".join(f"{c} ¥{a:,}（{a / total:.1%}）" for c, a in categories.items())
         return (
-            f"{region}区 {quarter} 差旅超标共 12 笔，合计 ¥82,000，最高单笔 ¥14,200。\n"
-            f"分月明细：第1月 3 笔 ¥21,000；第2月 4 笔 ¥28,500；第3月 5 笔 ¥32,500。\n"
-            f"费用构成：住宿超标 ¥46,000（56.1%）、机票超标 ¥24,000（29.3%）、餐饮交通 ¥12,000（14.6%）。"
+            f"{area} {quarter} 差旅超标共 {len(_EXPENSE_ROWS)} 笔，合计 ¥{total:,}，最高单笔 ¥{highest:,}。\n"
+            f"分月明细：{months}。\n费用构成：{breakdown}。"
         )
 
     @tool(risk_level=RiskLevel.HIGH_RISK)

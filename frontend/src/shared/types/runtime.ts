@@ -39,10 +39,12 @@ export interface ActivityBlock {
   truncated?: boolean;
   refId?: string;
   ossKey?: string;
+  writtenFile?: { path: string; sha256: string };
   preview?: string;
 }
 
 export interface ChatTurnItem {
+  requestId?: string;
   id: string;
   role: "user" | "assistant" | "system";
   content: string;
@@ -51,6 +53,7 @@ export interface ChatTurnItem {
   approvalStatus?: "pending" | "approved" | "rejected" | "submitting";
   traceId?: string;
   msgId?: number;
+  attachmentHashes?: Record<string, string>;
   feedbackRating?: "up" | "down";
   feedbackReason?: string;
   ts: number;
@@ -91,6 +94,7 @@ export interface AppMeta {
 }
 
 export interface WorkspaceFileSummary {
+  sha256: string;
   logical_path: string;
   version: number;
   size_bytes: number;
@@ -98,6 +102,10 @@ export interface WorkspaceFileSummary {
   extracted_chars?: number;
   updated_by?: string;
 }
+
+export type SendChatMessage = (
+  text: string, attachmentHashes?: Record<string, string>, onSaved?: () => void, requestId?: string
+) => Promise<"attachment_expired" | "rejected" | void>;
 
 interface ContextBudgetSnapshot {
   max_window_tokens: number;

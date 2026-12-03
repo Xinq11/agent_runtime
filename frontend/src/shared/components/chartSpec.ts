@@ -89,26 +89,24 @@ export function tryParseChartSpec(raw: string): ChartSpec | null {
     if (!SUPPORTED_TYPES.has(t)) return null;
 
     if (t === "pie" || t === "funnel") {
-      if (Array.isArray(obj.data) && obj.data.length > 0) {
-        return { ...obj, type: t as ChartSpec["type"] };
+      const source = Array.isArray(obj.data) && obj.data.length === 0
+        ? obj.series?.[0]?.data
+        : obj.data ?? obj.series?.[0]?.data;
+      if (!Array.isArray(source)) return null;
+      const slices: Array<{ name: string; value: number }> = [];
+      for (const [index, point] of source.entries()) {
+        if (point == null) continue;
+        const named = typeof point === "object";
+        const name = named ? point.name : obj.x?.[index];
+        const rawValue = named ? point.value : point;
+        if (typeof name !== "string" || !name.trim()) return null;
+        if (typeof rawValue !== "number" && !(typeof rawValue === "string" && rawValue.trim())) return null;
+        const value = Number(rawValue);
+        if (!Number.isFinite(value) || value < 0) return null;
+        slices.push({ name, value });
       }
-      const points = obj.series?.[0]?.data;
-      if (Array.isArray(points) && points.length > 0 && points.every(point =>
-        typeof point?.name === "string" && Number.isFinite(point.value)
-      )) {
-        return { ...obj, type: t, data: points };
-      }
-      if (Array.isArray(obj.x) && Array.isArray(points)) {
-        return {
-          ...obj,
-          type: t as ChartSpec["type"],
-          data: obj.x.map((name: string, i: number) => ({
-            name: String(name),
-            value: Number(points[i] ?? 0),
-          })),
-        };
-      }
-      return null;
+      if (!slices.length || (t === "pie" && slices.every(point => point.value === 0))) return null;
+      return { ...obj, type: t, data: slices };
     }
 
     if (t === "radar") {

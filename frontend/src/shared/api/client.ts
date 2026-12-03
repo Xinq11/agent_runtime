@@ -109,8 +109,9 @@ export async function uploadThreadFile(
   return data.file as WorkspaceFileSummary;
 }
 
-export async function downloadThreadFile(threadId: string, path: string): Promise<void> {
+export async function downloadThreadFile(threadId: string, path: string, sha256?: string): Promise<void> {
   const qs = new URLSearchParams({ path });
+  if (sha256) qs.set("sha256", sha256);
   const res = await fetch(
     `${API_BASE}/threads/${encodeURIComponent(threadId)}/files/download?${qs.toString()}`
   );
@@ -259,6 +260,7 @@ export async function recoverFromHistory(
       } else if (run.status === "failed" || run.status === "cancelled") {
         emit(run.status === "failed" ? "error" : "cancelled", {
           error: run.error_detail || "执行失败",
+          error_code: run.error_code,
         });
         return;
       }
@@ -292,6 +294,12 @@ async function consumeSSE(params: {
     const response = await fetch(params.url, {
       method: "POST", headers: JSON_HEADERS, body: params.body, signal: params.signal,
     });
+    if (response.status === 409 && params.requestId && response.headers.has("Location")) {
+      const state = await fetchRuntimeState(params.threadId, null, params.requestId, params.signal);
+      if (state.requested_run_id) {
+        return await recoverFromHistory(state.requested_run_id, params.threadId, emit, params.signal);
+      }
+    }
     await requireOk(response);
     await readFrames(response, emit);
     if (terminal || params.signal?.aborted) return;
@@ -317,22 +325,27 @@ async function consumeSSE(params: {
   await recoverFromHistory(runId, params.threadId, emit, params.signal);
 }
 
+export function newChatRequestId(): string {
+  // getRandomValues also works on an internal HTTP origin.
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => n.toString(16).padStart(2, "0")).join("");
+}
+
 export async function streamChatSSE(params: {
   threadId: string;
+  requestId?: string;
   message: string;
+  attachmentHashes?: Record<string, string>;
   onEvent: StreamListener;
   signal?: AbortSignal;
 }): Promise<void> {
-  // getRandomValues also works on an internal HTTP origin.
-  const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
-    n.toString(16).padStart(2, "0")
-  ).join("");
+  const requestId = params.requestId ?? newChatRequestId();
   return consumeSSE({
     url: `${API_BASE}/chat/sse`,
     requestId,
     body: JSON.stringify({
       thread_id: params.threadId,
       message: params.message,
+      attachment_hashes: params.attachmentHashes,
       request_id: requestId,
     }),
     threadId: params.threadId,
@@ -364,8 +377,9 @@ export async function streamApprovalResumeSSE(params: {
   });
 }
 
-export async function removeThreadFile(threadId: string, path: string): Promise<void> {
-  const res = await fetch(`${API_BASE}/threads/${encodeURIComponent(threadId)}/files?${new URLSearchParams({ path })}`, {
+export async function removeThreadFile(threadId: string, path: string, draftSha256: string): Promise<void> {
+  const query = new URLSearchParams({ path, draft_sha256: draftSha256 });
+  const res = await fetch(`${API_BASE}/threads/${encodeURIComponent(threadId)}/files?${query}`, {
     method: "DELETE",
   });
   if (!res.ok && res.status !== 404) throw new Error("删除附件失败");

@@ -15,14 +15,39 @@ class PgRunsMixin:
     _RUN_COLS = """run_id,thread_id,actor_id,trace_id,request_id,status,
                    extract(epoch from cancel_requested_at)::float8,error_detail"""
 
+    def record_write_dispatch(self, ctx, call_id, op_key):
+        """Serialize external dispatch with abort so recovery can identify an unconfirmed write."""
+        with self.transaction() as cur:
+            cur.execute("SELECT status FROM agent_runs WHERE run_id=%s FOR UPDATE", (ctx.run_id,))
+            row = cur.fetchone()
+            if not row or row[0] != "running":
+                return False
+            cur.execute(
+                """UPDATE session_messages SET metadata = metadata || jsonb_build_object(
+                       'dispatched_writes', COALESCE(metadata->'dispatched_writes', '{}'::jsonb)
+                                           || jsonb_build_object(%s::text, %s::text))
+                   WHERE msg_id = (SELECT max(msg_id) FROM session_messages
+                       WHERE thread_id=%s AND metadata->>'trace_id'=%s AND role='assistant'
+                         AND tool_calls @> %s::jsonb)""",
+                (call_id, op_key, ctx.thread_id, ctx.trace_id, json.dumps([{"id": call_id}])),
+            )
+            if not cur.rowcount:
+                raise LookupError("找不到写入工具对应的调用记录")
+            return True
+
     @staticmethod
     def _close_missing_tools(cur, thread_id, trace_id, reason):
         cur.execute(
             """INSERT INTO session_messages(thread_id, role, content, tool_call_id, name, metadata)
-               SELECT m.thread_id, 'tool', %s, c->>'id', c->>'name',
+               SELECT m.thread_id, 'tool',
+                      CASE WHEN w.op_key IS NULL THEN %s ELSE
+                          concat('[write_outcome_unknown] 写入结果待核对，请用操作 ID ', w.op_key, ' 查询业务系统后再决定是否重试。')
+                      END, c->>'id', c->>'name',
                       jsonb_build_object('trace_id', m.metadata->>'trace_id', 'ok', false, 'cancelled', true,
                             'step_key', concat('tool:', m.metadata->>'model_step', ':', c->>'id'))
+                      || jsonb_strip_nulls(jsonb_build_object('op_key', w.op_key))
                FROM session_messages m CROSS JOIN LATERAL jsonb_array_elements(m.tool_calls) AS c
+               CROSS JOIN LATERAL (SELECT m.metadata->'dispatched_writes'->>(c->>'id') AS op_key) w
                WHERE m.thread_id=%s AND m.metadata->>'trace_id'=%s AND m.role='assistant'
                  AND NOT EXISTS (
                    SELECT 1 FROM session_messages t WHERE t.thread_id=m.thread_id AND t.msg_id>m.msg_id
@@ -40,9 +65,18 @@ class PgRunsMixin:
                             (rec.thread_id, rec.actor_id))
                 if not cur.fetchone():
                     raise LookupError("会话不存在")
+                # The thread row serializes admissions, including retries after completion.
+                cur.execute("""SELECT run_id FROM agent_runs
+                               WHERE actor_id=%s AND thread_id=%s AND request_id=%s
+                               ORDER BY created_at DESC, run_id DESC LIMIT 1""",
+                            (rec.actor_id, rec.thread_id, rec.request_id))
+                if cur.fetchone():
+                    return False, "此请求已提交，请查询原运行"
                 cur.execute(
                     """UPDATE agent_runs r SET status='cancelled', cancel_requested_at=now(), updated_at=now()
-                       WHERE thread_id=%s AND status='paused' AND EXISTS (
+                       WHERE thread_id=%s AND status='paused' AND NOT EXISTS (
+                         SELECT 1 FROM tool_approvals a WHERE a.review_id=r.resume_review_id
+                           AND a.decision IN ('approved','rejected')) AND EXISTS (
                          SELECT 1 FROM tool_approvals a WHERE a.run_id=r.run_id AND decision='pending')
                        AND NOT EXISTS (SELECT 1 FROM tool_approvals a WHERE a.run_id=r.run_id
                          AND decision='pending' AND expires_at>clock_timestamp()) RETURNING trace_id""",
@@ -131,6 +165,10 @@ class PgRunsMixin:
                 (new_status, review_id, error_detail, run_id, list(expected)),
             )
             row = cur.fetchone()
+            if row and new_status == "failed":
+                self._close_missing_tools(cur, row[1], row[3], "[interrupted] 运行失败，工具未返回结果")
+            if row and new_status == "cancelled":
+                self._close_missing_tools(cur, row[1], row[3], "[cancelled] 工具执行已中止")
             return RunRecord(*row) if row else None
 
     def heartbeat_run(self, run_id: str) -> bool:

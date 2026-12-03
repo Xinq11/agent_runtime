@@ -18,10 +18,6 @@ docker compose up -d --build
 - 接口返回的数据结构和请求体可以在本地查看。[OpenAPI](http://localhost:8000/docs)
 - 用 `docker compose logs -f backend` 查看运行事件。已知 Trace ID 时，执行 `docker compose logs --no-log-prefix backend | grep -F '实际的 Trace ID'` 即可关联该次运行的模型和工具事件。历史步骤也可通过 `GET /api/v1/state?trace_id=...` 查询。
 
-### 从旧版升级
-
-先在旧版完成或取消所有运行和待审批任务，再停写并一同备份数据库及附件。按原对象键把附件原件、提取文本和工具输出复制到 `agent-data` 卷，确保容器 UID 65534 能读写。新版首次启动会迁移数据库，移除旧工具回执表和请求指纹。建议先用副本核对历史文件、审批和反馈，以及过期输出的回收，再切换线上流量。共享数据库里由其他应用使用的表和角色应由其所有者维护。
-
 ## 试用费用助手
 
 在同一仓库叠加费用客户包的 Compose 配置。

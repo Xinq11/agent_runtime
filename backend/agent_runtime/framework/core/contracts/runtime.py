@@ -10,6 +10,22 @@ class ModelNotConfiguredError(ValueError):
     """Raised when no LLM API key is configured for the active provider."""
 
 
+class WriteReconciliationRequired(RuntimeError):
+    """Stop dispatch until the downstream receipt has been checked."""
+
+    def __init__(self, message: str, op_key: str):
+        super().__init__(message)
+        self.op_key = op_key
+
+
+class WriteOutcomeUnknown(WriteReconciliationRequired):
+    """The downstream write may have taken effect."""
+
+
+class WriteReceiptError(WriteReconciliationRequired):
+    """The write handler returned but its receipt could not be processed."""
+
+
 class TruncatedToolRequest(ValueError):
     """Provider explicitly ended a tool batch at its output limit before publishing text."""
 

@@ -171,7 +171,7 @@ class TestAgentRuntimeSDK(unittest.TestCase):
             self.assertEqual(props["qty"]["type"], "integer")
             self.assertEqual(props["discount"]["type"], "number")
             self.assertEqual(props["express"]["type"], "boolean")
-            self.assertEqual(props["tags"]["type"], "array")
+            self.assertEqual(props["tags"]["type"], ["array", "null"])
             self.assertNotIn("ctx", calc_quote.allowed_args)
 
             app = AgentRuntimeApp(store=get_test_store(), tools=[calc_quote])
@@ -186,6 +186,47 @@ class TestAgentRuntimeSDK(unittest.TestCase):
             )
             self.assertTrue(out.ok)
             self.assertIn("u_dev:A1:3:0.9:True", out.content)
+
+            writes = []
+            @tool(risk_level=RiskLevel.WRITE)
+            def save_numbers(values: list[list[int]]):
+                writes.append(values)
+                return "saved"
+
+            app = AgentRuntimeApp(store=get_test_store(), tools=[save_numbers])
+            for value in ([[1, "2"]], [[True]], [3]):
+                result = await app.gateway.execute_one(ToolCall("bad", "save_numbers", {"values": value}), ctx)
+                self.assertEqual(result.error_code, "invalid_args")
+                self.assertIn("values[0]", result.content)
+            self.assertEqual(writes, [])
+            for call_id in ("first", "second"):
+                result = await app.gateway.execute_one(ToolCall(call_id, "save_numbers", {"values": [[1, 2]]}), ctx)
+                self.assertTrue(result.ok)
+            self.assertEqual(writes, [[[1, 2]], [[1, 2]]])
+
+            @tool
+            def mixed(rows: list[dict[str, int | str]], pair: tuple[int, str]):
+                return "ok"
+
+            app = AgentRuntimeApp(store=get_test_store(), tools=[mixed])
+            good = {"rows": [{"amount": 3, "unit": "kg"}], "pair": [1, "A"]}
+            self.assertTrue((await app.gateway.execute_one(ToolCall("mixed", "mixed", good), ctx)).ok)
+            for invalid in ({**good, "rows": [{"unit": False}]}, {**good, "pair": [1, 2]}):
+                result = await app.gateway.execute_one(ToolCall("mixed", "mixed", invalid), ctx)
+                self.assertEqual(result.error_code, "invalid_args")
+
+            @tool
+            def quantity(context: ExecutionContext, limit: int | None):
+                return f"{context.auth_scope.user_id}:{limit}"
+
+            app = AgentRuntimeApp(store=get_test_store(), tools=[quantity])
+            self.assertEqual(quantity.allowed_args, ("limit",))
+            for value in (3, None):
+                result = await app.gateway.execute_one(ToolCall("q", "quantity", {"limit": value}), ctx)
+                self.assertTrue(result.ok)
+                self.assertEqual(result.content, f"u_dev:{value}")
+            bad = await app.gateway.execute_one(ToolCall("q", "quantity", {"limit": "3"}), ctx)
+            self.assertEqual(bad.error_code, "invalid_args")
 
         asyncio.run(_run())
 
