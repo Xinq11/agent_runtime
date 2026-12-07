@@ -22,7 +22,7 @@
   - `413`：会话附件超过 10 MiB 体积上限；
   - `422`：请求体校验失败（如空消息、不支持的附件类型或非法路径）；
   - `429`：自带 Nginx 入口收到同一来源 IP 的过多提交请求。
-  - `503`：运行或附件处理名额已满时附带 `Retry-After`。外部权限控制器异常时也会返回此状态码。
+  - `503`：运行/附件并发名额已满或上游 LLM 处于熔断保护期（附带 `Retry-After`）；外部权限控制器异常时也会返回此状态码。
 
 ---
 
@@ -116,15 +116,14 @@
 
 ### 3.3 断线或刷新后的状态恢复
 
-同一用户在同一会话内只能提交一次相同的 `request_id`，包括原运行结束之后。重复提交返回 HTTP `409`，响应头 `Location` 指向原运行，可通过 GET 查询。Python SDK 抛出 `agent_runtime.RunConflictError`，其 `run_id` 指向原运行。发送新一轮消息时应生成新的 `request_id`。
-
-在收到首帧前断线时，使用发送时生成的 `request_id` 查询 `GET /api/v1/state?thread_id={tid}&request_id={rid}`。返回的 `requested_run_id` 对应该用户在此会话的原请求，包含已结束的运行；暂未查到时为 `null`。客户端短暂轮询此查询，避免重复提交。取得 Run ID 后，用 `GET /api/v1/runs/{run_id}` 查询 `status`。只有会话 ID 时，用 `GET /api/v1/state?thread_id={tid}` 查询 `active_run`。运行期间可间隔轮询。进入 `paused` 时从状态快照的 `approvals` 读取待处理票据。运行进入 `completed`、`cancelled` 或 `failed` 后，从 `GET /api/v1/threads/{tid}/messages` 加载已持久化的对话。
-
-读工具超时返回 `timeout`。写工具超时返回 `write_outcome_unknown`，本轮运行停止。SSE 的 `error` 事件和运行的 `error_detail` 包含业务操作 ID，Python SDK 调用 `run_turn` 或 `resume_approval` 时可从 `agent_runtime.WriteOutcomeUnknown.op_key` 获取。下游请求在读写、关闭连接或等待响应时发生传输错误，也会进入待核对状态。客户工具可抛出 `WriteOutcomeUnknown` 或 `WriteReceiptError`，SDK 会保留异常携带的业务操作 ID。工具已正常返回、回执编码或保存失败时，错误码为 `write_receipt_error`，Python SDK 抛出 `WriteReceiptError`，同样停止后续写入并提供操作 ID。SDK 在派发下一个写操作前保存本次回执。回执落库失败同样会停止派发，并保留核对用的操作 ID。接入方应据此查询下游业务回执，再决定是否发起新请求。
-
-写工具也可以返回 `ToolResult`，在 `error_code` 中填写 `write_outcome_unknown` 或 `write_receipt_error`，在 `metadata.op_key` 中填写下游业务单号。SDK 异常、SSE 错误消息和运行的 `error_detail` 都会保留该单号。业务单号与 `ctx.op_key` 不同时，工具历史会同时保存业务单号（`metadata.op_key`）和 SDK 派发时的幂等键（`metadata.idempotency_key`）。
-
-使用内置 PostgreSQL 存储时，SDK 在调用写工具前记录操作 ID。用户中止运行后，已派发且尚无回执的写入会在会话历史里标记为 `write_outcome_unknown`，对应工具消息的 `metadata.op_key` 可用于核对。运行停止后，下游系统仍可能完成该写入。
+- **幂等提交约束**：同一用户在同一会话内只能提交一次相同的 `request_id`（含原运行已结束的情况）。重复提交返回 `409` 且响应头 `Location` 指向原运行；Python SDK 抛出 `RunConflictError(run_id=...)`。发送新消息请生成新的 `request_id`。
+- **首帧前断线恢复**：用提交时的 `request_id` 轮询 `GET /api/v1/state?thread_id={tid}&request_id={rid}` 获取 `requested_run_id`；拿到 `run_id` 后查询 `GET /api/v1/runs/{run_id}`（或通过 `GET /api/v1/state?thread_id={tid}` 读取 `active_run` 与 `approvals`）。运行进入终态后，从 `GET /api/v1/threads/{tid}/messages` 加载完整历史。
+- **工具超时与写回执核对**：
+  - 读工具超时返回 `timeout`；
+  - 写工具超时、传输中断或下游返回不确定结果时，错误码为 `write_outcome_unknown` 并立即停止本轮运行（SSE `error`、`run.error_detail` 与 SDK `WriteOutcomeUnknown.op_key` 均保留业务操作 ID）；
+  - 写工具已返回但回执编码/落库失败时，错误码为 `write_receipt_error`（SDK 抛出 `WriteReceiptError`），同样停止后续写入并保留操作 ID 供对账；
+  - 写工具也可显式返回 `ToolResult(error_code="write_outcome_unknown" | "write_receipt_error", metadata={"op_key": "..."})` 指定下游业务单号（若与 `ctx.op_key` 不同，历史消息会同时记录 `metadata.op_key` 与 `metadata.idempotency_key`）；
+  - 用户主动中止时，已派发但尚无回执的写工具会在历史中记为 `write_outcome_unknown` 并保留 `op_key` 供核对。
 
 ### 3.4 高危审批
 
@@ -154,7 +153,7 @@
 - `GET /api/v1/threads/{thread_id}/files/download?path={logical_path}` → 校验会话归属与路径安全后原样下载文件（强制 `Content-Disposition: attachment` + RFC 5987 UTF-8 文件名、`nosniff` 与 `CSP sandbox` 防 Stored XSS）。
 - `DELETE /api/v1/threads/{thread_id}` → 若存在活跃 Run 先尝试中止，再级联删除该会话在 PG 中的全部记录（并同步清理工作区的本地原件与提取文本）。
 - `GET /api/v1/state?thread_id={tid}&trace_id={tr}` → 严格校验创建者归属（支持按 `thread_id` 或单独按 `trace_id` 查询，非本人记录一律返 `404`），返回单会话 Trace 瀑布图 `spans`、压缩摘要游标 `summary`、`context_budget`、当前 `active_run`、`workspace_files`、审批记录 `approvals` 和近期事件 `events`。
-- `GET /api/v1/outputs/{ref_id}?offset=0&limit=4000` → 校验创建者归属与 `artifact:read` 后，分页读取 保存在本地目录的大工具输出。
+- `GET /api/v1/outputs/{ref_id}?offset=0&limit=4000` → 校验创建者归属与 `artifact:read` 后，分页读取保存在本地目录的大工具输出。
 
 ---
 
