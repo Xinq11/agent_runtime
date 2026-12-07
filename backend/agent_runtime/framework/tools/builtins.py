@@ -271,11 +271,17 @@ def register_immutable_builtin_tools(
                     return ToolResult("", "write", f"[permission_denied] {exc.reason}", ok=False, error_code="permission_denied")
                 except AccessControlError as exc:
                     return ToolResult("", "write", f"[acl_error] {exc}", ok=False, error_code="acl_error")
-            existing, _, err = await asyncio.to_thread(store.read_workspace_file, ctx.thread_id, path)
+            existing, meta, err = await asyncio.to_thread(store.read_workspace_file, ctx.thread_id, path)
             if err or existing is None:
                 return ToolResult(
                     "", "write", f"[{err or 'file_not_found'}] {path}，局部替换要求文件已存在，或改用 content 整文件写入",
                     ok=False, error_code=err or "file_not_found",
+                )
+            ctype = (getattr(meta, "content_type", "") or "").lower()
+            if ctype and not (ctype.startswith("text/") or "json" in ctype or "xml" in ctype):
+                return ToolResult(
+                    "", "write", f"[invalid_args] {path} 为二进制附件（{ctype}），不支持局部替换，请另存为新文本文件。",
+                    ok=False, error_code="invalid_args",
                 )
             matches = existing.count(old_text)
             if matches == 0:

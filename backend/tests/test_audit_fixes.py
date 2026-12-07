@@ -402,8 +402,9 @@ class AuditFixUnitTests(unittest.TestCase):
         from agent_runtime.framework.tools.registry import ToolRegistry
 
         doc = "# 报告\n第一段：总金额 100 元。\n第二段：重复文本 重复文本。\n"
+        text_meta = WorkspaceFileRecord("th1", "reports/r.md", 1, "k1", "a" * 64, len(doc), "text/markdown; charset=utf-8")
         store = MagicMock()
-        store.read_workspace_file.return_value = (doc, MagicMock(), None)
+        store.read_workspace_file.return_value = (doc, text_meta, None)
         store.write_workspace_file.return_value = WorkspaceFileRecord(
             "th1", "reports/r.md", 2, "k2", "c" * 64, 60
         )
@@ -425,6 +426,12 @@ class AuditFixUnitTests(unittest.TestCase):
         ambig = asyncio.run(write_fn({"path": "reports/r.md", "old_text": "重复文本", "new_text": "x"}, ctx))
         self.assertFalse(ambig.ok)
         self.assertEqual(ambig.error_code, "edit_ambiguous")
+
+        pdf_meta = WorkspaceFileRecord("th1", "uploads/a.pdf", 1, "k3", "d" * 64, 100, "application/pdf")
+        store.read_workspace_file.return_value = (doc, pdf_meta, None)
+        binary_err = asyncio.run(write_fn({"path": "uploads/a.pdf", "old_text": "100 元", "new_text": "120 元"}, ctx))
+        self.assertFalse(binary_err.ok)
+        self.assertEqual(binary_err.error_code, "invalid_args")
 
     def test_run_token_budget_shared_with_subagent_and_enforces_convergence(self):
         from agent_runtime.framework.core.workflow import AgentTurnExecutor

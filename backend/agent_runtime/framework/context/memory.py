@@ -125,7 +125,6 @@ def _group_atomic_messages(messages: List[Message]) -> List[List[Message]]:
 
 def _micro_compact_tool_groups(
     groups: List[List[Message]],
-    latest_user: Optional[Message],
     *,
     keep_recent_turns: int = 2,
     min_chars: int = 800,
@@ -216,7 +215,7 @@ def assemble_before_model(
     raw_history_tokens = sum(_msg_tokens(m) for grp in groups for m in grp)
     micro_compacted = 0
     if used_tokens + raw_history_tokens > budget.max_input_tokens // 2:
-        groups, micro_compacted = _micro_compact_tool_groups(groups, latest_user)
+        groups, micro_compacted = _micro_compact_tool_groups(groups)
     kept_groups_rev: List[List[Message]] = []
 
     for grp in reversed(groups):
