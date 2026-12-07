@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-runtime-minimal-plugin"
+version = "1.0.0"
+description = "Minimal zero-telemetry plugin template for agent-runtime"
+requires-python = ">=3.10"
+dependencies = ["agent-runtime>=1,<2"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
