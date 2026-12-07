@@ -1,12 +1,20 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
 services:
   prometheus:
     image: prom/prometheus:v3.0.1
+    logging: *default-logging
     ports: ["127.0.0.1:9090:9090"]
     volumes:
       - ./examples/enterprise_expense/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prom-data:/prometheus
   loki:
     image: grafana/loki:3.3.2
+    logging: *default-logging
     command: -config.file=/etc/loki/loki-config.yml
     ports: ["127.0.0.1:3100:3100"]
     volumes:
@@ -14,6 +22,7 @@ services:
       - loki-data:/loki
   grafana:
     image: grafana/grafana:11.4.0
+    logging: *default-logging
     ports: ["127.0.0.1:3000:3000"]
     environment:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}

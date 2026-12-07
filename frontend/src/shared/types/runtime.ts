@@ -102,6 +102,8 @@ export interface WorkspaceFileSummary {
   content_type?: string;
   extracted_chars?: number;
   updated_by?: string;
+  expires_at?: string | null;
+  expired?: boolean;
 }
 
 export type SendChatMessage = (

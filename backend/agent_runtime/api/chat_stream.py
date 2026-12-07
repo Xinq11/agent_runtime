@@ -161,12 +161,13 @@ async def get_run(run_id: str, req: Request):
     except RunNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
     result = asdict(rec)
-    resolve_trace = getattr(req.app.state.runtime.store, "resolve_trace_thread", None)
-    if resolve_trace is not None:
-        try:
-            result["message_saved"] = await asyncio.to_thread(resolve_trace, scope, rec.trace_id) == rec.thread_id
-        except LookupError:
-            result["message_saved"] = False
+    try:
+        result["message_saved"] = (
+            await asyncio.to_thread(req.app.state.runtime.store.resolve_trace_thread, scope, rec.trace_id)
+            == rec.thread_id
+        )
+    except LookupError:
+        result["message_saved"] = False
     prefix = AttachmentVersionUnavailable.code + ": "
     if (rec.error_detail or "").startswith(prefix):
         result.update(error_code=AttachmentVersionUnavailable.code, error_detail=rec.error_detail[len(prefix):])

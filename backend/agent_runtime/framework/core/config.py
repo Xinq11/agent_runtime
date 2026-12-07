@@ -25,6 +25,17 @@ def uid(prefix: str) -> str:
     return f"{prefix}_{uuid4().hex}"
 
 
+def env_int(name: str, default: int, *, min_value: int = 0) -> int:
+    """Parse an integer environment variable with lower bound and safe fallback."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(min_value, int(raw))
+    except ValueError:
+        return default
+
+
 _sync_limit = int(os.getenv("AGENT_MAX_SYNC_CALLS", "16"))
 if _sync_limit < 1:
     raise ValueError("AGENT_MAX_SYNC_CALLS must be positive")
@@ -137,7 +148,7 @@ async def open_span_async(
         yield None
         return
 
-    exc_info = (None, None, None)
+    exc_info: Any = (None, None, None)
     try:
         yield span
     except BaseException:

@@ -19,10 +19,12 @@
   - `403`：权限不足（如自定义策略禁止自批或审批角色不符）；
   - `404`：会话 / Run / Trace / 审批单 / 工件不存在或非创建者越权访问；
   - `409`：同一会话已有运行中/待审批 Run、或审批单状态冲突/已取消；
+  - `410`：审批单已过期，或下载的工作区文件已超过保留期限失效；
   - `413`：会话附件超过 10 MiB 体积上限；
-  - `422`：请求体校验失败（如空消息、不支持的附件类型或非法路径）；
-  - `429`：自带 Nginx 入口收到同一来源 IP 的过多提交请求。
-  - `503`：运行/附件并发名额已满或上游 LLM 处于熔断保护期（附带 `Retry-After`）；外部权限控制器异常时也会返回此状态码。
+  - `422`：请求体校验失败（如空消息、高危审批未传 `approved`、不支持的附件类型或非法路径）；
+  - `429`：自带 Nginx 入口收到同一来源 IP 的过多提交请求；
+  - `503`：运行/附件并发名额已满或上游 LLM 处于熔断保护期（附带 `Retry-After`）；外部权限控制器异常时也会返回此状态码；
+  - `507`：超出单用户/全局存储配额或磁盘低于低水位保护阈值，已拒绝写入。
 
 ---
 
@@ -127,10 +129,15 @@
 
 ### 3.4 高危审批与结构化澄清（`ask_user`）
 
-`POST /api/v1/approvals/{review_id}/resume/sse` 同时用于高危写审批与 `ask_user` 澄清回复并返回 SSE。服务端从调用方身份取得审批人 ID，可传 `thread_id` 校验票据归属；用户点选的选项或自定义回复通过 `reason` 提交并与决定一起保存（可从会话状态的 `approvals[].reason` 读回）。
+`POST /api/v1/approvals/{review_id}/resume/sse` 同时用于高危写审批（`summary.kind="approval"`）与 `ask_user` 澄清回复（`summary.kind="clarification"`）并返回 SSE。服务端从调用方身份取得操作人 ID，可传 `thread_id` 校验票据归属：
 
+- **高危审批**：必须显式传入 `approved`（`true`/`false`，缺失返回 `422`），可选 `reason` 作为审批备注：
 ```json
 {"approved": true, "thread_id": "th_xxx", "reason": "同意专项审批"}
+```
+- **结构化澄清（`ask_user`）**：可直接传入 `answer`（也可沿用 `reason`），`approved` 可省略（默认 `true`）；澄清恢复后会跳过提问前生成的旧写操作，交由模型基于用户回答重新决策：
+```json
+{"answer": "方案 B", "thread_id": "th_xxx"}
 ```
 
 同一批高危调用按执行顺序逐笔建票，每张票从创建时开始计时。提交决定时当前票据已过期，服务端返回 `410` 并取消本轮剩余调用。已完成的调用保留回执。票据的 `decision` 表示审批决定，`consumed_at` 表示实际消费时间，业务结果见工具回执。
@@ -144,13 +151,13 @@
 - `GET /api/v1/threads/{thread_id}/feedback` → 查询当前用户在该会话中的助手回复点赞/点踩记录。
 - `POST /api/v1/threads/{thread_id}/feedback` → 保存或更新点赞/点踩记录（入 PG `message_feedback` 表，按 `(thread_id, actor_id, trace_id)` 互斥幂等更新），请求体：`{ "trace_id": string, "rating": "up" | "down", "reason"?: string, "msg_id"?: number, "answer_excerpt"?: string }`。
 - `DELETE /api/v1/threads/{thread_id}/feedback/{trace_id}` → 取消指定回复的点赞/点踩记录。
-- `GET /api/v1/threads/{thread_id}/files` → 列出当前会话工作区文件（含用户上传附件与 Agent `write` 生成的报告，带版本与大小）。
-- `POST /api/v1/threads/{thread_id}/files` 接收 `multipart/form-data` 的 `file` 字段。新草稿首次上传前，先调用 `POST /api/v1/threads` 创建会话。同一批附件共用该会话。会话在上传期间被删除时，接口返回 `404`。单文件上限 10 MiB，支持文本、PDF、DOCX、XLSX 和 PNG/JPEG/WebP。原件写入本地文件目录，可提取的文档文本用于 `read` 分页。PDF 默认和文本模式都附对应的原页图，每次最多两页。使用返回的 next_offset 继续读取，或指定从 1 开始的页码。
+- `GET /api/v1/threads/{thread_id}/files` → 列出当前会话工作区文件（含用户上传附件与 Agent `write` 生成的报告，带 `version`、`size_bytes`、`expires_at` 与 `expired` 过期标识；运行中或暂停中会话的文件受保护不标记过期）。
+- `POST /api/v1/threads/{thread_id}/files` 接收 `multipart/form-data` 的 `file` 字段。新草稿首次上传前，先调用 `POST /api/v1/threads` 创建会话。同一批附件共用该会话。会话在上传期间被删除时，接口返回 `404`；超出单用户/全局存储配额或磁盘低水位保护时返回 `507`。单文件上限 10 MiB，支持文本、PDF、DOCX、XLSX 和 PNG/JPEG/WebP。原件写入本地文件目录（或自定义 `ObjectStoreProtocol`），可提取的文档文本用于 `read` 分页。PDF 默认和文本模式都附对应的原页图，每次最多两页。使用返回的 next_offset 继续读取，或指定从 1 开始的页码。
 - 上传成功后会话即出现在历史列表。上传响应包含 `file.sha256`。HTTP 客户端可直接发送 `{"message":"请核对这张收据","thread_id":"会话 ID","attachment_hashes":{"uploads/receipt.png":"上传返回的 64 位摘要"}}`。Python 调用方通过 `ExecutionContext.attachment_hashes` 传入相同映射。历史消息的 `metadata.attachment_hashes` 保留发送时引用的内容。下载时传 `path` 和 `sha256` 可取指定内容，只传 `path` 则取当前版本。显式删除文件或整个会话会同时删除归档版本。
 - 同名文件覆盖时保留被消息引用的版本，并额外保留刚被覆盖的版本供草稿发送。更早且未被引用的草稿随下次覆盖回收。提交已回收版本时，SSE 错误事件和运行查询返回 `error_code=attachment_version_unavailable`。工作台在当前标签页保留正文，刷新后可重新选文件发送。
 - 对话内置工具 `read` 按路径默认读取最近一次在消息中发送的版本。传 `version=latest` 读取工作区当前内容，传历史消息中的完整 SHA-256 读取指定版本。
 - `DELETE /api/v1/threads/{thread_id}/files?path={logical_path}` 删除指定工作区文件的所有版本及提取文本。输入框移除草稿时传入 `draft_sha256`，仅清理摘要匹配、未被消息引用且只有一个版本的文件。
-- `GET /api/v1/threads/{thread_id}/files/download?path={logical_path}` → 校验会话归属与路径安全后原样下载文件（强制 `Content-Disposition: attachment` + RFC 5987 UTF-8 文件名、`nosniff` 与 `CSP sandbox` 防 Stored XSS）。
+- `GET /api/v1/threads/{thread_id}/files/download?path={logical_path}` → 校验会话归属与路径安全后原样下载文件（强制 `Content-Disposition: attachment` + RFC 5987 UTF-8 文件名、`nosniff` 与 `CSP sandbox` 防 Stored XSS）；若文件已超过保留期（且会话无活跃运行）返回 `410`。
 - `DELETE /api/v1/threads/{thread_id}` → 若存在活跃 Run 先尝试中止，再级联删除该会话在 PG 中的全部记录（并同步清理工作区的本地原件与提取文本）。
 - `GET /api/v1/state?thread_id={tid}&trace_id={tr}` → 严格校验创建者归属（支持按 `thread_id` 或单独按 `trace_id` 查询，非本人记录一律返 `404`），返回单会话 Trace 瀑布图 `spans`、压缩摘要游标 `summary`、`context_budget`、当前 `active_run`、`workspace_files`、审批记录 `approvals` 和近期事件 `events`。
 - `GET /api/v1/outputs/{ref_id}?offset=0&limit=4000` → 校验创建者归属与 `artifact:read` 后，分页读取保存在本地目录的大工具输出。

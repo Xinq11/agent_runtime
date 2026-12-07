@@ -13,6 +13,7 @@ from fastapi.routing import APIRoute
 from agent_runtime.api.deps import caller_scope_async, capacity_response, require_access_async, visible_files
 from agent_runtime.api.schemas import CreateThreadRequest, MessageFeedbackRequest
 from agent_runtime.framework.core.config import log_event, call_sync_or_async, uid
+from agent_runtime.framework.core.contracts import StorageQuotaExceeded
 from agent_runtime.framework.core.security.models import workspace_resource
 from agent_runtime.framework.core.runs import RunNotFoundError
 from agent_runtime.framework.tools.builtins import normalize_logical_path
@@ -217,6 +218,8 @@ async def upload_thread_file(thread_id: str, req: Request, file: UploadFile = Fi
         )
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
+    except StorageQuotaExceeded as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -257,6 +260,8 @@ async def download_thread_file(thread_id: str, req: Request, path: str = Query(.
 
     await require_access_async(req, scope, "artifact:read", workspace_resource(thread_id, norm_path))
     raw_bytes, rec, err = await asyncio.to_thread(store.read_workspace_bytes, thread_id, norm_path, sha256=sha256)
+    if err == "file_expired":
+        raise HTTPException(410, "文件已超过保留期限并失效")
     if err or raw_bytes is None or rec is None:
         raise HTTPException(404, "该历史文件版本已不可用" if sha256 else "文件不存在")
 

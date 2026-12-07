@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
+import logging
 import os
 import time
 from typing import Optional, Sequence
@@ -19,7 +20,7 @@ import httpx
 from agent_runtime import __version__ as SDK_VERSION
 from agent_runtime.api import approvals, chat_stream, state, system, threads
 from agent_runtime.framework.agent.app import AgentRuntimeApp, load_extension
-from agent_runtime.framework.core.config import log_event
+from agent_runtime.framework.core.config import env_int, log_event
 from agent_runtime.framework.core.protocols import AgentPlugin
 from agent_runtime.framework.core.security import load_access_controller, load_identity_resolver
 from agent_runtime.infra.llm.provider import OpenAICompatibleProvider
@@ -34,6 +35,28 @@ def _load_configured_extensions() -> list[AgentPlugin]:
     if not raw or raw.lower() in ("none", "off"):
         return []
     return [load_extension(item.strip()) for item in raw.split(",") if item.strip()]
+
+
+def _gc_interval_sec() -> int:
+    return env_int("AGENT_GC_INTERVAL_SEC", 3600, min_value=0)
+
+
+def _gc_batch_size() -> int:
+    return env_int("AGENT_GC_BATCH_SIZE", 100, min_value=1)
+
+
+async def _periodic_gc_loop(store, obs, *, interval_sec: int, batch_size: int) -> None:
+    logger = logging.getLogger(__name__)
+    while True:
+        await asyncio.sleep(interval_sec)
+        try:
+            counts = await asyncio.to_thread(store.reclaim_expired_data, batch_size=batch_size)
+            if any(counts.values()):
+                log_event(obs, "gc_reclaimed", "system", "system", **counts)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Periodic data reclamation failed; will retry on next interval")
 
 
 def create_app(
@@ -79,9 +102,20 @@ def create_app(
                     mode=model.config.effective,
                     extensions=[e.name for e in configured_extensions],
                 )
+                gc_interval = _gc_interval_sec()
+                gc_task = (
+                    asyncio.create_task(
+                        _periodic_gc_loop(store, obs, interval_sec=gc_interval, batch_size=_gc_batch_size())
+                    )
+                    if gc_interval > 0
+                    else None
+                )
                 try:
                     yield
                 finally:
+                    if gc_task is not None:
+                        gc_task.cancel()
+                        await asyncio.gather(gc_task, return_exceptions=True)
                     await runtime.shutdown()
         finally:
             await asyncio.to_thread(store.close_pool)

@@ -162,8 +162,12 @@ class AuditFixUnitTests(unittest.TestCase):
             ToolSpec(
                 name="mutate",
                 description="write",
-                required_args=("x",),
-                allowed_args=("x",),
+                parameters_schema={
+                    "type": "object",
+                    "properties": {"x": {"type": "string"}},
+                    "required": ["x"],
+                    "additionalProperties": False,
+                },
                 risk_level=RiskLevel.WRITE,
                 handler=write_handler,
             )
@@ -303,10 +307,10 @@ class AuditFixUnitTests(unittest.TestCase):
             asyncio.run(provider.generate(messages=msgs, tool_specs=[], ctx=ctx))
         self.assertEqual(client.calls, 3)
 
-    def test_build_agent_loop_returns_agent_turn_executor(self):
-        from agent_runtime.framework.core.workflow import AgentTurnExecutor, build_agent_loop
+    def test_agent_turn_executor_instantiation(self):
+        from agent_runtime.framework.core.workflow import AgentTurnExecutor
 
-        executor = build_agent_loop(store=MagicMock(), obs=None, model=MagicMock(), gateway=MagicMock())
+        executor = AgentTurnExecutor(store=MagicMock(), obs=None, model=MagicMock(), gateway=MagicMock())
         self.assertIsInstance(executor, AgentTurnExecutor)
 
     def test_builtin_read_query_scans_full_document_and_reports_pdf_pages(self):

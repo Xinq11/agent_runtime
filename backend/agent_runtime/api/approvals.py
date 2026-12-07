@@ -29,7 +29,19 @@ async def resume_approval_sse(review_id: str, req: Request, body: ApprovalResume
     except AccessControlError as exc:
         raise HTTPException(503, str(exc)) from exc
 
-    decision = ApprovalDecision(review_id, body.approved, scope.user_id, body.reason)
+    is_clarification = (
+        ticket.tool_name == "ask_user" or ticket.summary.get("kind") == "clarification"
+    )
+    if is_clarification:
+        approved = True if body.approved is None else body.approved
+        reason = body.answer if body.answer is not None else body.reason
+    else:
+        if body.approved is None:
+            raise HTTPException(422, "审批操作必须明确指定 approved=true 或 approved=false")
+        approved = body.approved
+        reason = body.reason or (body.answer or "")
+
+    decision = ApprovalDecision(review_id, approved, scope.user_id, reason)
 
     async def open_stream(claim, hold):
         return stream_run_sse(

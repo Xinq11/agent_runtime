@@ -21,6 +21,7 @@ from agent_runtime.framework.core.protocols import (
     AppMetadata,
     RagProvider,
     SkillProvider,
+    StorageProtocol,
 )
 from agent_runtime.framework.core.runs import RunService
 from agent_runtime.framework.core.security import (
@@ -29,7 +30,7 @@ from agent_runtime.framework.core.security import (
     import_symbol,
 )
 from agent_runtime.framework.core.sse import RunEventBroker
-from agent_runtime.framework.core.workflow import DEFAULT_SYSTEM_PROMPT, build_agent_loop
+from agent_runtime.framework.core.workflow import DEFAULT_SYSTEM_PROMPT, AgentTurnExecutor
 from agent_runtime.framework.tools.builtins import register_immutable_builtin_tools
 from agent_runtime.framework.tools.gateway import ToolGateway
 from agent_runtime.framework.tools.rag import register_rag_tool
@@ -50,7 +51,7 @@ class AgentRuntimeApp(RunLifecycleMixin, ApprovalHandoffMixin):
         self,
         *,
         model: Optional[Any] = None,
-        store: Optional[Any] = None,
+        store: Optional[StorageProtocol] = None,
         obs: Optional[Any] = None,
         extensions: Sequence[AgentPlugin] = (),
         tools: Sequence[ToolSpec] = (),
@@ -216,7 +217,7 @@ class AgentRuntimeApp(RunLifecycleMixin, ApprovalHandoffMixin):
 
         self._dispatch_event = _dispatch_event
         self.compactor = SessionCompactor(self.store, self.model, self.budget, obs=self.obs)
-        self.execute_loop = build_agent_loop(
+        self.execute_loop = AgentTurnExecutor(
             store=self.store,
             obs=self.obs,
             model=self.model,

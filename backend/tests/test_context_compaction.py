@@ -20,8 +20,13 @@ class History:
     def list_messages(self, thread, after):
         return [m for m in self.messages if m.msg_id > after]
 
-    def save_summary(self, thread, text, cursor):
+    list_context_messages = list_messages
+
+    def save_summary_if_current(self, thread, text, cursor, *, expected_cursor=None):
+        if expected_cursor is not None and self.summary[1] != expected_cursor:
+            return False
         self.summary = (text, cursor)
+        return True
 
 
 class TestContextCompaction(unittest.IsolatedAsyncioTestCase):

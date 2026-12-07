@@ -547,7 +547,7 @@ class TestRunLifecycle(unittest.IsolatedAsyncioTestCase):
         ctx = ExecutionContext("trace-first", tid, self.scope, "first", attachment_hashes={path: original.sha256})
         await app.run_turn("请保留文件", ctx=ctx)
         await app.compactor.drain()
-        self.store.save_summary(tid, "用户发送了 note.txt", self.store.list_messages(tid)[-1].msg_id)
+        self.store.save_summary_if_current(tid, "用户发送了 note.txt", self.store.list_messages(tid)[-1].msg_id, expected_cursor=0)
         self.store.write_workspace_file(tid, path, "unsent draft", actor_id=self.scope.user_id)
         for request, expected in (("followup", "sent version"), ("latest", "unsent draft")):
             reply = await app.run_turn("读取文件", scope=self.scope, thread_id=tid, request_id=request)

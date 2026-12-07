@@ -223,30 +223,46 @@ export const ContextPanel: React.FC<ContextPanelProps> = ({
           <div className="space-y-1.5">
             {state.workspace_files.map((wf) => {
               const p = wf.logical_path;
+              const isExpired = Boolean(wf.expired);
               return (
                 <div
                   key={p}
                   className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-[11.5px]"
-                  style={{ background: "var(--bg)", borderColor: "var(--border)" }}
+                  style={{
+                    background: "var(--bg)",
+                    borderColor: "var(--border)",
+                    opacity: isExpired ? 0.65 : 1,
+                  }}
                 >
                   <div className="min-w-0 flex-1">
-                    <div className="font-mono text-[11.5px] truncate">{p}</div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono text-[11.5px] truncate">{p}</span>
+                      {isExpired && (
+                        <span
+                          className="px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0"
+                          style={{ background: "rgba(220, 38, 38, 0.12)", color: "#dc2626" }}
+                        >
+                          已过期
+                        </span>
+                      )}
+                    </div>
                     <div className="text-[10px] font-mono" style={{ color: "var(--ink-muted)" }}>
                       v{wf.version} · {formatFileSize(wf.size_bytes)}
                     </div>
                   </div>
                   <button
                     type="button"
+                    disabled={isExpired}
                     onClick={() => downloadThreadFile(threadId, p)}
-                    className="interactive-btn inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] shrink-0"
+                    className="interactive-btn inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] shrink-0 disabled:opacity-45 disabled:cursor-not-allowed"
                     style={{
                       background: "var(--surface)",
                       borderColor: "var(--border)",
-                      color: "var(--accent)",
+                      color: isExpired ? "var(--ink-muted)" : "var(--accent)",
                     }}
                   >
                     <Download size={11} />
-                    下载
+                    {isExpired ? "已失效" : "下载"}
                   </button>
                 </div>
               );

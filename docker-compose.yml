@@ -1,7 +1,15 @@
 name: agent-runtime
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
 services:
   postgres:
     image: pgvector/pgvector:0.8.0-pg16
+    logging: *default-logging
     environment:
       POSTGRES_USER: agent
       POSTGRES_DB: agent_runtime
@@ -18,6 +26,7 @@ services:
     build:
       context: .
       dockerfile: backend/Dockerfile
+    logging: *default-logging
     ports: ["127.0.0.1:8000:8000"]
     depends_on:
       postgres: {condition: service_healthy}
@@ -31,6 +40,20 @@ services:
       AGENT_MAX_CONCURRENT_RUNS: ${AGENT_MAX_CONCURRENT_RUNS:-8}
       AGENT_MAX_SYNC_CALLS: ${AGENT_MAX_SYNC_CALLS:-16}
       AGENT_MAX_CONCURRENT_UPLOADS: ${AGENT_MAX_CONCURRENT_UPLOADS:-2}
+      AGENT_MAX_TOKENS_PER_RUN: ${AGENT_MAX_TOKENS_PER_RUN:-200000}
+      AGENT_LLM_CIRCUIT_FAILURES: ${AGENT_LLM_CIRCUIT_FAILURES:-5}
+      AGENT_LLM_CIRCUIT_COOLDOWN_SEC: ${AGENT_LLM_CIRCUIT_COOLDOWN_SEC:-15}
+      AGENT_MAX_CONCURRENT_COMPACTIONS: ${AGENT_MAX_CONCURRENT_COMPACTIONS:-2}
+      AGENT_MAX_PENDING_COMPACTIONS: ${AGENT_MAX_PENDING_COMPACTIONS:-32}
+      AGENT_MAX_USER_STORAGE_BYTES: ${AGENT_MAX_USER_STORAGE_BYTES:-209715200}
+      AGENT_MAX_TOTAL_STORAGE_BYTES: ${AGENT_MAX_TOTAL_STORAGE_BYTES:-2147483648}
+      AGENT_MIN_FREE_DISK_BYTES: ${AGENT_MIN_FREE_DISK_BYTES:-104857600}
+      AGENT_FILE_TTL_DAYS: ${AGENT_FILE_TTL_DAYS:-30}
+      AGENT_TOOL_OUTPUT_TTL_SEC: ${AGENT_TOOL_OUTPUT_TTL_SEC:-86400}
+      AGENT_TRACE_TTL_DAYS: ${AGENT_TRACE_TTL_DAYS:-30}
+      AGENT_RUN_TTL_DAYS: ${AGENT_RUN_TTL_DAYS:-0}
+      AGENT_GC_INTERVAL_SEC: ${AGENT_GC_INTERVAL_SEC:-3600}
+      AGENT_GC_BATCH_SIZE: ${AGENT_GC_BATCH_SIZE:-100}
       AGENT_EXTENSIONS: ${AGENT_EXTENSIONS:-}
       AGENT_ACCESS_CONTROLLER: ${AGENT_ACCESS_CONTROLLER:-default}
       AGENT_IDENTITY_RESOLVER: ${AGENT_IDENTITY_RESOLVER:-default}
@@ -43,6 +66,7 @@ services:
       retries: 30
   frontend:
     build: ./frontend
+    logging: *default-logging
     ports: ["127.0.0.1:8080:80"]
     depends_on:
       backend: {condition: service_healthy}

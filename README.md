@@ -135,7 +135,7 @@ AGENT_EXTENSIONS=off uvicorn agent_runtime.api.main:app --port 8000
 | 模型 | 兼容 OpenAI 协议改 `LLM_BASE_URL` / `LLM_MODEL` / `LLM_API_KEY`；自定义协议实现 `LLMProvider` 传 `model=` | 百炼 Qwen 兼容端点（`qwen3.7-plus`） |
 | 身份与授权 | `AGENT_IDENTITY_RESOLVER` / `AGENT_ACCESS_CONTROLLER`（`module:Symbol`）；SDK 传 `access_controller=` | 读取 `X-User-Id`（缺省 `"default"`），审批限创建者 |
 | 观测（PLG） | Python 传 `obs=`；HTTP 通过 `create_app(observability=...)` 挂接 | PG Trace + stdout JSON 日志 |
-| 存储 | SDK 传自定义 `store=`；默认本地文件目录由 `AGENT_DATA_DIR` 控制 | `PgOssStore`（PostgreSQL + 本地文件） |
+| 存储 | SDK 传自定义 `store=`（见 [STORAGE_CONTRACT.md](docs/STORAGE_CONTRACT.md)）；支持仅替换 `ObjectStoreProtocol` 或全量替换 `StorageProtocol` | `PgOssStore`（PostgreSQL + 本地文件） |
 
 ## 负载控制与故障保护
 
@@ -149,6 +149,17 @@ AGENT_EXTENSIONS=off uvicorn agent_runtime.api.main:app --port 8000
 | `AGENT_MAX_TOKENS_PER_RUN` | `200000` | 单次 Run（含子 Agent）累计 Token 预算上限，超限自动收敛输出（设 `0` 可关闭） |
 | `AGENT_LLM_CIRCUIT_FAILURES` | `5` | 上游 LLM 连续 429/5xx/超时失败达到阈值后触发熔断快速失败（设 `0` 可关闭） |
 | `AGENT_LLM_CIRCUIT_COOLDOWN_SEC` | `15` | 上游熔断冷却时间（秒），到期后放行探测，成功后自动恢复 |
+| `AGENT_MAX_CONCURRENT_COMPACTIONS` | `2` | 后台会话摘要任务全局并发上限 |
+| `AGENT_MAX_PENDING_COMPACTIONS` | `32` | 后台会话摘要有界待处理队列上限，超载时延后并在后续轮次触发 |
+| `AGENT_MAX_USER_STORAGE_BYTES` | `209715200` (200 MiB) | 单用户工作区文件总容量配额（字节，设 `0` 不限；超限返回 `507` / `quota_exceeded`） |
+| `AGENT_MAX_TOTAL_STORAGE_BYTES` | `2147483648` (2 GiB) | 全局工作区文件总容量配额（字节，设 `0` 不限） |
+| `AGENT_MIN_FREE_DISK_BYTES` | `104857600` (100 MiB) | 磁盘低水位保护阈值（字节，剩余空间低于阈值拒绝写入并返回 `507` / `disk_low_water`，设 `0` 关闭） |
+| `AGENT_FILE_TTL_DAYS` | `30` | 工作区附件、生成报告及历史版本默认保留天数（到期后对空闲会话标记过期并由后台 GC 回收；**运行中或待恢复会话的文件受保护**；设 `0` 永不过期） |
+| `AGENT_TOOL_OUTPUT_TTL_SEC` | `86400` | 临时大工具输出外溢文件保留秒数 |
+| `AGENT_TRACE_TTL_DAYS` | `30` | `runtime_traces` / `agent_spans` 轨迹记录保留天数（设 `0` 不清理） |
+| `AGENT_RUN_TTL_DAYS` | `0` | 已终结 `agent_runs` 历史记录保留天数（默认 `0` 不清理，按需配置如 `90`） |
+| `AGENT_GC_INTERVAL_SEC` | `3600` | 后台定时分批回收周期（秒，设 `0` 关闭；同时重试失败的持久化磁盘删除任务） |
+| `AGENT_GC_BATCH_SIZE` | `100` | 单次 GC 回收每类数据的最大批大小 |
 
 > 自带 Nginx（[frontend/nginx.conf](frontend/nginx.conf)）对新对话、审批恢复与上传按源 IP 限频 `10 req/s`（突发 `20`，超额返回 `429`）；直连后端时请在自有网关配置限频。
 

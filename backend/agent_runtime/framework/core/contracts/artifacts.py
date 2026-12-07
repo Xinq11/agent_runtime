@@ -17,6 +17,15 @@ class ToolOutputBlob:
     oss_key: Optional[str] = None
 
 
+class StorageQuotaExceeded(Exception):
+    """Raised when per-user quota, global quota, or disk low-water protection rejects a write."""
+
+    def __init__(self, message: str, *, code: str = "quota_exceeded", status_code: int = 507):
+        super().__init__(message)
+        self.code = code
+        self.status_code = status_code
+
+
 @dataclass
 class WorkspaceFileRecord:
     """Local workspace file with PostgreSQL version and owner metadata."""
@@ -31,12 +40,14 @@ class WorkspaceFileRecord:
     updated_by: str = ""
     extracted_oss_key: Optional[str] = None
     extracted_chars: int = 0
-
+    expires_at: Optional[str] = None
+    expired: bool = False
 
     def public(self) -> dict:
         return {name: getattr(self, name) for name in (
             "logical_path", "version", "sha256", "size_bytes",
             "content_type", "extracted_chars", "updated_by",
+            "expires_at", "expired",
         )}
 
 

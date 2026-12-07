@@ -26,6 +26,15 @@ docs = [
     "openpyxl>=3.1,<4",
     "defusedxml>=0.7.1,<1",
 ]
+dev = [
+    "mypy>=1.10,<2",
+]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+check_untyped_defs = false
+warn_unused_ignores = true
 
 [tool.setuptools.packages.find]
 where = ["."]

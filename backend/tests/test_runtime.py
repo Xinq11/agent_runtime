@@ -172,7 +172,7 @@ class TestAgentRuntimeSDK(unittest.TestCase):
             self.assertEqual(props["discount"]["type"], "number")
             self.assertEqual(props["express"]["type"], "boolean")
             self.assertEqual(props["tags"]["type"], ["array", "null"])
-            self.assertNotIn("ctx", calc_quote.allowed_args)
+            self.assertNotIn("ctx", calc_quote.parameters_schema["properties"])
 
             app = AgentRuntimeApp(store=get_test_store(), tools=[calc_quote])
             ctx = ExecutionContext(
@@ -234,7 +234,7 @@ class TestAgentRuntimeSDK(unittest.TestCase):
                 return f"{context.auth_scope.user_id}:{limit}"
 
             app = AgentRuntimeApp(store=get_test_store(), tools=[quantity])
-            self.assertEqual(quantity.allowed_args, ("limit",))
+            self.assertEqual(tuple(quantity.parameters_schema["properties"]), ("limit",))
             for value in (3, None):
                 result = await app.gateway.execute_one(ToolCall("q", "quantity", {"limit": value}), ctx)
                 self.assertTrue(result.ok)

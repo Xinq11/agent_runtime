@@ -49,6 +49,7 @@ _ALL_KNOWN_TABLES = (
     "runtime_traces",
     "agent_runs",
     "workspace_files",
+    "pending_blob_deletions",
     "oa_approvals",
 )
 

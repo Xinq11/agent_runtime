@@ -15,8 +15,6 @@ IMMUTABLE_BUILTIN_NAMES = frozenset({"read", "write", "read_tool_output"})
 class ToolSpec:
     name: str
     description: str
-    required_args: Tuple[str, ...] = ()
-    allowed_args: Tuple[str, ...] = ()
     risk_level: RiskLevel = RiskLevel.READ
     handler: Optional[Callable] = None
     timeout_sec: float = 10.0
@@ -27,30 +25,28 @@ class ToolSpec:
     def __post_init__(self):
         if not self.name or not callable(self.handler):
             raise ValueError("tool name and callable handler are required")
-        schema = self.parameters_schema
-        if isinstance(schema, dict):
-            props = schema.get("properties")
-            prop_names = tuple(props.keys()) if isinstance(props, dict) else ()
-            schema_req = tuple(schema.get("required") or ())
-            if not self.required_args and schema_req:
-                object.__setattr__(self, "required_args", schema_req)
-            if not self.allowed_args:
-                object.__setattr__(self, "allowed_args", prop_names or tuple(self.required_args))
+        if self.parameters_schema is None:
+            normalized = {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": False,
+            }
+        elif isinstance(self.parameters_schema, dict):
+            normalized = dict(self.parameters_schema)
+            normalized.setdefault("type", "object")
+            normalized.setdefault("properties", {})
+            normalized.setdefault("required", [])
+            normalized.setdefault("additionalProperties", False)
         else:
-            if not self.allowed_args:
-                object.__setattr__(self, "allowed_args", tuple(self.required_args))
-            object.__setattr__(
-                self,
-                "parameters_schema",
-                {
-                    "type": "object",
-                    "properties": {arg: {"type": "string"} for arg in self.allowed_args},
-                    "required": list(self.required_args),
-                    "additionalProperties": False,
-                },
-            )
-        if not set(self.required_args).issubset(self.allowed_args):
-            raise ValueError("required_args must be a subset of allowed_args")
+            raise TypeError("parameters_schema must be a JSON Schema dict")
+        props = normalized.get("properties")
+        req = normalized.get("required")
+        if not isinstance(props, dict) or not isinstance(req, (list, tuple)):
+            raise ValueError("parameters_schema properties must be dict and required must be list")
+        if normalized.get("additionalProperties") is False and not set(req).issubset(props):
+            raise ValueError("parameters_schema required fields must be declared in properties")
+        object.__setattr__(self, "parameters_schema", normalized)
         object.__setattr__(self, "risk_level", RiskLevel(self.risk_level))
         if not math.isfinite(self.timeout_sec) or self.timeout_sec <= 0:
             raise ValueError("timeout_sec must be positive and finite")

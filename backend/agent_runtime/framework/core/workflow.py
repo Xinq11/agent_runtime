@@ -17,6 +17,7 @@ from agent_runtime.framework.core.contracts import (
     ExecutionContext,
     RiskLevel,
     SpanRecord,
+    ToolResult,
     WriteReceiptError,
     estimate_tokens,
 )
@@ -176,13 +177,34 @@ class AgentTurnExecutor:
         return msg, fixed_tokens
 
     async def _dispatch_step(self, ctx: ExecutionContext, message, step: int, completed: set, counts: dict):
-        ordinary, high_risk = [], []
+        pre_reads, clarifications, deferred_ordinary, high_risk = [], [], [], []
+        seen_write = False
+        has_clarification = any(
+            call.id not in completed
+            and call.name == "ask_user"
+            and (spec := self.gateway.registry.get(call.name)) is not None
+            and spec.risk_level == RiskLevel.HIGH_RISK
+            for call in message.tool_calls
+        )
         for call in message.tool_calls:
             if call.id in completed:
                 continue
             spec = self.gateway.registry.get(call.name)
-            group = high_risk if spec and spec.risk_level == RiskLevel.HIGH_RISK else ordinary
-            group.append(call)
+            if spec and spec.risk_level == RiskLevel.HIGH_RISK:
+                if call.name == "ask_user":
+                    clarifications.append(call)
+                else:
+                    high_risk.append(call)
+            elif has_clarification:
+                if spec and spec.risk_level != RiskLevel.READ:
+                    seen_write = True
+                    deferred_ordinary.append(call)
+                elif seen_write:
+                    deferred_ordinary.append(call)
+                else:
+                    pre_reads.append(call)
+            else:
+                deferred_ordinary.append(call)
 
         async def save_result(result):
             try:
@@ -200,7 +222,31 @@ class AgentTurnExecutor:
                     raise WriteReceiptError(f"写入回执未能保存，请核对操作 ID {key}。", key) from exc
                 raise
 
-        await self.gateway.execute_batch(ordinary, ctx, counts, on_result=save_result)
+        if pre_reads:
+            await self.gateway.execute_batch(pre_reads, ctx, counts, on_result=save_result)
+        for call in clarifications:
+            try:
+                result = await self.gateway.execute_one(call, ctx, counts)
+            except ApprovalRequired as pause:
+                return [asdict(pause.ticket)]
+            await save_result(result)
+            result.raise_for_write_failure()
+        if has_clarification:
+            # Never execute pre-clarification writes with stale args after the user answers ask_user;
+            # persist explicit tool results so every tool_call_id stays paired and the model re-decides.
+            for call in (*deferred_ordinary, *high_risk):
+                skipped = ToolResult(
+                    call.id,
+                    call.name,
+                    "[deferred_until_clarification] 该调用在 ask_user 澄清前生成，已跳过执行；请结合用户的澄清回答重新决策后再发起调用。",
+                    ok=False,
+                    error_code="deferred_until_clarification",
+                )
+                await save_result(skipped)
+            completed.clear()
+            return []
+        if deferred_ordinary:
+            await self.gateway.execute_batch(deferred_ordinary, ctx, counts, on_result=save_result)
         for call in high_risk:
             try:
                 result = await self.gateway.execute_one(call, ctx, counts)
@@ -246,11 +292,6 @@ class AgentTurnExecutor:
             await self.middlewares.run_after_turn(final.content, ctx)
         log_event(self.obs, "turn_done", ctx.trace_id, ctx.thread_id)
         return {**result, "final_answer": final.content}
-
-
-def build_agent_loop(**kwargs) -> AgentTurnExecutor:
-    """Assemble a PG-backed agent turn executor with durable tool results."""
-    return AgentTurnExecutor(**kwargs)
 
 
 @asynccontextmanager

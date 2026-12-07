@@ -9,8 +9,6 @@ import logging
 from fastapi import APIRouter, HTTPException, Request
 
 from agent_runtime.api.deps import caller_scope_async, require_access_async, visible_files
-from agent_runtime.framework.context.compaction import SessionCompactor
-from agent_runtime.framework.context.memory import ContextBudget
 from agent_runtime.framework.core.contracts import ExecutionContext
 from agent_runtime.framework.core.model_step import filter_visible_tools, model_step_options
 from agent_runtime.framework.core.security import AccessControlError, AuthorizationError, ResourceRef, enforce_check
@@ -19,17 +17,12 @@ from agent_runtime.framework.core.security.models import workspace_resource
 router = APIRouter(tags=["Conversation & Runs"])
 
 
-async def _compute_context_budget_snapshot(runtime, store, thread_id: str, snapshot: dict, visible_specs, active_trace_id=None) -> dict:
-    budget: ContextBudget = getattr(runtime, "budget", None) or ContextBudget()
-    compactor = getattr(runtime, "compactor", None) or SessionCompactor(
-        store, getattr(runtime, "model", None), budget
-    )
-    system_prompt = getattr(runtime, "system_prompt", "") or ""
-    wire_overhead = model_step_options(getattr(runtime, "model", None), visible_specs).wire_overhead()
+async def _compute_context_budget_snapshot(runtime, thread_id: str, snapshot: dict, visible_specs, active_trace_id=None) -> dict:
+    wire_overhead = model_step_options(runtime.model, visible_specs).wire_overhead()
     summary_info = snapshot.get("summary") or {}
-    return await compactor.budget_snapshot(
+    return await runtime.compactor.budget_snapshot(
         thread_id,
-        system_prompt=system_prompt,
+        system_prompt=runtime.system_prompt or "",
         wire_overhead=wire_overhead,
         summary_text=str(summary_info.get("text") or ""),
         active_trace_id=active_trace_id,
@@ -80,23 +73,18 @@ async def runtime_state(req: Request, thread_id: str = "", trace_id: str = "", r
         except Exception:
             logging.getLogger(__name__).exception("Could not read events for trace %s", snapshot["trace_id"])
 
-    registry = getattr(runtime, "registry", None)
-    if registry is not None:
-        try:
-            visible_specs = await filter_visible_tools(
-                registry,
-                scope,
-                access_controller=getattr(runtime, "access_controller", None),
-                include_subagents=True,
-            )
-        except AccessControlError as exc:
-            raise HTTPException(503, str(exc)) from exc
-    else:
-        visible_specs = []
+    try:
+        visible_specs = await filter_visible_tools(
+            runtime.registry,
+            scope,
+            access_controller=runtime.access_controller,
+            include_subagents=True,
+        )
+    except AccessControlError as exc:
+        raise HTTPException(503, str(exc)) from exc
 
     context_budget = await _compute_context_budget_snapshot(
         runtime,
-        store,
         resolved_tid,
         snapshot,
         visible_specs,

@@ -22,9 +22,13 @@ class AbortRequest(BaseModel):
 
 
 class ApprovalResumeRequest(BaseModel):
-    approved: bool = Field(..., description="true=同意执行，false=拒绝执行")
+    approved: Optional[bool] = Field(
+        default=None,
+        description="审批操作必填（true=同意执行，false=拒绝执行）；澄清回答可省略（默认 true）",
+    )
     thread_id: Optional[str] = Field(default=None, description="可选校验 thread_id")
-    reason: str = Field(default="", description="审批备注")
+    reason: str = Field(default="", description="审批备注或澄清补充")
+    answer: Optional[str] = Field(default=None, description="澄清回答内容（kind=clarification 时优先使用）")
 
 
 class CreateThreadRequest(BaseModel):

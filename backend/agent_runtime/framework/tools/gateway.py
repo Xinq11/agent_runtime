@@ -75,6 +75,13 @@ def _schema_error(value: Any, schema: dict, path: str) -> Optional[str]:
     types = expected if isinstance(expected, list) else [expected]
     if expected and not any(_matches_json_type(value, typ) for typ in types):
         return f"arg '{path}' expected {expected}, got {type(value).__name__}"
+    allowed_enum = schema.get("enum")
+    if allowed_enum is not None:
+        if not any(
+            value == candidate and (type(value) is bool) == (type(candidate) is bool)
+            for candidate in allowed_enum
+        ):
+            return f"arg '{path}' must be one of {allowed_enum!r}"
     if isinstance(value, list):
         if len(value) < schema.get("minItems", 0) or len(value) > schema.get("maxItems", math.inf):
             return f"invalid array length for '{path}'"
@@ -240,10 +247,6 @@ class ToolGateway:
                 "invalid_args",
                 f"malformed JSON tool arguments: {call.args.get('__json_error__', 'invalid JSON')}",
             )
-        missing = set(spec.required_args).difference(call.args)
-        extra = set(call.args).difference(spec.allowed_args)
-        if missing or extra:
-            return _error(call, "invalid_args", f"missing={sorted(missing)}, extra={sorted(map(str, extra))}")
         try:
             if not _json_value(call.args):
                 return _error(call, "invalid_args", "expected JSON values")
@@ -266,10 +269,14 @@ class ToolGateway:
         if spec.risk_level != RiskLevel.READ:
             op_key = compute_op_key(ctx, call)
             if spec.risk_level == RiskLevel.HIGH_RISK:
-                summary = {"tool_name": call.name, "args": args, "tool_call_id": call.id}
+                summary = {
+                    "kind": "clarification" if call.name == "ask_user" else "approval",
+                    "tool_name": call.name,
+                    "args": args,
+                    "tool_call_id": call.id,
+                }
                 if call.name == "ask_user":
                     summary.update(
-                        kind="clarification",
                         question=args.get("question", ""),
                         options=args.get("options") or [],
                     )
@@ -296,10 +303,9 @@ class ToolGateway:
                 tool_call_id=call.id,
                 approval_reason=approval_reason,
             )
-            record_dispatch = getattr(self.store, "record_write_dispatch", None)
-            if op_key and ctx.run_id and record_dispatch is not None:
+            if op_key and ctx.run_id:
                 try:
-                    recorded = await asyncio.to_thread(record_dispatch, ctx, call.id, op_key)
+                    recorded = await asyncio.to_thread(self.store.record_write_dispatch, ctx, call.id, op_key)
                 except LookupError as exc:
                     return _error(call, "write_dispatch_unrecorded", str(exc))
                 if not recorded:

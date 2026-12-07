@@ -10,14 +10,39 @@ Supports both sync and async functions with optional `ctx: ExecutionContext` inj
 
 from __future__ import annotations
 
+import enum
 import inspect
+import math
 from types import SimpleNamespace, UnionType
-from typing import Any, Callable, Dict, List, Optional, Union, get_args, get_origin, get_type_hints
+from typing import Any, Callable, Dict, List, Literal, Optional, Union, get_args, get_origin, get_type_hints
 
 from agent_runtime.framework.core.config import call_sync_or_async
 from agent_runtime.framework.core.contracts import ExecutionContext, RiskLevel, ToolResult
 from agent_runtime.framework.tools.gateway import _json_value, _schema_error
 from agent_runtime.framework.tools.registry import ToolSpec
+
+
+def _enum_schema(values: List[Any], label: str) -> Dict[str, Any]:
+    if not values:
+        raise TypeError(f"Empty {label} is not supported in @tool parameters")
+    json_types: set[str] = set()
+    for val in values:
+        if val is None:
+            json_types.add("null")
+        elif type(val) is bool:
+            json_types.add("boolean")
+        elif type(val) is int:
+            json_types.add("integer")
+        elif type(val) is float and math.isfinite(val):
+            json_types.add("number")
+        elif type(val) is str:
+            json_types.add("string")
+        else:
+            raise TypeError(f"Unsupported {label} value {val!r}; expected JSON primitive")
+    schema: Dict[str, Any] = {"enum": values}
+    if len(json_types) == 1:
+        schema["type"] = next(iter(json_types))
+    return schema
 
 
 def _python_type_to_json_schema(tp: Any) -> Dict[str, Any]:
@@ -26,8 +51,17 @@ def _python_type_to_json_schema(tp: Any) -> Dict[str, Any]:
         non_none = [arg for arg in get_args(tp) if arg is not type(None)]
         if len(non_none) == 1:
             schema = _python_type_to_json_schema(non_none[0])
-            return {**schema, "type": [schema["type"], "null"]} if "type" in schema else schema
+            out = dict(schema)
+            if "enum" in out and None not in out["enum"]:
+                out["enum"] = [*out["enum"], None]
+            if isinstance(out.get("type"), str):
+                out["type"] = [out["type"], "null"]
+            return out
         return {"anyOf": [_python_type_to_json_schema(arg) for arg in get_args(tp)]}
+    if origin is Literal:
+        return _enum_schema(list(get_args(tp)), "Literal")
+    if isinstance(tp, type) and issubclass(tp, enum.Enum):
+        return _enum_schema([member.value for member in tp], f"Enum {tp.__name__}")
     if tp is type(None):
         return {"type": "null"}
     if tp is Any:
@@ -54,23 +88,31 @@ def _python_type_to_json_schema(tp: Any) -> Dict[str, Any]:
                 raise TypeError(f"JSON object keys must be strings; use dict[str, T] instead of {tp}")
             return {"type": "object", "additionalProperties": _python_type_to_json_schema(args[1])}
         return {"type": "object"}
-    return {"type": "string"}
+    raise TypeError(
+        f"Unsupported @tool parameter type: {tp!r}; use str/int/float/bool/list/tuple/set/dict, Literal, or Enum"
+    )
 
 
 def _python_argument(value: Any, annotation: Any) -> Any:
-    """Restore Python containers from the JSON value accepted by the declared schema."""
-    if value is None or not isinstance(value, (list, dict)):
-        return value
+    """Restore Python containers and Enum members from the JSON value accepted by the declared schema."""
+    if value is None:
+        return None
     origin = get_origin(annotation) or annotation
     types = get_args(annotation)
+    if isinstance(annotation, type) and issubclass(annotation, enum.Enum):
+        return annotation(value)
     if origin in (Union, UnionType):
         for branch in types:
+            if branch is type(None):
+                continue
             if _schema_error(value, _python_type_to_json_schema(branch), "") is None:
                 try:
                     return _python_argument(value, branch)
                 except (ValueError, TypeError):
                     continue
         raise ValueError(f"argument cannot be bound to {annotation}")
+    if not isinstance(value, (list, dict)):
+        return value
     if origin is dict and types:
         return {key: _python_argument(item, types[1]) for key, item in value.items()}
     if origin in (list, tuple, set):
@@ -107,9 +149,13 @@ def _build_schema_from_callable(fn: Callable[..., Any]) -> tuple[dict, Optional[
         except (NameError, TypeError) as exc:
             raise TypeError(f"Invalid @tool parameter {fn.__qualname__}.{param_name}: {exc}") from exc
         annotations[param_name] = ann
-        if param.default is None and isinstance(prop_schema.get("type"), str):
-            prop_schema["type"] = [prop_schema["type"], "null"]
-        default = list(param.default) if isinstance(param.default, tuple) else param.default
+        if param.default is None:
+            if isinstance(prop_schema.get("type"), str):
+                prop_schema["type"] = [prop_schema["type"], "null"]
+            if "enum" in prop_schema and None not in prop_schema["enum"]:
+                prop_schema["enum"] = [*prop_schema["enum"], None]
+        raw_default = param.default.value if isinstance(param.default, enum.Enum) else param.default
+        default = list(raw_default) if isinstance(raw_default, tuple) else raw_default
         if default is not None and _json_value(default):
             prop_schema["default"] = default
         properties[param_name] = prop_schema

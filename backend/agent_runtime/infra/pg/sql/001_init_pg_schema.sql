@@ -114,8 +114,15 @@ CREATE TABLE IF NOT EXISTS workspace_files (
     extracted_oss_key text,
     extracted_chars integer NOT NULL DEFAULT 0,
     updated_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz,
     PRIMARY KEY (thread_id, logical_path)
 );
+ALTER TABLE workspace_files ADD COLUMN IF NOT EXISTS expires_at timestamptz;
+CREATE INDEX IF NOT EXISTS workspace_files_expiry
+    ON workspace_files (expires_at)
+    WHERE expires_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS workspace_files_owner
+    ON workspace_files (updated_by);
 
 CREATE TABLE IF NOT EXISTS workspace_upload_versions (
     LIKE workspace_files,
@@ -123,6 +130,20 @@ CREATE TABLE IF NOT EXISTS workspace_upload_versions (
     FOREIGN KEY (thread_id, logical_path)
         REFERENCES workspace_files(thread_id, logical_path) ON DELETE CASCADE
 );
+ALTER TABLE workspace_upload_versions ADD COLUMN IF NOT EXISTS expires_at timestamptz;
+CREATE INDEX IF NOT EXISTS workspace_upload_versions_expiry
+    ON workspace_upload_versions (expires_at)
+    WHERE expires_at IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS pending_blob_deletions (
+    oss_key text PRIMARY KEY,
+    attempts integer NOT NULL DEFAULT 0,
+    last_error text NOT NULL DEFAULT '',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    next_retry_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS pending_blob_deletions_retry
+    ON pending_blob_deletions (next_retry_at);
 
 CREATE TABLE IF NOT EXISTS message_feedback (
     feedback_id text PRIMARY KEY,

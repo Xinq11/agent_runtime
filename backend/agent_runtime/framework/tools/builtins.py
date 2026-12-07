@@ -8,7 +8,7 @@ import posixpath
 import re
 from typing import Any, Optional
 
-from agent_runtime.framework.core.contracts import ExecutionContext, RiskLevel, ToolResult
+from agent_runtime.framework.core.contracts import ExecutionContext, RiskLevel, StorageQuotaExceeded, ToolResult
 from agent_runtime.framework.core.security import (
     AccessControlError,
     AuthorizationError,
@@ -167,6 +167,8 @@ def register_immutable_builtin_tools(
                         error_code="file_not_found",
                     )
                 return ToolResult("", "read", f"[file_not_found] {path}。当前工作区暂无文件。", ok=False, error_code="file_not_found")
+            if code == "file_expired":
+                return ToolResult("", "read", f"[file_expired] {path} 已超过保留期限并失效。", ok=False, error_code="file_expired")
             return ToolResult("", "read", f"[{code}] {path}", ok=False, error_code=code)
         page = args.get("page", 1)
         mode = args.get("mode", "text")
@@ -303,15 +305,18 @@ def register_immutable_builtin_tools(
             return ToolResult("", "write", "[file_too_large] max 1 MiB", ok=False, error_code="file_too_large")
 
         content_type = str(args.get("content_type") or "text/plain; charset=utf-8")
-        rec = await asyncio.to_thread(
-            store.write_workspace_file,
-            ctx.thread_id,
-            path,
-            content,
-            actor_id=ctx.auth_scope.user_id,
-            run_id=ctx.run_id or None,
-            content_type=content_type,
-        )
+        try:
+            rec = await asyncio.to_thread(
+                store.write_workspace_file,
+                ctx.thread_id,
+                path,
+                content,
+                actor_id=ctx.auth_scope.user_id,
+                run_id=ctx.run_id or None,
+                content_type=content_type,
+            )
+        except StorageQuotaExceeded as exc:
+            return ToolResult("", "write", f"[{exc.code}] {exc}", ok=False, error_code=exc.code)
         receipt = {
             "path": rec.logical_path,
             "version": rec.version,

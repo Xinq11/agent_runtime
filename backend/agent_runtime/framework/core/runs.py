@@ -66,7 +66,6 @@ class RunService:
             if heartbeat_interval_sec is not None
             else min(15.0, max(1.0, self._stale_run_timeout_sec / 3.0))
         )
-        self._next_output_cleanup = 0.0
         self._tasks: Dict[str, asyncio.Task] = {}
         self._heartbeats: Dict[str, asyncio.Task] = {}
         self._cancel_flags: Dict[str, asyncio.Event] = {}
@@ -80,16 +79,8 @@ class RunService:
         reason: str = "lease_expired",
     ) -> int:
         """Recover crashed zombie `running` runs whose lease expired (never reaps `paused`)."""
-        reaper = getattr(self.store, "reap_stale_runs", None)
-        out_reaper = getattr(self.store, "reap_expired_outputs", None)
-        if out_reaper is not None and time.monotonic() >= self._next_output_cleanup:
-            self._next_output_cleanup = time.monotonic() + 60
-            with suppress(Exception):
-                out_reaper()
-        if reaper is None:
-            return 0
         threshold = self._stale_run_timeout_sec if stale_after_sec is None else max(0.0, float(stale_after_sec))
-        reaped = int(reaper(stale_after_sec=threshold, thread_id=thread_id) or 0)
+        reaped = int(self.store.reap_stale_runs(stale_after_sec=threshold, thread_id=thread_id) or 0)
         if reaped > 0:
             log_event(
                 self.obs,
@@ -102,10 +93,7 @@ class RunService:
         return reaped
 
     def heartbeat_run(self, run_id: str) -> bool:
-        hb = getattr(self.store, "heartbeat_run", None)
-        if hb is None:
-            return False
-        return bool(hb(run_id))
+        return bool(self.store.heartbeat_run(run_id))
 
     async def _heartbeat_loop(self, run_id: str) -> None:
         next_heartbeat = time.monotonic() + self._heartbeat_interval_sec
@@ -158,8 +146,7 @@ class RunService:
             if self.reap_stale_runs(thread_id=thread_id, reason="conflict_recovery") > 0:
                 ok, err = self.store.create_run(rec, scope=scope)
         if not ok:
-            lookup = getattr(self.store, "find_request_run_id", None)
-            original = lookup(scope.user_id, thread_id, request_id) if lookup else None
+            original = self.store.find_request_run_id(scope.user_id, thread_id, request_id)
             raise RunConflictError(err or "当前对话已有正在执行或待审批的任务", run_id=original)
         return rec
 
@@ -167,7 +154,7 @@ class RunService:
         self._tasks[run_id] = task
         self._cancel_flags.setdefault(run_id, asyncio.Event())
         self._last_db_check.setdefault(run_id, 0.0)
-        if hasattr(self.store, "heartbeat_run") and run_id not in self._heartbeats:
+        if run_id not in self._heartbeats:
             with suppress(RuntimeError):
                 self._heartbeats[run_id] = asyncio.create_task(self._heartbeat_loop(run_id))
 

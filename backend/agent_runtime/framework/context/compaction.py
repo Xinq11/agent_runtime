@@ -6,13 +6,14 @@ import asyncio
 from dataclasses import replace
 import json
 import logging
+import os
 import time
 from typing import Any, List, Optional, Tuple
 
 from agent_runtime.framework.context.memory import (
     ContextBudget, ContextWindowExceeded, _msg_tokens, _truncate_to_token_budget, assemble_before_model,
 )
-from agent_runtime.framework.core.config import log_event
+from agent_runtime.framework.core.config import env_int, log_event
 from agent_runtime.framework.core.contracts import Message, estimate_tokens, truncate_to_tokens
 
 
@@ -141,7 +142,7 @@ async def _summarize(previous, messages, model, ctx, budget) -> Tuple[str, bool]
         used_fallback = True
         return _fallback_summary(old, lines, body_cap)
 
-    batch = []
+    batch: List[str] = []
     size = 0
     for msg in messages:
         text = msg.content
@@ -165,22 +166,57 @@ async def _summarize(previous, messages, model, ctx, budget) -> Tuple[str, bool]
 class SessionCompactor:
     """Share a session's in-flight summary between finish and the next model call."""
 
-    def __init__(self, store, model, budget: ContextBudget, *, obs: Optional[Any] = None):
+    def __init__(
+        self,
+        store,
+        model,
+        budget: ContextBudget,
+        *,
+        obs: Optional[Any] = None,
+        max_concurrent: Optional[int] = None,
+        max_pending: Optional[int] = None,
+    ):
         self.store = store
         self.model = model
         self.budget = budget
         self.obs = obs
+        self.max_concurrent = (
+            max(1, int(max_concurrent))
+            if max_concurrent is not None
+            else env_int("AGENT_MAX_CONCURRENT_COMPACTIONS", 2, min_value=1)
+        )
+        self.max_pending = (
+            max(0, int(max_pending))
+            if max_pending is not None
+            else env_int("AGENT_MAX_PENDING_COMPACTIONS", 32, min_value=0)
+        )
         self.tasks: dict[str, asyncio.Task] = {}
+        self._pending: dict[str, tuple[Any, int]] = {}
+        self._draining = False
 
     async def load(self, thread_id):
         summary, cursor = await asyncio.to_thread(self.store.get_summary, thread_id)
-        read = getattr(self.store, "list_context_messages", self.store.list_messages)
-        history = await asyncio.to_thread(read, thread_id, cursor)
+        history = await asyncio.to_thread(self.store.list_context_messages, thread_id, cursor)
         return summary, cursor, _mark_cancelled_turns(history)
 
     async def drain(self):
-        if self.tasks:
-            await asyncio.gather(*tuple(self.tasks.values()), return_exceptions=True)
+        self._draining = True
+        self._pending.clear()
+        try:
+            while self.tasks:
+                await asyncio.gather(*tuple(self.tasks.values()), return_exceptions=True)
+        finally:
+            self._draining = False
+
+    def _pump_pending(self):
+        if self._draining:
+            return
+        while self._pending and len(self.tasks) < self.max_concurrent:
+            _, (bg_ctx, fixed_tokens) = next(iter(self._pending.items()))
+            self._pending.pop(bg_ctx.thread_id, None)
+            if bg_ctx.thread_id in self.tasks:
+                continue
+            self._start(bg_ctx, self._after_turn(bg_ctx, fixed_tokens))
 
     def _start(self, ctx, coroutine):
         def finished(task):
@@ -188,6 +224,7 @@ class SessionCompactor:
                 self.tasks.pop(ctx.thread_id, None)
             if not task.cancelled() and task.exception() is not None:
                 logging.getLogger(__name__).error("Context compaction failed", exc_info=task.exception())
+            self._pump_pending()
 
         task = asyncio.create_task(coroutine)
         self.tasks[ctx.thread_id] = task
@@ -195,11 +232,27 @@ class SessionCompactor:
         return task
 
     def schedule(self, ctx, fixed_tokens):
-        if ctx.thread_id in self.tasks:
+        if self._draining or ctx.thread_id in self.tasks:
             return
         # Post-turn work can outlive its run. Foreground emergency folds still inherit cancellation.
         background = replace(ctx, is_cancelled=None, on_event=None)
-        self._start(background, self._after_turn(background, fixed_tokens))
+        if ctx.thread_id in self._pending:
+            self._pending[ctx.thread_id] = (background, fixed_tokens)
+            return
+        if len(self.tasks) < self.max_concurrent:
+            self._start(background, self._after_turn(background, fixed_tokens))
+            return
+        if len(self._pending) >= self.max_pending:
+            log_event(
+                self.obs,
+                "compaction_deferred",
+                ctx.trace_id,
+                ctx.thread_id,
+                active=len(self.tasks),
+                pending=len(self._pending),
+            )
+            return
+        self._pending[ctx.thread_id] = (background, fixed_tokens)
 
     async def _after_turn(self, ctx, fixed_tokens):
         summary, cursor, messages = await self.load(ctx.thread_id)
@@ -221,14 +274,12 @@ class SessionCompactor:
         persist = (persist and new_cursor is not None and bool(merged)
                    and not (used_fallback and merged == summary))
         if persist:
-            guarded_save = getattr(self.store, "save_summary_if_current", None)
-            if guarded_save is not None:
-                persist = await asyncio.to_thread(guarded_save, ctx.thread_id, merged, new_cursor, expected_cursor=cursor)
-                if not persist:
-                    merged, result_cursor = await asyncio.to_thread(self.store.get_summary, ctx.thread_id)
+            persist = await asyncio.to_thread(
+                self.store.save_summary_if_current, ctx.thread_id, merged, new_cursor, expected_cursor=cursor
+            )
+            if not persist:
+                merged, result_cursor = await asyncio.to_thread(self.store.get_summary, ctx.thread_id)
             else:
-                await asyncio.to_thread(self.store.save_summary, ctx.thread_id, merged, new_cursor)
-            if persist:
                 result_cursor = new_cursor
         elapsed = max(0.0, time.monotonic() - t0)
         outcome = "fallback" if used_fallback else "ok"
@@ -261,8 +312,7 @@ class SessionCompactor:
         history_budget = budget.history_budget(fixed_tokens)
         trigger_tokens = int(history_budget * budget.compact_trigger_ratio)
         summary_tokens = estimate_tokens(summary_text) if summary_text.strip() else 0
-        read = getattr(self.store, "list_context_messages", self.store.list_messages)
-        active_messages = await asyncio.to_thread(read, thread_id, cursor) if thread_id else []
+        active_messages = await asyncio.to_thread(self.store.list_context_messages, thread_id, cursor) if thread_id else []
         active_tokens = sum(_msg_tokens(m) for m in _request_messages(active_messages, active_trace_id))
         history_used_tokens = summary_tokens + active_tokens
         return {
@@ -308,6 +358,7 @@ class SessionCompactor:
         # Same injection cap as assembly; avoid an emergency for a block that will be clipped.
         extra_text = "\n\n".join(part.strip() for part in extras if part.strip())
         extra_cost = min(estimate_tokens(extra_text), budget.max_extra_context_tokens) + 16 if extra_text else 0
+        self._pending.pop(ctx.thread_id, None)
         in_flight = self.tasks.get(ctx.thread_id)
         if history_cost() + extra_cost > limit and in_flight is not None:
             await asyncio.wait({in_flight}, timeout=5)

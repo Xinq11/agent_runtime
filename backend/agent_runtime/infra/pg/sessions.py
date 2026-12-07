@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 import json
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from agent_runtime.framework.core.contracts.messages import AttachmentVersionUnavailable
 from agent_runtime.framework.core.config import read_spans, uid
@@ -122,7 +122,7 @@ class PgSessionsMixin:
         self,
         thread_id: str,
         trace_id: str,
-        messages: List[Message],
+        messages: Sequence[Message],
         *,
         step_key: str,
     ) -> None:
@@ -206,9 +206,6 @@ class PgSessionsMixin:
             )
             return cur.fetchone() or ("", 0)
 
-    def save_summary(self, thread_id: str, summary_text: str, covered_up_to_msg_id: int) -> None:
-        self.save_summary_if_current(thread_id, summary_text, covered_up_to_msg_id, expected_cursor=None)
-
     def save_summary_if_current(
         self, thread_id: str, summary_text: str, covered_up_to_msg_id: int, *, expected_cursor: Optional[int]
     ) -> bool:
@@ -264,13 +261,15 @@ class PgSessionsMixin:
                 "DELETE FROM agent_spans WHERE trace_id IN (SELECT trace_id FROM runtime_traces WHERE thread_id=%s)",
                 (thread_id,),
             )
+            if oss_keys:
+                self._enqueue_pending_blobs(cur, oss_keys)
             cur.execute(
                 "DELETE FROM agent_threads WHERE thread_id=%s AND actor_id=%s",
                 (thread_id, scope.user_id),
             )
 
-        for k in oss_keys:
-            self.oss.delete_object(k)
+        if oss_keys:
+            self._flush_pending_blobs(oss_keys)
         return True
 
     def get_thread_state_snapshot(

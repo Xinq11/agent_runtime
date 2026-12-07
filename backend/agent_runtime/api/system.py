@@ -18,8 +18,7 @@ router = APIRouter(tags=["System & Metadata"])
 def health(req: Request):
     runtime = req.app.state.runtime
     store = runtime.store
-    store.rows("SELECT 1")
-    store.oss.check_available()
+    store.check_health()
     return {
         "ok": True,
         "status": "ok",

@@ -1,6 +1,7 @@
 """Shared core data contracts for the `agent_runtime` SDK (grouped by domain)."""
 
 from agent_runtime.framework.core.contracts.artifacts import (
+    StorageQuotaExceeded,
     ToolOutputBlob,
     WorkspaceFileRecord,
 )
@@ -45,6 +46,7 @@ __all__ = [
     "RunRecord",
     "SpanRecord",
     "SSEEvent",
+    "StorageQuotaExceeded",
     "ToolCall",
     "ToolOutputBlob",
     "ToolResult",
