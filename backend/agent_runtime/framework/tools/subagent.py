@@ -108,14 +108,15 @@ async def run_readonly_subagent(
                 access_controller=access_controller,
                 include_subagents=False,
             )
-            is_final_step = step >= profile.max_steps
+            budget_hit = sub_ctx.token_budget_exceeded()
+            is_final_step = step >= profile.max_steps or budget_hit
             options = model_step_options(
                 model_client,
                 visible_specs,
                 final_notice=_SUBAGENT_FINAL_NOTICE if is_final_step else "",
                 retry=retry,
             )
-            assembled, _ = assemble_before_model(
+            assembled, sub_stats = assemble_before_model(
                 system_prompt=sys_prompt,
                 summary_text="",
                 recent_messages=private_msgs,
@@ -126,17 +127,22 @@ async def run_readonly_subagent(
             if mw is not None:
                 await mw.run_on_before_model(assembled, sub_ctx)
 
-            return await run_bounded_model_step(
+            msg = await run_bounded_model_step(
                 model=model_client,
                 messages=options.apply_notice(assembled),
                 options=options,
                 ctx=sub_ctx,
                 step=step,
-                max_steps=profile.max_steps,
+                max_steps=step if budget_hit else profile.max_steps,
                 already_retried=already_retried,
                 mw=mw,
                 final_fallback=_SUBAGENT_FALLBACK,
             )
+            if msg is not None and sub_ctx.prompt_tokens is None:
+                from agent_runtime.framework.core.contracts import estimate_tokens
+
+                sub_ctx.record_run_tokens(sub_stats.get("input_tokens_est", 0) + estimate_tokens(msg.content or ""))
+            return msg
 
         async def dispatch(resp, step):
             private_msgs.append(resp)

@@ -120,12 +120,31 @@ class ExecutionContext:
     is_cancelled: Optional[Callable[[], bool]] = None
     # Provider-reported input usage for the current model attempt, when available.
     prompt_tokens: Optional[int] = None
+    run_token_budget: Optional[int] = None
+    approval_reason: str = ""
     attachment_hashes: Dict[str, str] = field(default_factory=dict)
     # Derived sub-agents and resumed phases get a fresh context with their own permissions.
     prepared_input: Optional[Tuple[str, str, Tuple[str, ...]]] = field(default=None, init=False, repr=False, compare=False)
+    _run_tokens_used: list[int] = field(default_factory=lambda: [0], repr=False, compare=False)
 
     def check_cancelled(self) -> bool:
         return bool(self.is_cancelled and self.is_cancelled())
+
+    @property
+    def run_tokens_used(self) -> int:
+        return self._run_tokens_used[0]
+
+    def record_run_tokens(self, tokens: int) -> int:
+        if tokens > 0:
+            self._run_tokens_used[0] += int(tokens)
+        return self._run_tokens_used[0]
+
+    def token_budget_exceeded(self) -> bool:
+        return bool(
+            self.run_token_budget is not None
+            and self.run_token_budget > 0
+            and self._run_tokens_used[0] >= self.run_token_budget
+        )
 
     async def emit(self, event: str, data: Dict[str, Any]) -> None:
         if self.on_event is not None:
@@ -154,7 +173,9 @@ class ExecutionContext:
             depth=self.depth + 1,
             max_depth=self.max_depth,
             parent_span_id=parent_span_id,
+            run_token_budget=self.run_token_budget,
             attachment_hashes=self.attachment_hashes.copy(),
             on_event=self.on_event,
             is_cancelled=self.is_cancelled,
+            _run_tokens_used=self._run_tokens_used,
         )

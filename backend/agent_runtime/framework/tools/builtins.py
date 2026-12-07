@@ -335,14 +335,24 @@ def register_immutable_builtin_tools(
             return ToolResult("", "read_tool_output", f"[{error}]", ok=False, error_code=error)
         return page
 
+    async def handle_ask_user(args: dict, ctx: ExecutionContext) -> Any:
+        question = args.get("question")
+        if not isinstance(question, str) or not question.strip():
+            return ToolResult("", "ask_user", "[invalid_args] question 必须是非空字符串", ok=False, error_code="invalid_args")
+        options = args.get("options") or []
+        return json.dumps(
+            {
+                "question": question.strip(),
+                "answer": ctx.approval_reason.strip() if ctx.approval_reason else "已确认",
+                "options": options,
+            },
+            ensure_ascii=False,
+        )
+
     registry.register_builtin(
         ToolSpec(
             name="read",
-            description=(
-                "读取当前会话工作区文件（支持文本/CSV/JSON/Markdown 及用户上传的 PDF/Word/Excel 附件；"
-                "传 path='.' 列出全部工作区文件；长文档查找条款或关键词时优先传 query 一步扫描全文并返回全部命中 offset/页码及上下文片段，再按 offset/limit 精准读取；"
-                "扫描页或复杂表格用 page 和 mode=vision 查看原页）。PDF 文本读取同时附上对应原页图。"
-            ),
+            description="读取工作区文件（path='.' 列表；长文先传 query 全文定位，再按 offset/limit 分页；PDF/扫描页可用 page 与 mode=vision）。",
             risk_level=RiskLevel.READ,
             handler=handle_read,
             bypass_truncation=True,
@@ -350,8 +360,8 @@ def register_immutable_builtin_tools(
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "default": "."},
-                    "query": {"type": "string", "description": "可选：在全文中按关键词检索所有命中位置（支持空格分隔多词），返回每处 offset/页码与上下文片段。"},
-                    "version": {"type": "string", "description": "默认 attached 读取最近发送的同名附件，指定历史消息的 SHA-256 读取当时版本，latest 读取工作区当前文件。"},
+                    "query": {"type": "string", "description": "关键词全文检索，返回命中 offset/页码与片段"},
+                    "version": {"type": "string", "description": "attached | latest | SHA-256"},
                     "page": {"type": "integer", "minimum": 1},
                     "mode": {"type": "string", "enum": ["text", "vision"]},
                     "offset": {"type": "integer", "default": 0},
@@ -366,19 +376,16 @@ def register_immutable_builtin_tools(
     registry.register_builtin(
         ToolSpec(
             name="write",
-            description=(
-                "在当前会话工作区写入或更新文件（报告/CSV/Markdown/JSON，保存到本地工作区并记录版本）。"
-                "新建或重写整文件时传 content；仅修改长文件局部段落时优先传 old_text 与 new_text 做精确替换，避免整篇重写。"
-            ),
+            description="写入或更新工作区文件；新建/重写传 content，局部修改传 old_text 与 new_text 精确替换。",
             risk_level=RiskLevel.WRITE,
             handler=handle_write,
             parameters_schema={
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
-                    "content": {"type": "string", "description": "整文件写入内容（与 old_text/new_text 二选一）。"},
-                    "old_text": {"type": "string", "description": "局部替换：文件中唯一匹配的原文片段。"},
-                    "new_text": {"type": "string", "description": "局部替换：替换后的新文本。"},
+                    "content": {"type": "string"},
+                    "old_text": {"type": "string"},
+                    "new_text": {"type": "string"},
                     "content_type": {"type": "string", "default": "text/plain; charset=utf-8"},
                 },
                 "required": ["path"],
@@ -390,10 +397,7 @@ def register_immutable_builtin_tools(
     registry.register_builtin(
         ToolSpec(
             name="read_tool_output",
-            description=(
-                "按字符偏移分页读取本人有权访问的超限落盘工具结果（ref_id）；"
-                "单页默认 4000 字符、上限 8000 字符，返回头包含 chars/has_more/next_offset。"
-            ),
+            description="按 offset/limit 分页读取超限落盘的工具输出（ref_id）。",
             risk_level=RiskLevel.READ,
             handler=handle_read_output,
             bypass_truncation=True,
@@ -405,6 +409,24 @@ def register_immutable_builtin_tools(
                     "limit": {"type": "integer", "default": 4000},
                 },
                 "required": ["ref_id"],
+                "additionalProperties": False,
+            },
+        )
+    )
+
+    registry.register_builtin(
+        ToolSpec(
+            name="ask_user",
+            description="意图不明或缺少关键参数时暂停并向用户发起结构化澄清提问（可附 options）。",
+            risk_level=RiskLevel.HIGH_RISK,
+            handler=handle_ask_user,
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string"},
+                    "options": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["question"],
                 "additionalProperties": False,
             },
         )

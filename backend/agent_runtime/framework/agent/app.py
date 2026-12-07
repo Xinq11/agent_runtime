@@ -67,6 +67,7 @@ class AgentRuntimeApp(RunLifecycleMixin, ApprovalHandoffMixin):
         max_result_tokens: int = 450,
         loop_limit: int = 3,
         max_steps: Optional[int] = None,
+        max_tokens_per_run: Optional[int] = None,
         emit_tool_events: bool = True,
         on_event: Optional[Any] = None,
         access_controller: Optional[AccessController] = None,
@@ -105,6 +106,11 @@ class AgentRuntimeApp(RunLifecycleMixin, ApprovalHandoffMixin):
             max(1, int(max_steps))
             if max_steps is not None
             else max(1, int(os.getenv("AGENT_MAX_STEPS", "15")))
+        )
+        self.max_tokens_per_run = (
+            max(0, int(max_tokens_per_run))
+            if max_tokens_per_run is not None
+            else max(0, int(os.getenv("AGENT_MAX_TOKENS_PER_RUN", "200000")))
         )
 
         seen_names: set[str] = set()

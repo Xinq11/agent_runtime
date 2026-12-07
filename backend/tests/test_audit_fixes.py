@@ -425,6 +425,117 @@ class AuditFixUnitTests(unittest.TestCase):
         self.assertFalse(ambig.ok)
         self.assertEqual(ambig.error_code, "edit_ambiguous")
 
+    def test_run_token_budget_shared_with_subagent_and_enforces_convergence(self):
+        from agent_runtime.framework.core.workflow import AgentTurnExecutor
+        from agent_runtime.framework.tools.gateway import ToolGateway
+        from agent_runtime.framework.tools.registry import ToolRegistry, ToolSpec
+
+        ctx = ExecutionContext(
+            trace_id="tr-tok",
+            thread_id="th-tok",
+            auth_scope=AuthScope("u1"),
+            request_id="req-tok",
+            run_token_budget=100,
+        )
+        sub = ctx.derive_subagent(agent_name="helper", allowed_tools=("read",), parent_span_id="sp1")
+        sub.record_run_tokens(120)
+        self.assertEqual(ctx.run_tokens_used, 120)
+        self.assertTrue(ctx.token_budget_exceeded())
+
+        # When budget is already exceeded, AgentTurnExecutor forces final step (tool_choice='none' + strips tool calls).
+        seen_tool_choices = []
+
+        class StubModel:
+            async def generate(self, *, messages, tool_specs, ctx, tool_choice=None):
+                seen_tool_choices.append(tool_choice)
+                return Message("assistant", "", tool_calls=[ToolCall("c_extra", "ping", {})])
+
+        registry = ToolRegistry()
+        registry.register(ToolSpec(name="ping", description="p", handler=lambda a, c: "pong"))
+        store = MagicMock()
+        store.latest_attachment_hashes.return_value = {}
+        store.get_summary.return_value = ("", 0)
+        store.list_recent_messages.return_value = [Message("user", "hi")]
+        gateway = ToolGateway(store, registry)
+        executor = AgentTurnExecutor(store=store, obs=None, model=StubModel(), gateway=gateway, max_steps=10)
+        res = asyncio.run(executor(ctx))
+        self.assertEqual(seen_tool_choices, ["none"])
+        self.assertEqual(res["step"], 1)
+        self.assertIn("预算上限", res["final_answer"])
+        self.assertGreaterEqual(res["tokens_used"], 120)
+
+    def test_ask_user_pauses_with_clarification_summary_and_returns_answer_on_resume(self):
+        import json as _json
+        from agent_runtime.framework.tools.builtins import register_immutable_builtin_tools
+        from agent_runtime.framework.tools.gateway import ApprovalRequired, ToolGateway
+        from agent_runtime.framework.tools.registry import ToolRegistry
+
+        registry = ToolRegistry()
+        store = MagicMock()
+        register_immutable_builtin_tools(registry, store)
+        gateway = ToolGateway(store, registry)
+        ctx = ExecutionContext(
+            trace_id="tr-ask",
+            thread_id="th-ask",
+            auth_scope=AuthScope("u1"),
+            request_id="req-ask",
+            run_id="run-ask",
+        )
+        call = ToolCall(
+            id="tc_ask_1",
+            name="ask_user",
+            args={"question": "查询哪个大区？", "options": ["华东区", "华北区"]},
+        )
+
+        # Phase 1: pending ticket triggers ApprovalRequired with clarification metadata.
+        def fake_create(_ctx, op_key, tool_name, digest, summary):
+            return ApprovalTicket(
+                review_id="rev-ask",
+                thread_id="th-ask",
+                actor_id="u1",
+                op_key=op_key,
+                tool_name=tool_name,
+                args_hash=digest,
+                summary=summary,
+                expires_at=9999999999.0,
+                decision="pending",
+                run_id="run-ask",
+            )
+
+        store.get_or_create_approval.side_effect = fake_create
+        with self.assertRaises(ApprovalRequired) as exc_ctx:
+            asyncio.run(gateway.execute_one(call, ctx))
+        ticket = exc_ctx.exception.ticket
+        self.assertEqual(ticket.summary["kind"], "clarification")
+        self.assertEqual(ticket.summary["question"], "查询哪个大区？")
+        self.assertEqual(ticket.summary["options"], ["华东区", "华北区"])
+
+        # Phase 2: approved ticket carries user's choice in `reason`, returned to model as JSON.
+        approved_ticket = ApprovalTicket(
+            review_id="rev-ask",
+            thread_id="th-ask",
+            actor_id="u1",
+            op_key=ticket.op_key,
+            tool_name="ask_user",
+            args_hash=ticket.args_hash,
+            summary=ticket.summary,
+            expires_at=9999999999.0,
+            decision="approved",
+            approver_id="u1",
+            reason="华东区",
+            run_id="run-ask",
+        )
+        store.get_or_create_approval.side_effect = None
+        store.get_or_create_approval.return_value = approved_ticket
+        store.consume_approval.return_value = None
+        store.record_write_dispatch.return_value = True
+
+        res = asyncio.run(gateway.execute_one(call, ctx))
+        self.assertTrue(res.ok)
+        payload = _json.loads(res.content)
+        self.assertEqual(payload["question"], "查询哪个大区？")
+        self.assertEqual(payload["answer"], "华东区")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -262,18 +262,26 @@ class ToolGateway:
                 return _error(call, "loop_broken", "连续调用相同工具和参数，已停止。")
 
         op_key: Optional[str] = None
+        approval_reason = ""
         if spec.risk_level != RiskLevel.READ:
             op_key = compute_op_key(ctx, call)
             if spec.risk_level == RiskLevel.HIGH_RISK:
+                summary = {"tool_name": call.name, "args": args, "tool_call_id": call.id}
+                if call.name == "ask_user":
+                    summary.update(
+                        kind="clarification",
+                        question=args.get("question", ""),
+                        options=args.get("options") or [],
+                    )
                 ticket = await asyncio.to_thread(
-                    self.store.get_or_create_approval, ctx, op_key, call.name, digest,
-                    {"tool_name": call.name, "args": args, "tool_call_id": call.id},
+                    self.store.get_or_create_approval, ctx, op_key, call.name, digest, summary,
                 )
                 if ticket.decision == "pending":
                     raise ApprovalRequired(ticket)
                 error = await asyncio.to_thread(self.store.consume_approval, ticket, ctx)
                 if error:
-                    return _error(call, error)
+                    return _error(call, error, ticket.reason or "")
+                approval_reason = ticket.reason or ""
 
         async with open_span_async(
             self.tracer,
@@ -286,6 +294,7 @@ class ToolGateway:
                 parent_span_id=span.span_id if span else ctx.parent_span_id,
                 op_key=op_key,
                 tool_call_id=call.id,
+                approval_reason=approval_reason,
             )
             record_dispatch = getattr(self.store, "record_write_dispatch", None)
             if op_key and ctx.run_id and record_dispatch is not None:

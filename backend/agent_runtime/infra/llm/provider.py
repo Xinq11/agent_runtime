@@ -241,6 +241,7 @@ class OpenAICompatibleProvider:
                                 if usage.get("prompt_tokens") is not None:
                                     ctx.prompt_tokens = prompt_tokens
                                 completion_tokens = int(usage.get("completion_tokens", 0) or 0)
+                                ctx.record_run_tokens(prompt_tokens + completion_tokens)
                                 cache_read = int(
                                     usage.get(
                                         "prompt_cache_hit_tokens",

@@ -96,11 +96,13 @@ class RunLifecycleMixin:
         service = self.run_service
         run_id, trace_id = request_ctx.run_id, request_ctx.trace_id
         start_ms = start_ms if start_ms is not None else int(time.time() * 1000)
+        default_token_budget = getattr(self, "max_tokens_per_run", 0) or None
         ctx = replace(
             request_ctx,
             on_event=partial(self._dispatch_event, request_listener=request_ctx.on_event),
             is_cancelled=lambda: request_ctx.check_cancelled() or bool(run_id and service.is_cancelled(run_id)),
             parent_span_id=request_ctx.parent_span_id or f"{trace_id}_root",
+            run_token_budget=request_ctx.run_token_budget if request_ctx.run_token_budget is not None else default_token_budget,
         )
         if run_id:
             service.attach_task(run_id, asyncio.current_task())

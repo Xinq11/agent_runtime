@@ -83,7 +83,8 @@ class AgentTurnExecutor:
             operation_name="before_model",
             parent_span_id=ctx.parent_span_id,
         ) as bm_sp:
-            is_final_step = step_num >= self.max_steps
+            budget_hit = ctx.token_budget_exceeded()
+            is_final_step = step_num >= self.max_steps or budget_hit
             inputs, options, bm_stats, fixed_tokens = await prepare_session_request(
                 ctx,
                 [],
@@ -132,10 +133,10 @@ class AgentTurnExecutor:
                     options=options,
                     ctx=ctx,
                     step=step_num,
-                    max_steps=self.max_steps,
+                    max_steps=step_num if budget_hit else self.max_steps,
                     already_retried=already_retried,
                     mw=self.middlewares,
-                    final_fallback="已达到本轮工具调用步数上限，请基于已有内容继续或缩小查询范围。",
+                    final_fallback="已达到本轮执行预算上限，请基于已有内容继续或缩小查询范围。",
                 )
             finally:
                 if ctx.prompt_tokens is not None and m_sp is not None:
@@ -145,12 +146,16 @@ class AgentTurnExecutor:
                 if m_sp is not None:
                     m_sp.attributes["retry_reason"] = "truncated_tool_request"
                 return None, fixed_tokens
+            if ctx.prompt_tokens is None:
+                ctx.record_run_tokens(bm_stats.get("input_tokens_est", 0) + estimate_tokens(msg.content or ""))
             if m_sp is not None:
                 m_sp.attributes.update(
                     {
                         "tool_calls": [c.name for c in msg.tool_calls],
                         "reply_chars": len(msg.content or ""),
                         "final_step_guard": is_final_step,
+                        "token_budget_guard": budget_hit,
+                        "run_tokens_used": ctx.run_tokens_used,
                     }
                 )
 
@@ -228,7 +233,7 @@ class AgentTurnExecutor:
             return await self._dispatch_step(ctx, pending_msg, current_step, completed, counts)
 
         final, tickets, step = await run_model_tool_loop(ctx, generate, dispatch, step=step, pending=message)
-        result = {"messages": messages, "step": step, "fixed_tokens": fixed_tokens}
+        result = {"messages": messages, "step": step, "fixed_tokens": fixed_tokens, "tokens_used": ctx.run_tokens_used}
         if tickets:
             return {**result, "__interrupt__": tickets}
         async with open_span_async(
