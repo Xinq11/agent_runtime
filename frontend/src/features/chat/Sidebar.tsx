@@ -140,13 +140,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
 
       {/* Persisted Non-Empty Threads */}
-      <div className="flex-1 overflow-y-auto px-3 py-3">
+      <div className="flex-1 overflow-y-auto px-3 py-3" style={{ scrollbarGutter: "stable" }}>
         <div
-          className="flex items-center justify-between text-[11px] font-medium uppercase tracking-wider px-2 mb-1.5"
+          className="flex items-center justify-between text-[11px] font-medium px-2 mb-1.5"
           style={{ color: "var(--ink-muted)" }}
         >
-          <span>历史对话</span>
-          <span className="font-mono tabular-nums text-right min-w-[1.5rem]">{threads.length}</span>
+          <span className="uppercase tracking-wider">历史对话</span>
+          <span className="font-mono text-[11px] tracking-normal tabular-nums text-right min-w-[1.75rem]">
+            {threads.length}
+          </span>
         </div>
         <div className="space-y-3">
           {threads.length === 0 ? (
@@ -173,7 +175,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       {group.label}
                     </span>
                     {collapsed && (
-                      <span className="font-mono text-[10.5px] tabular-nums text-right min-w-[1.5rem] opacity-70">
+                      <span className="font-mono text-[11px] tracking-normal tabular-nums text-right min-w-[1.75rem] opacity-70">
                         {group.items.length}
                       </span>
                     )}

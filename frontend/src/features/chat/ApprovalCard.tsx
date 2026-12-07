@@ -22,9 +22,14 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
   const summary = (ticket.summary || {}) as Record<string, unknown>;
   const isClarification = ticket.tool_name === "ask_user" || summary.kind === "clarification";
   const question = typeof summary.question === "string" ? summary.question : "";
-  const options = Array.isArray(summary.options)
+  const rawOptions = Array.isArray(summary.options)
     ? summary.options.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
     : [];
+  // Strip redundant "Other / 自定义" options emitted by models since the card already provides an input box.
+  const concreteOptions = rawOptions.filter(
+    (opt) => !/^(其他|其它|自定义|other\b)/i.test(opt.trim()) && !/请直接(描述|输入|说明|填写)/.test(opt)
+  );
+  const options = concreteOptions.length > 0 ? concreteOptions : rawOptions;
   const submitting = status === "submitting";
 
   const submitCustom = () => {

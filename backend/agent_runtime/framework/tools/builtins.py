@@ -417,7 +417,7 @@ def register_immutable_builtin_tools(
     registry.register_builtin(
         ToolSpec(
             name="ask_user",
-            description="意图不明或缺少关键参数时暂停并向用户发起结构化澄清提问（可附 options）。",
+            description="意图不明或缺少关键参数时暂停并向用户发起结构化澄清提问；options 仅列具体方案，勿含“其他/自定义”项（界面自带输入框）。",
             risk_level=RiskLevel.HIGH_RISK,
             handler=handle_ask_user,
             parameters_schema={
