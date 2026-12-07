@@ -272,6 +272,9 @@ async def trace_phase(store, ctx, start_ms, *, obs=None, is_resume=False):
     phase = SpanRecord(trace, uid("sp") if is_resume else root_id,
                        root_id if is_resume else None, "agent-runtime",
                        "approval_resume" if is_resume else "chat", phase_start, 0)
+    prev_parent = ctx.parent_span_id
+    if is_resume:
+        ctx.parent_span_id = phase.span_id
     try:
         async with open_span_async(
             obs, trace_id=trace, operation_name=phase.operation_name,
@@ -279,6 +282,8 @@ async def trace_phase(store, ctx, start_ms, *, obs=None, is_resume=False):
         ) as observed:
             if observed is not None:
                 phase = observed
+                if is_resume:
+                    ctx.parent_span_id = phase.span_id
             try:
                 yield phase
             except asyncio.CancelledError:
@@ -292,6 +297,7 @@ async def trace_phase(store, ctx, start_ms, *, obs=None, is_resume=False):
                     phase.duration_ms = max(1, int(time.time() * 1000) - phase_start)
                     await persist_span(store, phase)
     finally:
+        ctx.parent_span_id = prev_parent
         if is_resume and existing is not None:
             root_start = prev_root.start_ms if prev_root is not None else start_ms
             await persist_span(store, SpanRecord(

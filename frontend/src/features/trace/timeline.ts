@@ -105,7 +105,7 @@ export function compactAttrSummary(attrs: Record<string, unknown>): string[] {
   if (Array.isArray(attrs.tool_calls) && attrs.tool_calls.length > 0) {
     pills.push(`calls:${attrs.tool_calls.join(",")}`);
   }
-  if (attrs.truncated) pills.push("OSS truncated");
+  if (attrs.truncated) pills.push("truncated");
   if (typeof attrs.error_code === "string" && attrs.error_code) pills.push(`err:${attrs.error_code}`);
   return pills.slice(0, 3);
 }

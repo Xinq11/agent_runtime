@@ -544,6 +544,28 @@ class AuditFixUnitTests(unittest.TestCase):
         self.assertEqual(payload["question"], "查询哪个大区？")
         self.assertEqual(payload["answer"], "华东区")
 
+    def test_trace_phase_resume_parents_child_spans_under_approval_resume(self):
+        from agent_runtime.framework.core.workflow import trace_phase
+
+        store = MagicMock()
+        store.list_spans.return_value = []
+        ctx = ExecutionContext(
+            trace_id="tr-res",
+            thread_id="th-res",
+            auth_scope=AuthScope("u1"),
+            request_id="req-res",
+            parent_span_id="tr-res_root",
+        )
+
+        async def _run():
+            async with trace_phase(store, ctx, 1000, obs=None, is_resume=True) as phase:
+                self.assertEqual(phase.operation_name, "approval_resume")
+                self.assertEqual(phase.parent_span_id, "tr-res_root")
+                self.assertEqual(ctx.parent_span_id, phase.span_id)
+            self.assertEqual(ctx.parent_span_id, "tr-res_root")
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
