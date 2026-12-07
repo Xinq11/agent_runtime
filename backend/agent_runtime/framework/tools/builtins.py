@@ -41,6 +41,55 @@ def _read_error(code, message):
     return ToolResult("", "read", message, ok=False, error_code=code)
 
 
+def _search_file_content(
+    path: str,
+    version: int,
+    content: str,
+    query: str,
+    *,
+    is_pdf: bool = False,
+    max_hits: int = 20,
+    context_chars: int = 120,
+) -> str:
+    """Scan full text for query terms and return hit offsets (and PDF page numbers) with snippets."""
+    terms = [t for t in query.strip().split() if t]
+    if not terms:
+        return f"[file={path} v{version} query='' matches=0 total_chars={len(content)}]"
+    pattern = re.compile("|".join(re.escape(t) for t in terms), re.IGNORECASE)
+    page_markers = [(m.start(), int(m.group(1))) for m in re.finditer(r"(?m)^\[Page (\d+)/\d+\]\n", content)] if is_pdf else []
+
+    def _page_for(pos: int) -> Optional[int]:
+        current = None
+        for start, pno in page_markers:
+            if start <= pos:
+                current = pno
+            else:
+                break
+        return current
+
+    total_matches = 0
+    hits = []
+    last_snippet_end = -1
+    for match in pattern.finditer(content):
+        total_matches += 1
+        pos = match.start()
+        if len(hits) >= max_hits or pos < last_snippet_end:
+            continue
+        start = max(0, pos - context_chars)
+        end = min(len(content), match.end() + context_chars)
+        last_snippet_end = end
+        snippet = content[start:end].replace("\n", " ").strip()
+        pno = _page_for(pos)
+        loc = f"offset={start}" + (f" page={pno}" if pno is not None else "")
+        hits.append(f"#{len(hits) + 1} [{loc}] ...{snippet}...")
+
+    header = f'[file={path} v{version} query="{query.strip()}" matches={total_matches} shown={len(hits)} total_chars={len(content)}]'
+    if not hits:
+        return f"{header}\n未在全文中匹配到关键词，可尝试更换同义词或使用 offset/limit 分页读取。"
+    footer = "提示：可按上述 offset（或 PDF 的 page）调用 read 精准读取完整段落。"
+    return "\n".join([header, *hits, footer])
+
+
 def register_immutable_builtin_tools(
     registry: ToolRegistry,
     store: Any,
@@ -100,12 +149,32 @@ def register_immutable_builtin_tools(
             return _read_error("invalid_args", "version 必须是 attached、latest 或附件的 SHA-256")
         content, meta, err = await asyncio.to_thread(store.read_workspace_file, ctx.thread_id, path, sha256=digest)
         if err or content is None:
-            return ToolResult("", "read", f"[{err or 'file_not_found'}] {path}", ok=False, error_code=err or "file_not_found")
+            code = err or "file_not_found"
+            if code == "file_not_found":
+                available = await asyncio.to_thread(store.list_workspace_files, ctx.thread_id)
+                if access_controller is not None and available:
+                    visible = await readable_workspace_paths(
+                        access_controller, ctx.auth_scope, ctx.thread_id, (f.logical_path for f in available)
+                    )
+                    available = [f for f in available if f.logical_path in visible]
+                if available:
+                    listing = ", ".join(f.logical_path for f in available[:10])
+                    return ToolResult(
+                        "",
+                        "read",
+                        f"[file_not_found] {path}。当前工作区可用文件：{listing}（请核对路径后重试）",
+                        ok=False,
+                        error_code="file_not_found",
+                    )
+                return ToolResult("", "read", f"[file_not_found] {path}。当前工作区暂无文件。", ok=False, error_code="file_not_found")
+            return ToolResult("", "read", f"[{code}] {path}", ok=False, error_code=code)
         page = args.get("page", 1)
         mode = args.get("mode", "text")
         if type(page) is not int or page < 1 or mode not in ("text", "vision"):
             return _read_error("invalid_page", "页码从 1 开始，模式为 text 或 vision")
         if meta.content_type.startswith("image/") or (mode == "vision" and meta.content_type == "application/pdf"):
+            if args.get("query"):
+                return _read_error("invalid_args", "图片或视觉模式不支持 query 文本检索，请直接读取原图")
             ref = {"path": path, "sha256": meta.sha256}
             if meta.content_type == "application/pdf":
                 total_pages = await asyncio.to_thread(store.workspace_pdf_page_count, meta)
@@ -113,6 +182,17 @@ def register_immutable_builtin_tools(
                     return _read_error("invalid_page", f"PDF 共 {total_pages} 页，请选择范围内的页码")
                 ref["page"] = page
             return ToolResult("", "read", f"[视觉读取 {path}]", metadata={"visuals": [ref]})
+        raw_query = args.get("query")
+        if raw_query is not None:
+            if not isinstance(raw_query, str) or not raw_query.strip():
+                return _read_error("invalid_args", "query 必须是非空字符串")
+            return _search_file_content(
+                path,
+                meta.version,
+                content,
+                raw_query,
+                is_pdf=(meta.content_type == "application/pdf"),
+            )
         visual_pages = []
         end = min(offset + limit, len(content))
         is_pdf = meta.content_type == "application/pdf"
@@ -170,9 +250,49 @@ def register_immutable_builtin_tools(
                 return ToolResult("", "write", f"[permission_denied] {exc.reason}", ok=False, error_code="permission_denied")
             except AccessControlError as exc:
                 return ToolResult("", "write", f"[acl_error] {exc}", ok=False, error_code="acl_error")
-        content = args["content"]
-        if not isinstance(content, str):
-            return ToolResult("", "write", "[invalid_args] content must be string", ok=False, error_code="invalid_args")
+        old_text = args.get("old_text")
+        new_text = args.get("new_text")
+        if old_text is not None or new_text is not None:
+            if "content" in args:
+                return ToolResult(
+                    "", "write", "[invalid_args] 整文件写入(content)与局部替换(old_text/new_text)不可同时传入",
+                    ok=False, error_code="invalid_args",
+                )
+            if not isinstance(old_text, str) or not old_text or not isinstance(new_text, str):
+                return ToolResult(
+                    "", "write", "[invalid_args] 局部替换要求非空字符串 old_text 与字符串 new_text",
+                    ok=False, error_code="invalid_args",
+                )
+            if access_controller is not None:
+                try:
+                    await enforce_check(access_controller, ctx.auth_scope, "artifact:read",
+                                        workspace_resource(ctx.thread_id, path))
+                except AuthorizationError as exc:
+                    return ToolResult("", "write", f"[permission_denied] {exc.reason}", ok=False, error_code="permission_denied")
+                except AccessControlError as exc:
+                    return ToolResult("", "write", f"[acl_error] {exc}", ok=False, error_code="acl_error")
+            existing, _, err = await asyncio.to_thread(store.read_workspace_file, ctx.thread_id, path)
+            if err or existing is None:
+                return ToolResult(
+                    "", "write", f"[{err or 'file_not_found'}] {path}，局部替换要求文件已存在，或改用 content 整文件写入",
+                    ok=False, error_code=err or "file_not_found",
+                )
+            matches = existing.count(old_text)
+            if matches == 0:
+                return ToolResult(
+                    "", "write", f"[edit_not_found] 未在 {path} 中找到待替换片段，请先用 read 核对原文。",
+                    ok=False, error_code="edit_not_found",
+                )
+            if matches > 1:
+                return ToolResult(
+                    "", "write", f"[edit_ambiguous] {path} 中匹配到 {matches} 处相同片段，请补充更多前后文使 old_text 唯一。",
+                    ok=False, error_code="edit_ambiguous",
+                )
+            content = existing.replace(old_text, new_text, 1)
+        else:
+            content = args.get("content")
+            if not isinstance(content, str):
+                return ToolResult("", "write", "[invalid_args] content must be string", ok=False, error_code="invalid_args")
         if len(content.encode("utf-8")) > MAX_WORKSPACE_FILE_BYTES:
             return ToolResult("", "write", "[file_too_large] max 1 MiB", ok=False, error_code="file_too_large")
 
@@ -220,7 +340,8 @@ def register_immutable_builtin_tools(
             name="read",
             description=(
                 "读取当前会话工作区文件（支持文本/CSV/JSON/Markdown 及用户上传的 PDF/Word/Excel 附件；"
-                "传 path='.' 列出全部工作区文件，支持 offset/limit 分页读取，扫描页或复杂表格用 page 和 mode=vision 查看原页）。PDF 文本读取同时附上对应原页图。判断版面或核实此前结论时，读取并检查本轮涉及的原页。"
+                "传 path='.' 列出全部工作区文件；长文档查找条款或关键词时优先传 query 一步扫描全文并返回全部命中 offset/页码及上下文片段，再按 offset/limit 精准读取；"
+                "扫描页或复杂表格用 page 和 mode=vision 查看原页）。PDF 文本读取同时附上对应原页图。"
             ),
             risk_level=RiskLevel.READ,
             handler=handle_read,
@@ -229,6 +350,7 @@ def register_immutable_builtin_tools(
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "default": "."},
+                    "query": {"type": "string", "description": "可选：在全文中按关键词检索所有命中位置（支持空格分隔多词），返回每处 offset/页码与上下文片段。"},
                     "version": {"type": "string", "description": "默认 attached 读取最近发送的同名附件，指定历史消息的 SHA-256 读取当时版本，latest 读取工作区当前文件。"},
                     "page": {"type": "integer", "minimum": 1},
                     "mode": {"type": "string", "enum": ["text", "vision"]},
@@ -244,17 +366,22 @@ def register_immutable_builtin_tools(
     registry.register_builtin(
         ToolSpec(
             name="write",
-            description="在当前会话工作区写入或更新文件（报告/CSV/Markdown/JSON，保存到本地工作区并记录版本）。",
+            description=(
+                "在当前会话工作区写入或更新文件（报告/CSV/Markdown/JSON，保存到本地工作区并记录版本）。"
+                "新建或重写整文件时传 content；仅修改长文件局部段落时优先传 old_text 与 new_text 做精确替换，避免整篇重写。"
+            ),
             risk_level=RiskLevel.WRITE,
             handler=handle_write,
             parameters_schema={
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
-                    "content": {"type": "string"},
+                    "content": {"type": "string", "description": "整文件写入内容（与 old_text/new_text 二选一）。"},
+                    "old_text": {"type": "string", "description": "局部替换：文件中唯一匹配的原文片段。"},
+                    "new_text": {"type": "string", "description": "局部替换：替换后的新文本。"},
                     "content_type": {"type": "string", "default": "text/plain; charset=utf-8"},
                 },
-                "required": ["path", "content"],
+                "required": ["path"],
                 "additionalProperties": False,
             },
         )

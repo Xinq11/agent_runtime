@@ -14,6 +14,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 if "httpx" not in sys.modules and importlib.util.find_spec("httpx") is None:
     _fake_httpx = types.ModuleType("httpx")
     _fake_httpx.TimeoutException = TimeoutError
+    _fake_httpx.HTTPStatusError = type("HTTPStatusError", (Exception,), {})
+    _fake_httpx.NetworkError = type("NetworkError", (Exception,), {})
     sys.modules["httpx"] = _fake_httpx
 
 from agent_runtime.framework.context.memory import ContextBudget, resolve_model_window
@@ -305,6 +307,123 @@ class AuditFixUnitTests(unittest.TestCase):
 
         executor = build_agent_loop(store=MagicMock(), obs=None, model=MagicMock(), gateway=MagicMock())
         self.assertIsInstance(executor, AgentTurnExecutor)
+
+    def test_builtin_read_query_scans_full_document_and_reports_pdf_pages(self):
+        from agent_runtime.framework.core.contracts import WorkspaceFileRecord
+        from agent_runtime.framework.tools.builtins import register_immutable_builtin_tools
+        from agent_runtime.framework.tools.registry import ToolRegistry
+
+        long_pdf = (
+            "[Page 1/20]\n"
+            + ("普通条款内容。" * 500)
+            + "第一处违约条款：逾期支付按日万分之五计息。\n"
+            + "[Page 18/20]\n"
+            + ("其他业务说明。" * 500)
+            + "第二处违约责任：单方解约需赔偿总额 10%。\n"
+        )
+        meta = WorkspaceFileRecord(
+            thread_id="th1",
+            logical_path="uploads/contract.pdf",
+            version=1,
+            oss_key="k1",
+            sha256="a" * 64,
+            size_bytes=len(long_pdf),
+            content_type="application/pdf",
+        )
+        store = MagicMock()
+        store.read_workspace_file.return_value = (long_pdf, meta, None)
+        registry = ToolRegistry()
+        register_immutable_builtin_tools(registry, store)
+        read_spec = registry.get("read")
+        ctx = ExecutionContext(trace_id="t1", thread_id="th1", auth_scope=AuthScope("u1"), request_id="r1")
+
+        out = asyncio.run(read_spec.handler({"path": "uploads/contract.pdf", "query": "违约"}, ctx))
+        self.assertIn("matches=2", out)
+        self.assertIn("page=1", out)
+        self.assertIn("page=18", out)
+        self.assertIn("offset=", out)
+        self.assertIn("万分之五", out)
+        self.assertIn("单方解约", out)
+
+        miss = asyncio.run(read_spec.handler({"path": "uploads/contract.pdf", "query": "不存在的词"}, ctx))
+        self.assertIn("matches=0", miss)
+
+    def test_micro_compaction_clears_old_large_tool_outputs_but_keeps_recent(self):
+        from agent_runtime.framework.context.memory import assemble_before_model
+
+        budget = ContextBudget(max_window_tokens=4096, reserve_output_tokens=512)
+        old_big = "旧合同正文。" * 400
+        recent_big = "最新查询结果。" * 200
+        msgs = [
+            Message("user", "第1轮：看合同"),
+            Message("assistant", "", tool_calls=[ToolCall("c1", "read", {"path": "a.txt"})]),
+            Message("tool", old_big, tool_call_id="c1", name="read"),
+            Message("assistant", "合同已看"),
+            Message("user", "第2轮：查另一份"),
+            Message("assistant", "", tool_calls=[ToolCall("c2", "read", {"path": "b.txt"})]),
+            Message("tool", recent_big, tool_call_id="c2", name="read"),
+            Message("assistant", "已查完"),
+            Message("user", "第3轮：继续追问"),
+        ]
+        assembled, stats = assemble_before_model(
+            system_prompt="sys", summary_text="", recent_messages=msgs, budget=budget
+        )
+        self.assertEqual(stats["micro_compacted_tools"], 1)
+        tool_msgs = [m for m in assembled if m.role == "tool"]
+        self.assertEqual(len(tool_msgs), 2)
+        self.assertIn("已省略早期工具输出: read", tool_msgs[0].content)
+        self.assertEqual(tool_msgs[1].content, recent_big)
+
+    def test_builtin_read_file_not_found_lists_available_files(self):
+        from agent_runtime.framework.core.contracts import WorkspaceFileRecord
+        from agent_runtime.framework.tools.builtins import register_immutable_builtin_tools
+        from agent_runtime.framework.tools.registry import ToolRegistry
+
+        store = MagicMock()
+        store.read_workspace_file.return_value = (None, None, "file_not_found")
+        store.list_workspace_files.return_value = [
+            WorkspaceFileRecord("th1", "uploads/q3.pdf", 1, "k1", "a" * 64, 100),
+            WorkspaceFileRecord("th1", "reports/summary.md", 1, "k2", "b" * 64, 50),
+        ]
+        registry = ToolRegistry()
+        register_immutable_builtin_tools(registry, store)
+        ctx = ExecutionContext(trace_id="t1", thread_id="th1", auth_scope=AuthScope("u1"), request_id="r1")
+
+        res = asyncio.run(registry.get("read").handler({"path": "q3.pdf"}, ctx))
+        self.assertFalse(res.ok)
+        self.assertEqual(res.error_code, "file_not_found")
+        self.assertIn("uploads/q3.pdf", res.content)
+        self.assertIn("reports/summary.md", res.content)
+
+    def test_builtin_write_partial_edit_unique_missing_and_ambiguous(self):
+        from agent_runtime.framework.core.contracts import WorkspaceFileRecord
+        from agent_runtime.framework.tools.builtins import register_immutable_builtin_tools
+        from agent_runtime.framework.tools.registry import ToolRegistry
+
+        doc = "# 报告\n第一段：总金额 100 元。\n第二段：重复文本 重复文本。\n"
+        store = MagicMock()
+        store.read_workspace_file.return_value = (doc, MagicMock(), None)
+        store.write_workspace_file.return_value = WorkspaceFileRecord(
+            "th1", "reports/r.md", 2, "k2", "c" * 64, 60
+        )
+        registry = ToolRegistry()
+        register_immutable_builtin_tools(registry, store)
+        write_fn = registry.get("write").handler
+        ctx = ExecutionContext(trace_id="t1", thread_id="th1", auth_scope=AuthScope("u1"), request_id="r1")
+
+        ok_res = asyncio.run(write_fn({"path": "reports/r.md", "old_text": "100 元", "new_text": "120 元"}, ctx))
+        self.assertTrue(ok_res.ok)
+        written_content = store.write_workspace_file.call_args.args[2]
+        self.assertIn("120 元", written_content)
+        self.assertNotIn("100 元", written_content)
+
+        miss = asyncio.run(write_fn({"path": "reports/r.md", "old_text": "不存在", "new_text": "x"}, ctx))
+        self.assertFalse(miss.ok)
+        self.assertEqual(miss.error_code, "edit_not_found")
+
+        ambig = asyncio.run(write_fn({"path": "reports/r.md", "old_text": "重复文本", "new_text": "x"}, ctx))
+        self.assertFalse(ambig.ok)
+        self.assertEqual(ambig.error_code, "edit_ambiguous")
 
 
 if __name__ == "__main__":

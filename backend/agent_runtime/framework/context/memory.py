@@ -123,6 +123,40 @@ def _group_atomic_messages(messages: List[Message]) -> List[List[Message]]:
     return groups
 
 
+def _micro_compact_tool_groups(
+    groups: List[List[Message]],
+    latest_user: Optional[Message],
+    *,
+    keep_recent_turns: int = 2,
+    min_chars: int = 800,
+) -> Tuple[List[List[Message]], int]:
+    """Fold oversized tool payloads from older turns (> keep_recent_turns ago) before full LLM compaction."""
+    user_indices = [i for i, g in enumerate(groups) if g[0].role == "user"]
+    if len(user_indices) <= keep_recent_turns:
+        return groups, 0
+    protected_from = user_indices[-keep_recent_turns]
+    cleared = 0
+    out: List[List[Message]] = []
+    for idx, grp in enumerate(groups):
+        if idx >= protected_from:
+            out.append(grp)
+            continue
+        new_grp: List[Message] = []
+        for msg in grp:
+            if msg.role == "tool" and len(msg.content or "") >= min_chars:
+                tool_name = msg.name or "tool"
+                placeholder = (
+                    f"[已省略早期工具输出: {tool_name}, 原长 {len(msg.content)} 字符；"
+                    "如需核实细节请重新调用工具]"
+                )
+                new_grp.append(replace(msg, content=placeholder))
+                cleared += 1
+            else:
+                new_grp.append(msg)
+        out.append(new_grp)
+    return out, cleared
+
+
 def _fit_newest_group(group: List[Message], budget_tokens: int) -> List[Message]:
     """Keep the newest atomic group valid even when oversized by truncating its `tool` payloads."""
     tool_count = sum(m.role == "tool" for m in group)
@@ -179,6 +213,10 @@ def assemble_before_model(
     if remaining < 0:
         raise ContextWindowExceeded("本轮输入超过模型窗口，请分段发送或改用附件。")
     groups = _group_atomic_messages(recent_messages)
+    raw_history_tokens = sum(_msg_tokens(m) for grp in groups for m in grp)
+    micro_compacted = 0
+    if used_tokens + raw_history_tokens > budget.max_input_tokens // 2:
+        groups, micro_compacted = _micro_compact_tool_groups(groups, latest_user)
     kept_groups_rev: List[List[Message]] = []
 
     for grp in reversed(groups):
@@ -215,6 +253,7 @@ def assemble_before_model(
         "input_tokens_est": budget.max_input_tokens - remaining,
         "dropped_messages": dropped_count,
         "fallback_folded": dropped_count > 0,
+        "micro_compacted_tools": micro_compacted,
         "kept_messages": len(recent_messages) - dropped_count,
         "extra_context_blocks": len(clean_extras),
         "extra_context_truncated": extra_truncated,
