@@ -96,7 +96,7 @@ def calculate_total(price: float, quantity: int) -> float:
 app = AgentRuntimeApp(store=store, tools=[calculate_total])
 ```
 
-业务能力较多时封装为 `AgentPlugin`（内置 `read` / `write` / `read_tool_output` 为保留名，注册表在构造完成后冻结；见 [protocols.py](backend/agent_runtime/framework/core/protocols.py) · [app.py](backend/agent_runtime/framework/agent/app.py)）：
+业务能力较多时封装为 `AgentPlugin`（内置 `read` / `write` / `read_tool_output` / `ask_user` 为核心内置工具，注册表在构造完成后冻结；见 [protocols.py](backend/agent_runtime/framework/core/protocols.py) · [app.py](backend/agent_runtime/framework/agent/app.py)）：
 
 ![客户扩展方式：插件提供工具、知识检索、技能、子 Agent、执行钩子和业务接口](docs/assets/ar-extensions.png)
 
@@ -146,6 +146,7 @@ AGENT_EXTENSIONS=off uvicorn agent_runtime.api.main:app --port 8000
 | `AGENT_MAX_CONCURRENT_RUNS` | `8` | 单实例并发执行 Run 上限（对话与审批恢复共用，超限返回 `503` + `Retry-After`） |
 | `AGENT_MAX_CONCURRENT_UPLOADS` | `2` | 单实例并发附件解析上限 |
 | `AGENT_MAX_SYNC_CALLS` | `16` | 单进程同步工具线程池并发上限（同步业务工具请务必设底层网络超时） |
+| `AGENT_MAX_TOKENS_PER_RUN` | `200000` | 单次 Run（含子 Agent）累计 Token 预算上限，超限自动收敛输出（设 `0` 可关闭） |
 | `AGENT_LLM_CIRCUIT_FAILURES` | `5` | 上游 LLM 连续 429/5xx/超时失败达到阈值后触发熔断快速失败（设 `0` 可关闭） |
 | `AGENT_LLM_CIRCUIT_COOLDOWN_SEC` | `15` | 上游熔断冷却时间（秒），到期后放行探测，成功后自动恢复 |
 

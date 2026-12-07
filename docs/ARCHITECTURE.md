@@ -30,10 +30,10 @@ stateDiagram-v2
 ## 一轮对话与审批怎样执行
 
 1. **准入与并发锁**：服务校验用户与会话归属，在 `agent_runs` 登记 Run；PG 部分唯一索引限制同一会话同时只有一个 `running` 或 `paused` 运行。
-2. **上下文组装与模型调用**：[AgentTurnExecutor](../backend/agent_runtime/framework/core/workflow.py) 驱动原生异步循环 `run_model_tool_loop`，按模型窗口预算裁剪历史与摘要（保持 `assistant(tool_calls)` 与 `tool` 成对不破坏）。[模型请求](../backend/agent_runtime/framework/context/session_request.py) · [模型单步执行](../backend/agent_runtime/framework/core/model_step.py)
-3. **上游容错与熔断**：[OpenAICompatibleProvider](../backend/agent_runtime/infra/llm/provider.py) 对瞬态 429/5xx/超时执行指数退避重试，并内置连续失败熔断器（默认连续 5 次上游失败熔断 15 秒，快速失败抛出 `CapacityExceeded` 保护并发槽位）。
+2. **上下文组装、微压缩与 Token 护栏**：[AgentTurnExecutor](../backend/agent_runtime/framework/core/workflow.py) 驱动原生异步循环 `run_model_tool_loop`，按模型窗口预算裁剪历史与摘要（保持 `assistant(tool_calls)` 与 `tool` 成对不破坏）；当历史超过窗口 50% 时先对早于最近 2 轮的大工具输出做零成本内存微压缩，并按 `AGENT_MAX_TOKENS_PER_RUN`（与子 Agent 共享计数）做单 Run 累计 Token 护栏。[模型请求](../backend/agent_runtime/framework/context/session_request.py) · [模型单步执行](../backend/agent_runtime/framework/core/model_step.py)
+3. **上游容错与熔断**：[OpenAICompatibleProvider](../backend/agent_runtime/infra/llm/provider.py) 对瞬态 429/5xx/超时/空闲断连（`RemoteProtocolError`）执行指数退避重试，并内置连续失败熔断器（默认连续 5 次上游失败熔断 15 秒，快速失败抛出 `CapacityExceeded` 保护并发槽位）。
 4. **工具网关与写幂等**：[ToolGateway](../backend/agent_runtime/framework/tools/gateway.py) 校验参数、ACL、风险等级与超时；只读工具可并行，写工具按序执行。大结果落盘返回预览和 `ref_id` 供 `read_tool_output` 分页。写工具在派发前先落 `dispatched_writes` 票据，异常或断连时转为 `WriteOutcomeUnknown` / `WriteReceiptError` 保留 `op_key` 供核对。
-5. **高危审批暂停与恢复**：命中 `HIGH_RISK` 工具时保存已完成的工具结果与待审批票据并暂停释放名额；审批通过后短事务抢占执行权继续执行。[审批事务](../backend/agent_runtime/infra/pg/approvals.py)
+5. **高危审批与结构化澄清（`ask_user`）**：命中 `HIGH_RISK` 写工具或内置 `ask_user(question, options)` 时保存已完成结果与票据并暂停释放名额（澄清票据 `summary.kind="clarification"`）；用户点击选项或同意后短事务抢占恢复权，并将 `reason` 透传给工具继续执行。[审批事务](../backend/agent_runtime/infra/pg/approvals.py)
 6. **只读子 Agent**：子 Agent 复用 `run_model_tool_loop`，拥有独立内存消息列表、按自身 `model_name` 计算的 `ContextBudget`，以及父级与声明范围交集的只读工具集。[只读子 Agent](../backend/agent_runtime/framework/tools/subagent.py)
 
 ## 持久化与恢复
@@ -49,7 +49,7 @@ stateDiagram-v2
 
 ## 附件与多模态输入
 
-本地文件存储校验相对路径并通过临时文件原子替换落盘；工作区逻辑路径由 PG 映射到具体版本。文本和办公文档支持分页 `read`；图片与 PDF 视觉页在构造模型请求时按需读取原件、缩放并编码（消息体仅存轻量引用）。PDF 支持 `read(path, page=3, mode="vision")` 查看原页图。[文件存储](../backend/agent_runtime/infra/files.py) · [文档解析](../backend/agent_runtime/infra/documents.py) · [视觉输入](../backend/agent_runtime/infra/vision.py)
+本地文件存储校验相对路径并通过临时文件原子替换落盘；工作区逻辑路径由 PG 映射到具体版本。内置 `read` 支持 `query` 全文关键词定位（返回全部命中 `offset` / PDF 页码与片段）与分页点读，内置 `write` 支持整文件覆盖（`content`）与精确局部替换（`old_text`/`new_text`）；图片与 PDF 视觉页在构造模型请求时按需读取原件、缩放并编码（消息体仅存轻量引用）。PDF 支持 `read(path, page=3, mode="vision")` 查看原页图。[文件存储](../backend/agent_runtime/infra/files.py) · [文档解析](../backend/agent_runtime/infra/documents.py) · [视觉输入](../backend/agent_runtime/infra/vision.py)
 
 ## 身份、扩展与观测
 

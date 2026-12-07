@@ -52,7 +52,7 @@ interface ChatCanvasProps {
   onRemoveFile: (path: string, draftSha256: string) => Promise<void>;
   onUploadFile: (file: File, firstInBatch: boolean) => Promise<WorkspaceFileSummary>;
   onDownloadFile: (path: string, sha256?: string) => Promise<void>;
-  onApprovalDecision: (itemId: string, ticket: ApprovalTicket, approved: boolean) => void;
+  onApprovalDecision: (itemId: string, ticket: ApprovalTicket, approved: boolean, reason?: string) => void;
   onSetFeedback: (
     itemId: string,
     rating: "up" | "down",
@@ -304,8 +304,17 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
                   )}
 
                   {isStreamingCurrent && !item.content.trim() && !item.approval && (
-                    <p role="status" className="px-0.5 text-[14px]" style={{ color: "var(--ink-muted)" }}>
-                      生成中...
+                    <p
+                      role="status"
+                      className="px-0.5 text-[14px] inline-flex items-center"
+                      style={{ color: "var(--ink-muted)" }}
+                    >
+                      <span>生成中</span>
+                      <span className="typing-dots" aria-hidden="true">
+                        <span />
+                        <span />
+                        <span />
+                      </span>
                     </p>
                   )}
 

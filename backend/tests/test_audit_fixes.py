@@ -16,6 +16,7 @@ if "httpx" not in sys.modules and importlib.util.find_spec("httpx") is None:
     _fake_httpx.TimeoutException = TimeoutError
     _fake_httpx.HTTPStatusError = type("HTTPStatusError", (Exception,), {})
     _fake_httpx.NetworkError = type("NetworkError", (Exception,), {})
+    _fake_httpx.RemoteProtocolError = type("RemoteProtocolError", (Exception,), {})
     sys.modules["httpx"] = _fake_httpx
 
 from agent_runtime.framework.context.memory import ContextBudget, resolve_model_window

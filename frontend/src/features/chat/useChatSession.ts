@@ -286,7 +286,12 @@ export function useChatSession() {
     }
   };
 
-  const decideApproval = async (itemId: string, ticket: ApprovalTicket, approved: boolean) => {
+  const decideApproval = async (
+    itemId: string,
+    ticket: ApprovalTicket,
+    approved: boolean,
+    reason?: string
+  ) => {
     cancelClientStream();
     const ctrl = new AbortController();
     streamAbortRef.current = ctrl;
@@ -297,6 +302,8 @@ export function useChatSession() {
     if (ticket.run_id) setActiveRunId(ticket.run_id);
     let nextInterrupted = false;
     let resumedTraceId: string | null = null;
+    let decisionConfirmed = false;
+    const submittedReason = reason || (approved ? "人工审核通过" : "人工审核拒绝");
 
     try {
       await streamApprovalResumeSSE({
@@ -304,12 +311,31 @@ export function useChatSession() {
         runId: ticket.run_id,
         threadId: ticket.thread_id,
         approved,
+        reason,
         signal: ctrl.signal,
         onEvent: (event, data) => {
           if (ctrl.signal.aborted || activeThreadIdRef.current !== ticket.thread_id) return;
           if (typeof data.trace_id === "string" && data.trace_id && data.trace_id !== resumedTraceId) {
             resumedTraceId = data.trace_id;
             selectTrace(data.trace_id);
+          }
+          if (!decisionConfirmed && event !== "error" && event !== "approval_required") {
+            decisionConfirmed = true;
+            setItems((prev) =>
+              prev.map((it) =>
+                it.id === itemId && it.approval?.review_id === ticket.review_id
+                  ? {
+                      ...it,
+                      approval: {
+                        ...it.approval,
+                        decision: approved ? "approved" : "rejected",
+                        reason: submittedReason,
+                      },
+                      approvalStatus: undefined,
+                    }
+                  : it
+              )
+            );
           }
           if (event === "approval_required") {
             nextInterrupted = true;

@@ -289,7 +289,7 @@ class OpenAICompatibleProvider:
                 if status_code in _RETRYABLE_STATUS_CODES and self._circuit.record_failure():
                     self._log("llm_circuit_open", ctx, mode=mode, reason=f"http_{status_code}")
                 raise
-            except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
                 if not emitted_any and attempt < self.max_retries:
                     reason = "timeout" if isinstance(exc, httpx.TimeoutException) else "network"
                     self._log("llm_retry", ctx, mode=mode, reason=reason, attempt=attempt + 1)

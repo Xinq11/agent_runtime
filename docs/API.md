@@ -98,7 +98,7 @@
 | `token` | LLM 流式增量文本 | `text` | 否 |
 | `tool_status` | 工具开始/结束/暂停 | `tool`, `tool_call_id`, `phase` (`started`/`done`/`paused`), `status`, `args`, `ok`, `truncated`, `ref_id`, `oss_key`, `preview` | 否 |
 | `subagent_status` | 只读子 Agent 启动/完成 | `role`, `phase` (`started`/`done`), `goal` / `chars` | 否 |
-| `approval_required` | 命中 `HIGH_RISK` 写工具暂停 | `run_id`, `thread_id`, `trace_id`, `interrupts`（审批票据数组，含 `review_id`, `tool_name`, `summary`） | **暂停态**（流关闭，等人工恢复或 Abort） |
+| `approval_required` | 命中 `HIGH_RISK` 写工具或 `ask_user` 澄清暂停 | `run_id`, `thread_id`, `trace_id`, `interrupts`（票据数组，含 `review_id`, `tool_name`, `summary`；澄清卡片带 `summary.kind="clarification"`, `question`, `options`） | **暂停态**（流关闭，等人工回复/审批或 Abort） |
 | `done` | 正常完成 | `run_id`, `thread_id`, `trace_id`, `answer` | **终态** |
 | `cancelled` | 收到 Abort 中止并收敛 | `run_id`, `thread_id`, `trace_id` | **终态** |
 | `error` | 执行异常 | `error`, `trace_id`, `run_id` | **终态** |
@@ -125,9 +125,9 @@
   - 写工具也可显式返回 `ToolResult(error_code="write_outcome_unknown" | "write_receipt_error", metadata={"op_key": "..."})` 指定下游业务单号（若与 `ctx.op_key` 不同，历史消息会同时记录 `metadata.op_key` 与 `metadata.idempotency_key`）；
   - 用户主动中止时，已派发但尚无回执的写工具会在历史中记为 `write_outcome_unknown` 并保留 `op_key` 供核对。
 
-### 3.4 高危审批
+### 3.4 高危审批与结构化澄清（`ask_user`）
 
-`POST /api/v1/approvals/{review_id}/resume/sse` 接收决定并返回 SSE。服务端从调用方身份取得审批人 ID。可传 `thread_id` 校验票据归属。同意和拒绝时提交的 `reason` 与决定一起保存，可从会话状态的 `approvals[].reason` 读回。
+`POST /api/v1/approvals/{review_id}/resume/sse` 同时用于高危写审批与 `ask_user` 澄清回复并返回 SSE。服务端从调用方身份取得审批人 ID，可传 `thread_id` 校验票据归属；用户点选的选项或自定义回复通过 `reason` 提交并与决定一起保存（可从会话状态的 `approvals[].reason` 读回）。
 
 ```json
 {"approved": true, "thread_id": "th_xxx", "reason": "同意专项审批"}
