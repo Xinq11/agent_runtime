@@ -182,13 +182,6 @@ def model_step_options(model, specs, *, final_notice="", retry=False) -> ModelSt
     return ModelStepOptions(specs, TOOL_RETRY_NOTICE if retry else "", None)
 
 
-async def invoke_model_step(*, model, messages, options: ModelStepOptions, ctx: ExecutionContext) -> Message:
-    """Send exactly the prepared messages and tool selection."""
-    kwargs = {"tool_choice": options.tool_choice} if options.tool_choice else {}
-    msg = await model.generate(messages=messages, tool_specs=options.tool_specs, ctx=ctx, **kwargs)
-    return msg
-
-
 async def run_bounded_model_step(
     *,
     model: Any,
@@ -216,7 +209,8 @@ async def run_bounded_model_step(
                 await listener(event)
         ctx.on_event = before_review
     try:
-        msg = await invoke_model_step(model=model, messages=messages, options=options, ctx=ctx)
+        kwargs = {"tool_choice": options.tool_choice} if options.tool_choice else {}
+        msg = await model.generate(messages=messages, tool_specs=options.tool_specs, ctx=ctx, **kwargs)
     except TruncatedToolRequest:
         if ctx.check_cancelled():
             raise asyncio.CancelledError("Run cancelled by user")

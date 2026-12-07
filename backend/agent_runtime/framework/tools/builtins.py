@@ -82,8 +82,10 @@ def register_immutable_builtin_tools(
                 ensure_ascii=False,
             )
 
-        offset = int(args.get("offset", 0) or 0)
-        limit = min(int(args.get("limit", 4000) or 4000), 8000)
+        raw_offset = args.get("offset")
+        raw_limit = args.get("limit")
+        offset = 0 if raw_offset is None else int(raw_offset)
+        limit = 4000 if raw_limit is None else min(int(raw_limit), 8000)
         if offset < 0 or limit < 1:
             return ToolResult("", "read", "[invalid_args] offset/limit invalid", ok=False, error_code="invalid_args")
 

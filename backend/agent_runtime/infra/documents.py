@@ -20,8 +20,9 @@ from typing import List
 from urllib.parse import quote
 import zipfile
 
+from agent_runtime.framework.core.contracts.artifacts import MAX_FILES_PER_THREAD  # re-exported for API callers
+
 MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024  # 10 MiB
-from agent_runtime.framework.core.contracts.artifacts import MAX_FILES_PER_THREAD
 MAX_EXTRACTED_CHARS = 200_000
 
 MAX_ZIP_ENTRIES = 2000
@@ -385,7 +386,14 @@ def parse_uploaded_document(raw_filename: str, raw: bytes) -> ParsedDocument:
         )
 
     if ext in IMAGE_TYPES:
-        from PIL import Image
+        try:
+            from PIL import Image
+        except ImportError as exc:
+            raise DocumentValidationError(
+                "missing_dependency",
+                '当前环境未安装图片解析依赖，请运行 pip install "agent-runtime[docs]"',
+                status_code=501,
+            ) from exc
         try:
             with Image.open(io.BytesIO(raw)) as image:
                 if image.format != IMAGE_TYPES[ext] or image.width * image.height > 40_000_000:

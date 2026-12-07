@@ -1,4 +1,4 @@
-"""FastAPI application entrypoint mounting `/api/v1/*` and `/metrics`.
+"""FastAPI application entrypoint mounting `/api/v1/*`.
 
 Pure Harness SDK default:
   - `AGENT_EXTENSIONS` defaults to empty (`""`) — zero RAG or Skills tables/routes mounted.
@@ -101,7 +101,7 @@ def create_app(
         t0 = time.monotonic()
         response = await call_next(req)
         path = req.url.path
-        skip = ("/api/v1/health", "/metrics")
+        skip = ("/api/v1/health",)
         runtime = getattr(app.state, "runtime", None)
         obs = getattr(runtime, "obs", None) if runtime is not None else None
         if path not in skip and obs is not None:

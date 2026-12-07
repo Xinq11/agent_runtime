@@ -1,4 +1,4 @@
-"""Tool execution gateway: validation -> approval -> idempotent claim -> timeout -> OSS spill."""
+"""Tool execution gateway: validation -> approval -> write dispatch -> timeout -> file spill."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 from copy import deepcopy
 from dataclasses import replace
 import json
+import logging
 import math
 from typing import Any, List, Optional
 
@@ -288,7 +289,11 @@ class ToolGateway:
             )
             record_dispatch = getattr(self.store, "record_write_dispatch", None)
             if op_key and ctx.run_id and record_dispatch is not None:
-                if not await asyncio.to_thread(record_dispatch, ctx, call.id, op_key):
+                try:
+                    recorded = await asyncio.to_thread(record_dispatch, ctx, call.id, op_key)
+                except LookupError as exc:
+                    return _error(call, "write_dispatch_unrecorded", str(exc))
+                if not recorded:
                     raise asyncio.CancelledError("Run ended before write dispatch")
             receipt_key = op_key
             try:
@@ -311,6 +316,13 @@ class ToolGateway:
                 elif isinstance(exc, AccessControlError):
                     result = _error(call, "acl_error", str(exc))
                 elif isinstance(exc, (asyncio.TimeoutError, httpx.TimeoutException)):
+                    if self.sync_calls.pending:
+                        logging.getLogger(__name__).warning(
+                            "Tool '%s' timed out after %.1fs with %d sync worker thread(s) still running",
+                            call.name,
+                            spec.timeout_sec,
+                            len(self.sync_calls.pending),
+                        )
                     result = _error(call, "timeout", "工具执行超时。")
                 else:
                     result = _error(call, "tool_error", type(exc).__name__)

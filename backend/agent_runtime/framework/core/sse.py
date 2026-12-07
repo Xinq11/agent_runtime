@@ -42,8 +42,11 @@ class RunEventBroker:
         self._streams = {}
 
     def open(self, run_id):
+        prev = self._streams.get(run_id)
         stream = RunEventStream(run_id)
         self._streams[run_id] = stream
+        if prev is not None:
+            prev.close()
         return stream
 
     def publish(self, event: SSEEvent):
@@ -51,7 +54,12 @@ class RunEventBroker:
         if stream:
             stream.publish(event)
 
-    def close(self, run_id):
-        stream = self._streams.pop(run_id, None)
-        if stream:
+    def close(self, run_id, stream=None):
+        if stream is not None:
+            if self._streams.get(run_id) is stream:
+                self._streams.pop(run_id, None)
             stream.close()
+            return
+        active = self._streams.pop(run_id, None)
+        if active:
+            active.close()

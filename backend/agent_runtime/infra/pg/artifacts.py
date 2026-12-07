@@ -88,10 +88,8 @@ class PgArtifactsMixin:
             ref_ids = [r[0] for r in expired]
             oss_keys = [r[1] for r in expired if r[1]]
             cur.execute("DELETE FROM tool_outputs WHERE ref_id = ANY(%s)", (ref_ids,))
-        oss = getattr(self, "oss", None)
-        if oss is not None and hasattr(oss, "delete_object"):
-            for key in oss_keys:
-                oss.delete_object(key)
+        for key in oss_keys:
+            self.oss.delete_object(key)
         return len(expired)
 
     def read_tool_output_page(self, ctx, ref_id, offset=0, limit=4000) -> Tuple[Optional[str], Optional[str]]:

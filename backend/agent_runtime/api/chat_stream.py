@@ -15,6 +15,7 @@ from fastapi.responses import StreamingResponse
 from agent_runtime.api.deps import caller_scope_async, capacity_response
 from agent_runtime.api.schemas import AbortRequest, ChatRequest
 from agent_runtime.framework.context.memory import ContextWindowExceeded
+from agent_runtime.framework.core.capacity import CapacityExceeded
 from agent_runtime.framework.core.config import log_event
 from agent_runtime.framework.core.contracts import ModelNotConfiguredError, SSEEvent, WriteReconciliationRequired
 from agent_runtime.framework.core.contracts.messages import AttachmentVersionUnavailable
@@ -36,7 +37,11 @@ def stream_run_sse(
     on_unentered_cancel: Optional[Callable[[], Awaitable[None]]] = None,
     on_unentered_error: Optional[Callable[[str], Awaitable[None]]] = None,
     log_lifecycle: bool = False,
-    passthru_errors: Tuple[Type[BaseException], ...] = (ModelNotConfiguredError, ContextWindowExceeded),
+    passthru_errors: Tuple[Type[BaseException], ...] = (
+        ModelNotConfiguredError,
+        ContextWindowExceeded,
+        CapacityExceeded,
+    ),
     error_fallback: str = "执行失败，请检查模型配置和服务日志",
 ) -> StreamingResponse:
     """Shared SSE streaming envelope used by both `/chat/sse` and `/approvals/{id}/resume/sse`."""
@@ -133,7 +138,7 @@ def stream_run_sse(
                 err_payload["trace_id"] = trace_id
             run_stream.publish(SSEEvent("error", err_payload))
         finally:
-            runtime.sse_broker.close(run_id)
+            runtime.sse_broker.close(run_id, run_stream)
 
     hold_until_done(asyncio.create_task(worker()))
 

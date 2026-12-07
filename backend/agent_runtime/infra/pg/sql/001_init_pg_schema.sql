@@ -51,6 +51,8 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS actor_scope jsonb;
+ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS resume_review_id text;
 ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS model_name text NOT NULL DEFAULT '';
 ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS depth integer NOT NULL DEFAULT 0,
                        ADD COLUMN IF NOT EXISTS max_depth integer NOT NULL DEFAULT 1;
@@ -95,7 +97,8 @@ CREATE TABLE IF NOT EXISTS tool_outputs (
     oss_key text,
     thread_id text REFERENCES agent_threads ON DELETE CASCADE
 );
-ALTER TABLE tool_outputs DROP CONSTRAINT IF EXISTS tool_outputs_resource_owner_ref_id_key;
+ALTER TABLE tool_outputs ADD COLUMN IF NOT EXISTS thread_id text REFERENCES agent_threads ON DELETE CASCADE;
+ALTER TABLE tool_outputs DROP CONSTRAINT IF EXISTS tool_outputs_resource_owner_ref_id_key CASCADE;
 CREATE INDEX IF NOT EXISTS tool_outputs_expiry
     ON tool_outputs (expires_at);
 

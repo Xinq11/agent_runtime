@@ -269,10 +269,8 @@ class PgSessionsMixin:
                 (thread_id, scope.user_id),
             )
 
-        oss = getattr(self, "oss", None)
-        if oss is not None and hasattr(oss, "delete_object"):
-            for k in oss_keys:
-                oss.delete_object(k)
+        for k in oss_keys:
+            self.oss.delete_object(k)
         return True
 
     def get_thread_state_snapshot(

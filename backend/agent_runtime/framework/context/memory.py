@@ -27,6 +27,8 @@ MODEL_CONTEXT_WINDOWS = {
     "gpt-4.1": 128000,
     "gpt-4.1-mini": 128000,
     "qwen3-vl-": 256000,
+    "qwen3.7-": 128000,
+    "qwen3-": 128000,
     "qwen-vl-": 32768,
     "qwen-plus": 128000,
     "qwen-max": 32768,
@@ -48,7 +50,7 @@ def resolve_model_window(model_name: str, default: int = 32768) -> int:
     key = (model_name or "").strip().lower()
     if key in MODEL_CONTEXT_WINDOWS:
         return MODEL_CONTEXT_WINDOWS[key]
-    for prefix, window in MODEL_CONTEXT_WINDOWS.items():
+    for prefix, window in sorted(MODEL_CONTEXT_WINDOWS.items(), key=lambda kv: len(kv[0]), reverse=True):
         if key.startswith(prefix):
             return window
     return default

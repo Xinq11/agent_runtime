@@ -53,15 +53,20 @@ async def run_readonly_subagent(
     if parent_ctx.depth >= parent_ctx.max_depth:
         return "[ERROR] 已达最大子 Agent 嵌套深度 (max_depth=1)，禁止继续派发子 Agent。"
 
-    active_budget = profile.budget or budget or ContextBudget()
-    mw = getattr(tool_gateway, "middlewares", None)
-    access_controller = getattr(tool_gateway, "access_controller", None)
     effective_model = (
         profile.model_name
         or parent_ctx.model_name
         or getattr(getattr(model_client, "config", None), "model", "")
         or "default"
     )
+    active_budget = (
+        profile.budget
+        or (ContextBudget.for_model(profile.model_name) if profile.model_name else None)
+        or budget
+        or ContextBudget()
+    )
+    mw = getattr(tool_gateway, "middlewares", None)
+    access_controller = getattr(tool_gateway, "access_controller", None)
     sys_prompt = (
         f"{profile.system_prompt}\n"
         "约束：你处于只读调研模式，只输出最终结论、关键数字和出处，勿输出冗长试错过程。"

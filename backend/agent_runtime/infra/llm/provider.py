@@ -11,6 +11,7 @@ from typing import Any, Optional, Sequence
 
 import httpx
 
+from agent_runtime.framework.core.capacity import CapacityExceeded
 from agent_runtime.framework.core.config import log_event, ModelSettings
 from agent_runtime.framework.core.contracts import (
     ExecutionContext,
@@ -29,8 +30,37 @@ _RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 _MAX_RETRY_AFTER_SEC = 10.0
 
 
+class _UpstreamCircuitBreaker:
+    """Lightweight consecutive-failure breaker protecting run slots from upstream LLM outages."""
+
+    def __init__(self, failure_threshold: int = 5, cooldown_sec: float = 15.0) -> None:
+        self.failure_threshold = max(0, int(failure_threshold))
+        self.cooldown_sec = max(0.0, float(cooldown_sec))
+        self._consecutive_failures = 0
+        self._open_until = 0.0
+
+    def remaining_cooldown(self) -> float:
+        if self.failure_threshold <= 0:
+            return 0.0
+        remaining = self._open_until - time.monotonic()
+        return remaining if remaining > 0 else 0.0
+
+    def record_success(self) -> None:
+        self._consecutive_failures = 0
+        self._open_until = 0.0
+
+    def record_failure(self) -> bool:
+        if self.failure_threshold <= 0:
+            return False
+        self._consecutive_failures += 1
+        if self._consecutive_failures >= self.failure_threshold:
+            self._open_until = time.monotonic() + self.cooldown_sec
+            return True
+        return False
+
+
 class OpenAICompatibleProvider:
-    """Streaming OpenAI-compatible provider (DeepSeek / OpenAI / Qwen / self-hosted gateways)."""
+    """Streaming OpenAI-compatible provider (Qwen / OpenAI / self-hosted gateways)."""
 
     def __init__(
         self,
@@ -43,6 +73,8 @@ class OpenAICompatibleProvider:
         max_retries: Optional[int] = None,
         retry_base_delay_sec: float = 0.5,
         timeout_sec: Optional[float] = None,
+        circuit_failure_threshold: Optional[int] = None,
+        circuit_cooldown_sec: Optional[float] = None,
     ) -> None:
         self.config = settings or ModelSettings(os.getenv("LLM_API_KEY", ""))
         self.store = store
@@ -60,6 +92,17 @@ class OpenAICompatibleProvider:
             if timeout_sec is not None
             else max(1.0, float(os.getenv("AGENT_LLM_TIMEOUT_SEC", "90")))
         )
+        threshold = (
+            circuit_failure_threshold
+            if circuit_failure_threshold is not None
+            else int(os.getenv("AGENT_LLM_CIRCUIT_FAILURES", "5"))
+        )
+        cooldown = (
+            circuit_cooldown_sec
+            if circuit_cooldown_sec is not None
+            else float(os.getenv("AGENT_LLM_CIRCUIT_COOLDOWN_SEC", "15"))
+        )
+        self._circuit = _UpstreamCircuitBreaker(threshold, cooldown)
 
     @asynccontextmanager
     async def _http_client(self):
@@ -83,7 +126,8 @@ class OpenAICompatibleProvider:
         return min(_MAX_RETRY_AFTER_SEC, self.retry_base_delay_sec * (2 ** attempt))
 
     async def _wire_messages(self, messages, ctx):
-        from agent_runtime.framework.core.security import ResourceRef, enforce_check
+        from agent_runtime.framework.core.security import enforce_check
+        from agent_runtime.framework.core.security.models import workspace_resource
         from agent_runtime.infra.vision import image_data_url
 
         result = []
@@ -100,8 +144,12 @@ class OpenAICompatibleProvider:
             for ref in message.metadata.get("visuals", ()):
                 path = ref["path"]
                 if self.access_controller:
-                    await enforce_check(self.access_controller, ctx.auth_scope, "artifact:read",
-                                        ResourceRef("artifact", id=path, attrs={"thread_id": ctx.thread_id}))
+                    await enforce_check(
+                        self.access_controller,
+                        ctx.auth_scope,
+                        "artifact:read",
+                        workspace_resource(ctx.thread_id, path),
+                    )
                 digest = ref["sha256"]
                 raw, record, error = await asyncio.to_thread(self.store.read_workspace_bytes, ctx.thread_id, path,
                                                              sha256=digest if path.startswith("uploads/") else None)
@@ -140,6 +188,10 @@ class OpenAICompatibleProvider:
             raise ModelNotConfiguredError(
                 "未配置模型 API Key，请在 .env 设置 LLM_API_KEY后再对话。"
             )
+        remaining = self._circuit.remaining_cooldown()
+        if remaining > 0:
+            self._log("llm_circuit_rejected", ctx, mode=cfg.effective, cooldown_remaining_sec=round(remaining, 2))
+            raise CapacityExceeded(f"上游模型服务暂不可用（熔断保护中，约 {max(1, int(remaining))}s 后重试）")
 
         mode = cfg.effective
         effective_model = ctx.model_name or cfg.model
@@ -233,6 +285,8 @@ class OpenAICompatibleProvider:
                     if delay > 0:
                         await asyncio.sleep(delay)
                     continue
+                if status_code in _RETRYABLE_STATUS_CODES and self._circuit.record_failure():
+                    self._log("llm_circuit_open", ctx, mode=mode, reason=f"http_{status_code}")
                 raise
             except (httpx.TimeoutException, httpx.NetworkError) as exc:
                 if not emitted_any and attempt < self.max_retries:
@@ -242,7 +296,12 @@ class OpenAICompatibleProvider:
                     if delay > 0:
                         await asyncio.sleep(delay)
                     continue
+                if self._circuit.record_failure():
+                    reason = "timeout" if isinstance(exc, httpx.TimeoutException) else "network"
+                    self._log("llm_circuit_open", ctx, mode=mode, reason=reason)
                 raise
+
+            self._circuit.record_success()
 
             if finish_reason == "length" and fragments and not content:
                 raise TruncatedToolRequest("incomplete model response: tool calls exceeded output limit")
