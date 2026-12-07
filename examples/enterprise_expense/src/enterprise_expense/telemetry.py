@@ -139,6 +139,8 @@ class Telemetry(ObservabilityHub):
         return "INFO", "backend.api", str(fields.get("msg") or event)
 
     def log_event(self, event: str, trace_id: str, thread_id: str, **fields):
+        if event == "http_request" and fields.get("path") == "/metrics":
+            return None
         self.record_metrics(event, fields)
         lvl, logger_name, default_msg = self._default_log_meta(event, {"thread_id": thread_id, **fields})
         record = super().log_event(

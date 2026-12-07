@@ -36,7 +36,7 @@ class EnterpriseExpensePlugin(AgentPlugin):
             plugin_name=self.name,
             welcome_title="今天查点什么，或者一起做哪件事？",
             welcome_description=(
-                "通用 Agent Harness SDK + 生产级 PG/OSS/PLG 底座：支持 ECharts 交互图表、云原生文件读写、外接知识检索与技能 SOP、只读子 Agent 与高危审批恢复。"
+                "通用 Agent Harness SDK + 生产级 PG / 本地工作区 / PLG 观测底座：支持 ECharts 交互图表、工作区文件读写、外接知识检索与技能 SOP、只读子 Agent 与高危审批恢复。"
             ),
             quick_prompts=(
                 QuickPromptSpec(

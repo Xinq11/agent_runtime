@@ -71,6 +71,7 @@ def create_expense_tools(store: Any, *, approval_writes: Optional[List[Dict[str,
             approval_writes.append({**rows[0], "op_key": key})
         return rows[0]
 
+    # Test/demo helper used to verify the gateway's repeated-call loop breaker.
     @tool(risk_level=RiskLevel.READ)
     async def flaky_lookup(id: str) -> str:
         """演示重复查询熔断"""
