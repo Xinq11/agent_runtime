@@ -151,8 +151,8 @@ AGENT_EXTENSIONS=off uvicorn agent_runtime.api.main:app --port 8000
 | `AGENT_LLM_CIRCUIT_COOLDOWN_SEC` | `15` | 上游熔断冷却时间（秒），到期后放行探测，成功后自动恢复 |
 | `AGENT_MAX_CONCURRENT_COMPACTIONS` | `2` | 后台会话摘要任务全局并发上限 |
 | `AGENT_MAX_PENDING_COMPACTIONS` | `32` | 后台会话摘要有界待处理队列上限，超载时延后并在后续轮次触发 |
-| `AGENT_MAX_USER_STORAGE_BYTES` | `209715200` (200 MiB) | 单用户工作区文件总容量配额（字节，设 `0` 不限；超限返回 `507` / `quota_exceeded`） |
-| `AGENT_MAX_TOTAL_STORAGE_BYTES` | `2147483648` (2 GiB) | 全局工作区文件总容量配额（字节，设 `0` 不限） |
+| `AGENT_MAX_USER_STORAGE_BYTES` | `209715200` (200 MiB) | 单用户工作区文件配额（原件、提取文本及历史版本的字节数，设 `0` 不限；超限返回 `507` / `quota_exceeded`） |
+| `AGENT_MAX_TOTAL_STORAGE_BYTES` | `2147483648` (2 GiB) | 全局工作区文件配额（原件、提取文本及历史版本的字节数，设 `0` 不限） |
 | `AGENT_MIN_FREE_DISK_BYTES` | `104857600` (100 MiB) | 磁盘低水位保护阈值（字节，剩余空间低于阈值拒绝写入并返回 `507` / `disk_low_water`，设 `0` 关闭） |
 | `AGENT_FILE_TTL_DAYS` | `30` | 工作区附件、生成报告及历史版本默认保留天数（到期后对空闲会话标记过期并由后台 GC 回收；**运行中或待恢复会话的文件受保护**；设 `0` 永不过期） |
 | `AGENT_TOOL_OUTPUT_TTL_SEC` | `86400` | 临时大工具输出外溢文件保留秒数 |

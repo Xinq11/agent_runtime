@@ -33,7 +33,7 @@ _ACTIVE_RUN_EXISTS = """EXISTS (
 )"""
 
 _WORKSPACE_COLUMNS = """thread_id,logical_path,version,oss_key,sha256,size_bytes,
-    content_type,updated_by,extracted_oss_key,extracted_chars,updated_at,expires_at"""
+    content_type,updated_by,extracted_oss_key,extracted_chars,updated_at,expires_at,extracted_size_bytes"""
 
 
 def _default_output_ttl_sec() -> int:
@@ -128,8 +128,8 @@ class PgArtifactsMixin:
         if user_limit > 0:
             cur.execute(
                 """SELECT
-                       COALESCE((SELECT SUM(size_bytes) FROM workspace_files WHERE updated_by=%s), 0)
-                     + COALESCE((SELECT SUM(size_bytes) FROM workspace_upload_versions WHERE updated_by=%s), 0)""",
+                       COALESCE((SELECT SUM(size_bytes + extracted_size_bytes) FROM workspace_files WHERE updated_by=%s), 0)
+                     + COALESCE((SELECT SUM(size_bytes + extracted_size_bytes) FROM workspace_upload_versions WHERE updated_by=%s), 0)""",
                 (actor_id, actor_id),
             )
             used_by_user = max(0, int(cur.fetchone()[0] or 0) - replaced_bytes)
@@ -143,8 +143,8 @@ class PgArtifactsMixin:
         if total_limit > 0:
             cur.execute(
                 """SELECT
-                       COALESCE((SELECT SUM(size_bytes) FROM workspace_files), 0)
-                     + COALESCE((SELECT SUM(size_bytes) FROM workspace_upload_versions), 0)"""
+                       COALESCE((SELECT SUM(size_bytes + extracted_size_bytes) FROM workspace_files), 0)
+                     + COALESCE((SELECT SUM(size_bytes + extracted_size_bytes) FROM workspace_upload_versions), 0)"""
             )
             used_total = max(0, int(cur.fetchone()[0] or 0) - replaced_bytes)
             if used_total + incoming_bytes > total_limit:
@@ -228,29 +228,20 @@ class PgArtifactsMixin:
         run_id: Optional[str] = None,
         ttl_sec: Optional[int] = None,
     ) -> WorkspaceFileRecord:
-        incoming_disk_bytes = len(raw_bytes) + (len(extracted_text.encode("utf-8")) if is_binary else 0)
+        extracted_size_bytes = len(extracted_text.encode("utf-8")) if is_binary else 0
+        incoming_disk_bytes = len(raw_bytes) + extracted_size_bytes
+        for label, limit in (("单用户", _max_user_storage_bytes()), ("全局", _max_total_storage_bytes())):
+            if limit > 0 and incoming_disk_bytes > limit:
+                raise StorageQuotaExceeded(
+                    f"文件大小（{incoming_disk_bytes} B）超过{label}存储空间配额上限（{limit} B）",
+                    code="quota_exceeded",
+                    status_code=507,
+                )
         check_disk = getattr(self.oss, "check_disk_space", None)
         if check_disk is not None:
             check_disk(incoming_disk_bytes)
 
         digest = hashlib.sha256(raw_bytes).hexdigest()
-        # Fast pre-check per-thread count and storage quotas before writing blobs to disk
-        with self.transaction() as cur:
-            cur.execute(
-                "SELECT size_bytes, sha256 FROM workspace_files WHERE thread_id=%s AND logical_path=%s",
-                (thread_id, logical_path),
-            )
-            existing_pre = cur.fetchone()
-            if existing_pre is None:
-                cur.execute(
-                    "SELECT count(*) FROM workspace_files WHERE thread_id=%s",
-                    (thread_id,),
-                )
-                if int(cur.fetchone()[0]) >= max_files_per_thread:
-                    raise ValueError(f"单会话工作区文件数已达上限（{max_files_per_thread} 个）")
-            pre_replaced = int(existing_pre[0]) if (existing_pre and existing_pre[1] == digest) else 0
-            self._check_storage_quotas(cur, actor_id, len(raw_bytes), replaced_bytes=pre_replaced)
-
         effective_ttl_sec = _default_file_ttl_sec() if ttl_sec is None else max(0, int(ttl_sec))
         oss_key = f"workspaces/{thread_id}/blobs/{uid('wf')}"
         extracted_oss_key = f"{oss_key}.extracted.txt" if is_binary else oss_key
@@ -275,7 +266,7 @@ class PgArtifactsMixin:
                     if cur.fetchone() is None:
                         raise LookupError("原运行已结束或会话已删除")
                 cur.execute(
-                    "SELECT oss_key, extracted_oss_key, sha256, size_bytes FROM workspace_files WHERE thread_id=%s AND logical_path=%s FOR UPDATE",
+                    "SELECT oss_key, extracted_oss_key, sha256, size_bytes + extracted_size_bytes FROM workspace_files WHERE thread_id=%s AND logical_path=%s FOR UPDATE",
                     (thread_id, logical_path),
                 )
                 prev = cur.fetchone()
@@ -309,13 +300,13 @@ class PgArtifactsMixin:
                             (thread_id, logical_path, prev[2]),
                         )
                         superseded_keys.update(key for row in cur.fetchall() for key in row if key)
-                self._check_storage_quotas(cur, actor_id, len(raw_bytes), replaced_bytes=replaced_bytes)
+                self._check_storage_quotas(cur, actor_id, incoming_disk_bytes, replaced_bytes=replaced_bytes)
                 cur.execute(
                     """INSERT INTO workspace_files
                        (thread_id,logical_path,version,oss_key,sha256,size_bytes,
-                        content_type,updated_by,extracted_oss_key,extracted_chars,
+                        content_type,updated_by,extracted_oss_key,extracted_chars,extracted_size_bytes,
                         updated_at,expires_at)
-                       VALUES (%s,%s,1,%s,%s,%s,%s,%s,%s,%s,now(),
+                       VALUES (%s,%s,1,%s,%s,%s,%s,%s,%s,%s,%s,now(),
                                CASE WHEN %s > 0 THEN now() + make_interval(secs => %s) ELSE NULL END)
                        ON CONFLICT (thread_id,logical_path) DO UPDATE SET
                        version=workspace_files.version + 1, oss_key=EXCLUDED.oss_key,
@@ -323,6 +314,7 @@ class PgArtifactsMixin:
                        content_type=EXCLUDED.content_type, updated_by=EXCLUDED.updated_by,
                        extracted_oss_key=EXCLUDED.extracted_oss_key,
                        extracted_chars=EXCLUDED.extracted_chars,
+                       extracted_size_bytes=EXCLUDED.extracted_size_bytes,
                        updated_at=now(),
                        expires_at=EXCLUDED.expires_at
                        RETURNING version, expires_at""",
@@ -336,6 +328,7 @@ class PgArtifactsMixin:
                         actor_id,
                         extracted_oss_key,
                         extracted_chars,
+                        extracted_size_bytes,
                         effective_ttl_sec,
                         effective_ttl_sec,
                     ),

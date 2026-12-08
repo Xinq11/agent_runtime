@@ -43,6 +43,9 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     trace_id text NOT NULL,
     request_id text NOT NULL,
     actor_scope jsonb,
+    model_name text NOT NULL DEFAULT '',
+    depth integer NOT NULL DEFAULT 0,
+    max_depth integer NOT NULL DEFAULT 1,
     status text NOT NULL DEFAULT 'running'
         CHECK (status IN ('running', 'paused', 'completed', 'cancelled', 'failed')),
     resume_review_id text,
@@ -51,11 +54,6 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
 );
-ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS actor_scope jsonb;
-ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS resume_review_id text;
-ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS model_name text NOT NULL DEFAULT '';
-ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS depth integer NOT NULL DEFAULT 0,
-                       ADD COLUMN IF NOT EXISTS max_depth integer NOT NULL DEFAULT 1;
 CREATE INDEX IF NOT EXISTS agent_runs_request_lookup
     ON agent_runs (actor_id, thread_id, request_id, created_at DESC, run_id DESC);
 CREATE INDEX IF NOT EXISTS agent_runs_by_thread
@@ -77,13 +75,13 @@ CREATE TABLE IF NOT EXISTS tool_approvals (
     expires_at timestamptz NOT NULL,
     decision text NOT NULL DEFAULT 'pending' CHECK (decision IN ('pending', 'approved', 'rejected')),
     approver_id text,
+    reason text NOT NULL DEFAULT '',
     consumed_at timestamptz,
     FOREIGN KEY (actor_id, thread_id)
         REFERENCES agent_threads (actor_id, thread_id) ON DELETE CASCADE,
     CHECK ((decision = 'pending') = (approver_id IS NULL)),
     CHECK (consumed_at IS NULL OR decision = 'approved')
 );
-ALTER TABLE tool_approvals ADD COLUMN IF NOT EXISTS reason text NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS tool_approvals_op
     ON tool_approvals (op_key);
 
@@ -97,8 +95,6 @@ CREATE TABLE IF NOT EXISTS tool_outputs (
     oss_key text,
     thread_id text REFERENCES agent_threads ON DELETE CASCADE
 );
-ALTER TABLE tool_outputs ADD COLUMN IF NOT EXISTS thread_id text REFERENCES agent_threads ON DELETE CASCADE;
-ALTER TABLE tool_outputs DROP CONSTRAINT IF EXISTS tool_outputs_resource_owner_ref_id_key CASCADE;
 CREATE INDEX IF NOT EXISTS tool_outputs_expiry
     ON tool_outputs (expires_at);
 
@@ -113,11 +109,11 @@ CREATE TABLE IF NOT EXISTS workspace_files (
     updated_by text NOT NULL,
     extracted_oss_key text,
     extracted_chars integer NOT NULL DEFAULT 0,
+    extracted_size_bytes bigint NOT NULL DEFAULT 0 CHECK (extracted_size_bytes >= 0),
     updated_at timestamptz NOT NULL DEFAULT now(),
     expires_at timestamptz,
     PRIMARY KEY (thread_id, logical_path)
 );
-ALTER TABLE workspace_files ADD COLUMN IF NOT EXISTS expires_at timestamptz;
 CREATE INDEX IF NOT EXISTS workspace_files_expiry
     ON workspace_files (expires_at)
     WHERE expires_at IS NOT NULL;
@@ -125,12 +121,11 @@ CREATE INDEX IF NOT EXISTS workspace_files_owner
     ON workspace_files (updated_by);
 
 CREATE TABLE IF NOT EXISTS workspace_upload_versions (
-    LIKE workspace_files,
+    LIKE workspace_files INCLUDING DEFAULTS INCLUDING CONSTRAINTS,
     PRIMARY KEY (thread_id, logical_path, sha256),
     FOREIGN KEY (thread_id, logical_path)
         REFERENCES workspace_files(thread_id, logical_path) ON DELETE CASCADE
 );
-ALTER TABLE workspace_upload_versions ADD COLUMN IF NOT EXISTS expires_at timestamptz;
 CREATE INDEX IF NOT EXISTS workspace_upload_versions_expiry
     ON workspace_upload_versions (expires_at)
     WHERE expires_at IS NOT NULL;
