@@ -17,6 +17,10 @@ class ToolOutputBlob:
     oss_key: Optional[str] = None
 
 
+class WorkspaceVersionConflict(Exception):
+    """The editor's base revision no longer matches the current file."""
+
+
 class StorageQuotaExceeded(Exception):
     """Raised when per-user quota, global quota, or disk low-water protection rejects a write."""
 

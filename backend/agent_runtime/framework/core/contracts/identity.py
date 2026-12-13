@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 import json
 import time
-from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 PROTOCOL_VERSION = "1.0"
 
@@ -123,8 +123,10 @@ class ExecutionContext:
     run_token_budget: Optional[int] = None
     approval_reason: str = ""
     attachment_hashes: Dict[str, str] = field(default_factory=dict)
+    # Last successful read or write per path in this run. Attachment pins stay immutable.
+    edit_hashes: Dict[str, str] = field(default_factory=dict, repr=False, compare=False)
     # Derived sub-agents and resumed phases get a fresh context with their own permissions.
-    prepared_input: Optional[Tuple[str, str, Tuple[str, ...]]] = field(default=None, init=False, repr=False, compare=False)
+    extra_contexts: Optional[List[str]] = field(default=None, init=False, repr=False, compare=False)
     _run_tokens_used: list[int] = field(default_factory=lambda: [0], repr=False, compare=False)
 
     def check_cancelled(self) -> bool:

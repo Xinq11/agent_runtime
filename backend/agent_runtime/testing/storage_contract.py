@@ -26,6 +26,7 @@ from agent_runtime.framework.core.contracts import (
     RunRecord,
     SpanRecord,
 )
+from agent_runtime.framework.core.contracts.artifacts import WorkspaceVersionConflict
 from agent_runtime.framework.core.runs import RunStateError
 from agent_runtime.framework.core.storage import (
     ObjectStoreProtocol,
@@ -170,7 +171,11 @@ class StorageContractTestMixin:
         scope = AuthScope("contract_msg_user")
         store.create_thread(scope, "ct_th_msg", "Msg Thread")
 
-        store.record_turn_start("ct_th_msg", "ct_tr_1", "hello")
+        self.assertFalse(store.has_user_message("ct_th_msg", "ct_tr_1"))
+        store.record_turn_start("ct_th_msg", "ct_tr_1", "hello", model_text="")
+        self.assertTrue(store.has_user_message("ct_th_msg", "ct_tr_1"))
+        self.assertEqual(store.list_messages("ct_th_msg")[0].content, "hello")
+        self.assertEqual(store.list_context_messages("ct_th_msg")[0].content, "")
         reply = Message("assistant", "world")
         store.save_turn_messages("ct_th_msg", "ct_tr_1", [reply], step_key="model:1")
         # Duplicate step_key must be idempotent
@@ -258,7 +263,11 @@ class StorageContractTestMixin:
         store.record_turn_start("ct_th_art", "ct_tr_art", "art")
 
         rec1 = store.write_workspace_file("ct_th_art", "report.md", "v1 body", actor_id=scope.user_id)
-        rec2 = store.write_workspace_file("ct_th_art", "report.md", "v2 body", actor_id=scope.user_id)
+        rec2 = store.write_workspace_file("ct_th_art", "report.md", "v2 body", actor_id=scope.user_id,
+                                          expected_sha256=rec1.sha256)
+        with self.assertRaises(WorkspaceVersionConflict):
+            store.write_workspace_file("ct_th_art", "report.md", "stale", actor_id=scope.user_id,
+                                       expected_sha256=rec1.sha256)
         self.assertEqual(rec2.version, 2)
 
         text, meta, err = store.read_workspace_file("ct_th_art", "report.md")

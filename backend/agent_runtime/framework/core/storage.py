@@ -61,6 +61,8 @@ class SessionStorageProtocol(Protocol):
       - `own_thread` MUST raise `LookupError` when the thread does not exist or belongs to another `actor_id`.
       - `create_thread` MUST be idempotent for the same `(actor_id, tid)` and raise `LookupError`
         on cross-owner collision.
+      - Preserve user_text for display and return model_text (even if empty) in list_context_messages
+        for both inference and summarization. has_user_message must survive trace reclamation.
       - `save_turn_messages` with `step_key` MUST be idempotent (duplicate `(thread_id, trace_id, step_key)`
         MUST NOT duplicate persisted messages).
       - `save_summary_if_current` MUST perform atomic CAS on `expected_cursor`, returning `False`
@@ -87,7 +89,11 @@ class SessionStorageProtocol(Protocol):
         trace_id: str,
         user_text: str,
         attachment_hashes: Optional[Dict[str, str]] = None,
+        *,
+        model_text: Optional[str] = None,
     ) -> None: ...
+
+    def has_user_message(self, thread_id: str, trace_id: str) -> bool: ...
 
     def save_turn_messages(
         self,
@@ -239,6 +245,8 @@ class ArtifactStorageProtocol(Protocol):
       - `write_workspace_binary` / `write_workspace_file` MUST enforce per-thread count, per-user quota,
         global quota (serialized across threads so concurrent writes cannot bypass limits), and low-disk
         protection (`StorageQuotaExceeded`), and MUST NOT double-count overwritten bytes.
+      - An expected_sha256 must match the current revision under the write lock. Raise
+        WorkspaceVersionConflict on mismatch or disappearance before changing any version.
       - `read_workspace_file` / `read_workspace_bytes` MUST protect in-flight reads (including historical
         `sha256` versions) against concurrent GC deletion via shared locks, and MUST return
         `err="file_expired"` for expired files on idle threads while allowing reads on active (`running`/`paused`) threads.
@@ -272,6 +280,7 @@ class ArtifactStorageProtocol(Protocol):
         content_type: str = "text/plain; charset=utf-8",
         run_id: Optional[str] = None,
         ttl_sec: Optional[int] = None,
+        expected_sha256: Optional[str] = None,
     ) -> WorkspaceFileRecord: ...
 
     def write_workspace_binary(
@@ -288,6 +297,7 @@ class ArtifactStorageProtocol(Protocol):
         expected_thread_created_at: Optional[datetime] = None,
         run_id: Optional[str] = None,
         ttl_sec: Optional[int] = None,
+        expected_sha256: Optional[str] = None,
     ) -> WorkspaceFileRecord: ...
 
     def read_workspace_file(

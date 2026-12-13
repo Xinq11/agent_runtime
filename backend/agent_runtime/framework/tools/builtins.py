@@ -9,6 +9,7 @@ import re
 from typing import Any, Optional
 
 from agent_runtime.framework.core.contracts import ExecutionContext, RiskLevel, StorageQuotaExceeded, ToolResult
+from agent_runtime.framework.core.contracts.artifacts import WorkspaceVersionConflict
 from agent_runtime.framework.core.security import (
     AccessControlError,
     AuthorizationError,
@@ -16,7 +17,8 @@ from agent_runtime.framework.core.security import (
     enforce_check,
 )
 from agent_runtime.framework.core.security.models import readable_workspace_paths, workspace_resource
-from agent_runtime.framework.tools.gateway import ToolRegistry, ToolSpec
+from agent_runtime.framework.core.storage import ArtifactStorageProtocol
+from agent_runtime.framework.tools.registry import ToolRegistry, ToolSpec
 
 MAX_WORKSPACE_FILE_BYTES = 1024 * 1024  # 1 MiB
 _SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9_\u4e00-\u9fff./()（） -]+$")
@@ -68,7 +70,7 @@ def _search_file_content(
         return current
 
     total_matches = 0
-    hits = []
+    hits: list[str] = []
     last_snippet_end = -1
     for match in pattern.finditer(content):
         total_matches += 1
@@ -92,11 +94,11 @@ def _search_file_content(
 
 def register_immutable_builtin_tools(
     registry: ToolRegistry,
-    store: Any,
+    store: ArtifactStorageProtocol,
     *,
     access_controller: Optional[Any] = None,
 ) -> None:
-    """Register the 3 locked built-in tools (`read`, `write`, `read_tool_output`)."""
+    """Register workspace, output paging and clarification tools."""
 
     async def handle_read(args: dict, ctx: ExecutionContext) -> Any:
         raw_path = args.get("path", ".")
@@ -148,7 +150,7 @@ def register_immutable_builtin_tools(
         else:
             return _read_error("invalid_args", "version 必须是 attached、latest 或附件的 SHA-256")
         content, meta, err = await asyncio.to_thread(store.read_workspace_file, ctx.thread_id, path, sha256=digest)
-        if err or content is None:
+        if err or content is None or meta is None:
             code = err or "file_not_found"
             if code == "file_not_found":
                 available = await asyncio.to_thread(store.list_workspace_files, ctx.thread_id)
@@ -170,6 +172,11 @@ def register_immutable_builtin_tools(
             if code == "file_expired":
                 return ToolResult("", "read", f"[file_expired] {path} 已超过保留期限并失效。", ok=False, error_code="file_expired")
             return ToolResult("", "read", f"[{code}] {path}", ok=False, error_code=code)
+
+        def read_result(text, **metadata):
+            metadata["read_file"] = {"path": path, "sha256": meta.sha256}
+            return ToolResult("", "read", text, metadata=metadata)
+
         page = args.get("page", 1)
         mode = args.get("mode", "text")
         if type(page) is not int or page < 1 or mode not in ("text", "vision"):
@@ -177,24 +184,24 @@ def register_immutable_builtin_tools(
         if meta.content_type.startswith("image/") or (mode == "vision" and meta.content_type == "application/pdf"):
             if args.get("query"):
                 return _read_error("invalid_args", "图片或视觉模式不支持 query 文本检索，请直接读取原图")
-            ref = {"path": path, "sha256": meta.sha256}
+            ref: dict[str, str | int] = {"path": path, "sha256": meta.sha256}
             if meta.content_type == "application/pdf":
                 total_pages = await asyncio.to_thread(store.workspace_pdf_page_count, meta)
                 if page > total_pages:
                     return _read_error("invalid_page", f"PDF 共 {total_pages} 页，请选择范围内的页码")
                 ref["page"] = page
-            return ToolResult("", "read", f"[视觉读取 {path}]", metadata={"visuals": [ref]})
+            return read_result(f"[视觉读取 {path}]", visuals=[ref])
         raw_query = args.get("query")
         if raw_query is not None:
             if not isinstance(raw_query, str) or not raw_query.strip():
                 return _read_error("invalid_args", "query 必须是非空字符串")
-            return _search_file_content(
+            return read_result(_search_file_content(
                 path,
                 meta.version,
                 content,
                 raw_query,
                 is_pdf=(meta.content_type == "application/pdf"),
-            )
+            ))
         visual_pages = []
         end = min(offset + limit, len(content))
         is_pdf = meta.content_type == "application/pdf"
@@ -224,7 +231,7 @@ def register_immutable_builtin_tools(
                 visual_pages = [1]
         total = len(content)
         if offset >= total:
-            return f"[file={path} v{meta.version} chars={total}..{total}/{total} has_more=false EOF]"
+            return read_result(f"[file={path} v{meta.version} chars={total}..{total}/{total} has_more=false EOF]")
         sliced = content[offset:end]
         if end < total:
             header = f"[file={path} v{meta.version} chars={offset}..{end}/{total} has_more=true next_offset={end}]"
@@ -232,11 +239,15 @@ def register_immutable_builtin_tools(
             header = f"[file={path} v{meta.version} chars={offset}..{end}/{total} has_more=false]"
         if visual_pages:
             refs = [{"path": path, "page": n, "sha256": meta.sha256} for n in visual_pages]
-            return ToolResult("", "read", f"{header}\n原页 {visual_pages} 随附，按原页核对排版与段落归属。\n{sliced}",
-                              metadata={"visuals": refs})
-        return f"{header}\n{sliced}"
+            return read_result(f"{header}\n原页 {visual_pages} 随附，按原页核对排版与段落归属。\n{sliced}",
+                               visuals=refs)
+        return read_result(f"{header}\n{sliced}")
 
-    async def handle_write(args: dict, ctx: ExecutionContext) -> Any:
+    def version_conflict(path: str) -> ToolResult:
+        return ToolResult("", "write", f"[version_conflict] {path} 已变化，请用 read(version='latest') 核对后再编辑。",
+                          ok=False, error_code="version_conflict")
+
+    async def handle_write(args: dict, ctx: ExecutionContext) -> ToolResult:
         try:
             path = normalize_logical_path(str(args["path"]))
         except ValueError as exc:
@@ -252,6 +263,7 @@ def register_immutable_builtin_tools(
                 return ToolResult("", "write", f"[permission_denied] {exc.reason}", ok=False, error_code="permission_denied")
             except AccessControlError as exc:
                 return ToolResult("", "write", f"[acl_error] {exc}", ok=False, error_code="acl_error")
+        expected = ctx.edit_hashes.get(path, ctx.attachment_hashes.get(path))
         old_text = args.get("old_text")
         new_text = args.get("new_text")
         if old_text is not None or new_text is not None:
@@ -274,7 +286,9 @@ def register_immutable_builtin_tools(
                 except AccessControlError as exc:
                     return ToolResult("", "write", f"[acl_error] {exc}", ok=False, error_code="acl_error")
             existing, meta, err = await asyncio.to_thread(store.read_workspace_file, ctx.thread_id, path)
-            if err or existing is None:
+            if expected is not None and (meta is None or meta.sha256 != expected):
+                return version_conflict(path)
+            if err or existing is None or meta is None:
                 return ToolResult(
                     "", "write", f"[{err or 'file_not_found'}] {path}，局部替换要求文件已存在，或改用 content 整文件写入",
                     ok=False, error_code=err or "file_not_found",
@@ -285,6 +299,7 @@ def register_immutable_builtin_tools(
                     "", "write", f"[invalid_args] {path} 为二进制附件（{ctype}），不支持局部替换，请另存为新文本文件。",
                     ok=False, error_code="invalid_args",
                 )
+            expected = meta.sha256
             matches = existing.count(old_text)
             if matches == 0:
                 return ToolResult(
@@ -298,9 +313,9 @@ def register_immutable_builtin_tools(
                 )
             content = existing.replace(old_text, new_text, 1)
         else:
-            content = args.get("content")
-            if not isinstance(content, str):
+            if not isinstance(args.get("content"), str):
                 return ToolResult("", "write", "[invalid_args] content must be string", ok=False, error_code="invalid_args")
+            content = args["content"]
         if len(content.encode("utf-8")) > MAX_WORKSPACE_FILE_BYTES:
             return ToolResult("", "write", "[file_too_large] max 1 MiB", ok=False, error_code="file_too_large")
 
@@ -314,7 +329,10 @@ def register_immutable_builtin_tools(
                 actor_id=ctx.auth_scope.user_id,
                 run_id=ctx.run_id or None,
                 content_type=content_type,
+                expected_sha256=expected,
             )
+        except WorkspaceVersionConflict:
+            return version_conflict(path)
         except StorageQuotaExceeded as exc:
             return ToolResult("", "write", f"[{exc.code}] {exc}", ok=False, error_code=exc.code)
         receipt = {

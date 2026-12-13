@@ -10,10 +10,13 @@ from typing import Any, List, Optional
 from psycopg.rows import dict_row
 
 from agent_runtime.framework.core.contracts import SpanRecord
+from agent_runtime.framework.core.storage import ObjectStoreProtocol
 
 
 class PgBase:
     """Base PostgreSQL adapter with managed ConnectionPool, dict queries, spans, and bootstrap."""
+
+    oss: ObjectStoreProtocol
 
     def __init__(self, dsn: str):
         self.dsn = dsn
@@ -87,7 +90,7 @@ class PgBase:
             return [SpanRecord(*row) for row in cursor.fetchall()]
 
     def bootstrap(self) -> None:
-        schema = files("agent_runtime.infra.pg").joinpath("sql", "001_init_pg_schema.sql")
+        schema = files("agent_runtime.infra.pg").joinpath("sql").joinpath("001_init_pg_schema.sql")
         with self.transaction() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(hashtext('agent_runtime.schema'))")
             cur.execute(schema.read_text(encoding="utf-8"), prepare=False)

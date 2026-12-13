@@ -59,7 +59,7 @@ class ToolSpec:
 class ToolRegistry:
     """Registry with reserved immutable built-in names and post-bootstrap freeze."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._specs: dict[str, ToolSpec] = {}
         self._builtins: set[str] = set()
         self._frozen = False

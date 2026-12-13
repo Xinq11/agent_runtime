@@ -15,12 +15,11 @@ follow ONE mechanism:
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, Iterable, List, Optional, Tuple, TYPE_CHECKING
+from typing import Dict, Iterable, Optional
 
 from agent_runtime.framework.core.config import env_int
-
-if TYPE_CHECKING:
-    from agent_runtime.framework.core.storage import ObjectStoreProtocol
+from agent_runtime.infra.pg.base import PgBase
+from agent_runtime.infra.pg.runs import cancel_expired_approval
 
 
 def _default_trace_ttl_days() -> int:
@@ -31,13 +30,8 @@ def _default_run_ttl_days() -> int:
     return env_int("AGENT_RUN_TTL_DAYS", 0, min_value=0)
 
 
-class PgGcMixin:
-    """Unified durable blob deletion queue and bounded lifecycle reapers."""
-
-    if TYPE_CHECKING:
-        oss: ObjectStoreProtocol
-        transaction: Any
-        rows: Any
+class PgBlobQueue(PgBase):
+    """Durable deletion queue shared by file, session and expiry operations."""
 
     def _enqueue_pending_blobs(self, cur, keys: Iterable[Optional[str]]) -> None:
         clean = sorted({k for k in keys if k})
@@ -63,20 +57,22 @@ class PgGcMixin:
             (err_msg, key),
         )
 
-    def _flush_pending_blobs(self, keys: Iterable[Optional[str]]) -> int:
-        clean = sorted({k for k in keys if k})
-        if not clean:
-            return 0
-        deleted: List[str] = []
-        failed: List[Tuple[str, str]] = []
-        logger = logging.getLogger(__name__)
-        for key in clean:
+    def _delete_blobs(self, keys: Iterable[Optional[str]]) -> tuple[list[str], list[tuple[str, str]]]:
+        deleted: list[str] = []
+        failed: list[tuple[str, str]] = []
+        for key in sorted({k for k in keys if k}):
             try:
                 self.oss.delete_object(key)
                 deleted.append(key)
             except OSError as exc:
                 failed.append((key, str(exc)[:300]))
-                logger.warning("Failed to delete blob %s; kept in pending_blob_deletions for retry", key, exc_info=True)
+                logging.getLogger(__name__).warning("Failed to delete blob %s", key, exc_info=True)
+        return deleted, failed
+
+    def _flush_pending_blobs(self, keys: Iterable[Optional[str]]) -> int:
+        deleted, failed = self._delete_blobs(keys)
+        if not deleted and not failed:
+            return 0
         with self.transaction() as cur:
             if deleted:
                 cur.execute("DELETE FROM pending_blob_deletions WHERE oss_key = ANY(%s)", (deleted,))
@@ -86,19 +82,10 @@ class PgGcMixin:
 
     def _rollback_uncommitted_blobs(self, keys: Iterable[Optional[str]]) -> None:
         """Clean up blobs written before a failed DB commit; persist any unlink failures for retry."""
-        clean = sorted({k for k in keys if k})
-        if not clean:
-            return
-        failed: List[Tuple[str, str]] = []
-        logger = logging.getLogger(__name__)
-        for key in clean:
-            try:
-                self.oss.delete_object(key)
-            except OSError as exc:
-                failed.append((key, str(exc)[:300]))
-                logger.warning("Failed to rollback uncommitted blob %s; persisting for GC retry", key, exc_info=True)
+        _, failed = self._delete_blobs(keys)
         if not failed:
             return
+        logger = logging.getLogger(__name__)
         try:
             with self.transaction() as cur:
                 self._enqueue_pending_blobs(cur, [k for k, _ in failed])
@@ -141,6 +128,22 @@ class PgGcMixin:
         if not rows:
             return 0
         return self._flush_pending_blobs([r["oss_key"] for r in rows])
+
+
+class PgGcMixin(PgBlobQueue):
+    """Bounded lifecycle reapers for the runtime storage."""
+
+    def reap_expired_approvals(self, *, limit: int) -> int:
+        # Serialize with decisions on the run row and recheck expiry under the lock.
+        with self.transaction() as cur:
+            cur.execute(
+                """SELECT r.run_id, a.review_id FROM agent_runs r
+                   JOIN tool_approvals a ON a.run_id=r.run_id AND a.review_id=r.resume_review_id
+                   WHERE r.status='paused' AND a.decision='pending' AND a.expires_at<=now()
+                   ORDER BY a.expires_at LIMIT %s FOR UPDATE OF r SKIP LOCKED""",
+                (max(1, int(limit)),),
+            )
+            return sum(cancel_expired_approval(cur, *row) for row in cur.fetchall())
 
     def reap_expired_outputs(self, *, limit: int = 200) -> int:
         """Delete expired `tool_outputs` rows and enqueue their blobs into `pending_blob_deletions`."""
@@ -220,9 +223,8 @@ class PgGcMixin:
                          WHERE wf.thread_id = v.thread_id
                            AND wf.logical_path = v.logical_path
                            AND (
-                               wf.sha256 = v.sha256
-                               OR wf.oss_key = v.oss_key
-                               OR (v.extracted_oss_key IS NOT NULL AND wf.extracted_oss_key = v.extracted_oss_key)
+                               wf.oss_key IN (v.oss_key, v.extracted_oss_key)
+                               OR wf.extracted_oss_key IN (v.oss_key, v.extracted_oss_key)
                            )
                      )
                    ORDER BY v.expires_at ASC
@@ -298,6 +300,7 @@ class PgGcMixin:
     ) -> Dict[str, int]:
         """Run one bounded reclamation pass across outputs, workspace files, historical versions, pending blobs, and history."""
         return {
+            "approvals": self.reap_expired_approvals(limit=batch_size),
             "tool_outputs": self.reap_expired_outputs(limit=batch_size),
             "workspace_files": self.reap_expired_workspace_files(limit=batch_size),
             "upload_versions": self.reap_expired_upload_versions(limit=batch_size),

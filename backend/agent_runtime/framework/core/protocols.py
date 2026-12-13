@@ -153,13 +153,13 @@ class AgentMiddleware:
         return None
 
     async def transform_user_input(self, text: str, ctx: ExecutionContext) -> str:
-        """Optionally transform/redact the latest user text before model inference."""
+        """Transform the input once for inference and summaries. Display history retains the original."""
         return text
 
     async def on_before_model(
         self, messages: Tuple[Message, ...], ctx: ExecutionContext
     ) -> None:
-        """Read-only observation hook invoked with an immutable snapshot before model call."""
+        """Observe an isolated copy. Changes do not affect other hooks or the model."""
         return None
 
     async def after_model(
@@ -197,7 +197,7 @@ class AgentPlugin:
         self,
         *,
         registry: Any,
-        store: Any,
+        store: StorageProtocol,
         model: Any,
         gateway: Any,
         obs: Any,
@@ -227,7 +227,7 @@ class AgentPlugin:
         """Optionally return FastAPI `APIRouter` instances mounted when running the HTTP server."""
         return ()
 
-    def bootstrap_store(self, store: Any) -> None:
+    def bootstrap_store(self, store: StorageProtocol) -> None:
         return None
 
     def default_identity(self) -> Optional[AuthScope]:

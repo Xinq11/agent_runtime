@@ -41,6 +41,13 @@ runtime = AgentRuntimeApp(store=store)
 | `ArtifactStorageProtocol` | 工具输出外溢分页、工作区多版本文件 | `write_workspace_binary` 必须跨会话串行校验用户/全局配额（防并发穿透）且覆盖写入不重复计费；`read_workspace_bytes` 读取历史 `sha256` 版本时必须持有共享锁防止被并发 GC 抢删；空闲过期文件返回 `file_expired`，运行中/暂停中会话受保护 |
 | `ReclamationStorageProtocol` | 定时分批回收与失败重试 | `reclaim_expired_data(batch_size=...)` 分批回收过期工具输出、工作区文件、历史版本、待删队列与历史记录；永不回收活跃（`running`/`paused`）会话文件；失败物理删除入队退避重试、防饿死 |
 
+自定义存储还需满足以下约定。
+
+- `record_turn_start(..., model_text=...)` 分开保存原文与模型输入。`list_messages` 返回原文，`list_context_messages` 使用模型输入，包括空字符串。`has_user_message(thread_id, trace_id)` 直接查询消息，清理 Trace 后结果不变。
+- `list_turn_messages` 按时间顺序返回本轮消息，保留模型步数、Token 用量和工具回执元数据，供审批恢复使用。
+- `write_workspace_file` 和 `write_workspace_binary` 收到 `expected_sha256` 时，在写事务内锁定当前文件并对比摘要。文件消失或内容不符时抛出 `WorkspaceVersionConflict`，保留现有内容。
+- `reclaim_expired_data` 先取消已过期且尚未答复的暂停运行。已提交决定、等待接管的运行继续保留。
+
 > **纯 SDK 模式定时维护说明**：运行 HTTP 服务（`api/main.py`）时，`lifespan` 会按 `AGENT_GC_INTERVAL_SEC` 自动后台调度 `store.reclaim_expired_data()`；若作为纯 Python SDK 嵌入自有服务，请由宿主进程通过定时任务或 Cron 周期调用 `store.reclaim_expired_data(batch_size=100)`。
 
 ---
@@ -52,8 +59,9 @@ runtime = AgentRuntimeApp(store=store)
 安装开发依赖后运行：
 
 ```sh
-pip install -e "./backend[server,dev]"
-mypy backend/agent_runtime/framework/core/storage.py backend/agent_runtime/infra/pg/postgres.py
+cd backend
+python -m pip install -e ".[server,docs,dev]"
+python -m mypy agent_runtime
 ```
 
 在客户代码中声明如下类型断言，即可在 CI 阶段捕获签名漂移：

@@ -1,14 +1,14 @@
 """Composable async middleware pipeline for `agent_runtime`.
 
 Enforces context-window safety: middlewares can contribute budgeted extra context,
-transform user text, observe immutable assembled snapshots, and wrap tools without
+transform user text, observe isolated snapshots, and wrap tools without
 being able to corrupt system prompts or atomic tool-call message pairs.
 """
 
 from __future__ import annotations
 
-from dataclasses import replace
-from typing import Awaitable, Callable, List, Sequence, Tuple
+from copy import deepcopy
+from typing import Awaitable, Callable, List, Sequence
 
 from agent_runtime.framework.core.contracts import ExecutionContext, Message, ToolCall, ToolResult
 from agent_runtime.framework.core.protocols import AgentMiddleware
@@ -49,34 +49,12 @@ class MiddlewareChain:
                 blocks.append(chunk.strip())
         return blocks
 
-    async def prepare_turn_messages(
-        self, messages: Sequence[Message], ctx: ExecutionContext
-    ) -> Tuple[List[Message], List[str]]:
-        """Transform latest user message in a shallow copy and collect budgeted `extra_context` blocks."""
-        recent = list(messages)
-        last_user_idx = next((i for i in reversed(range(len(recent))) if recent[i].role == "user"), None)
-        if last_user_idx is None:
-            return recent, []
-
-        original = recent[last_user_idx].content or ""
-        prepared = ctx.prepared_input
-        if prepared is None or prepared[0] != original:
-            transformed = await self.run_transform_user_input(original, ctx)
-            text = transformed.strip()
-            extras = await self.run_extra_context(text, ctx) if text else []
-            prepared = (original, transformed, tuple(extras))
-            ctx.prepared_input = prepared
-        _, transformed, extras = prepared
-        if transformed != original:
-            recent[last_user_idx] = replace(recent[last_user_idx], content=transformed)
-        return recent, list(extras)
-
     async def run_on_before_model(
         self, messages: Sequence[Message], ctx: ExecutionContext
     ) -> None:
-        snapshot = tuple(messages)
         for mw in self._items:
-            await mw.on_before_model(snapshot, ctx)
+            if getattr(mw.on_before_model, "__func__", None) is not AgentMiddleware.on_before_model:
+                await mw.on_before_model(deepcopy(tuple(messages)), ctx)
 
     async def run_after_model(
         self, response: Message, ctx: ExecutionContext

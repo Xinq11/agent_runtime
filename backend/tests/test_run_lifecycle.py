@@ -798,9 +798,9 @@ class TestRunLifecycle(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await asyncio.to_thread(locked.wait, 3))
             with patch.object(self.store, "create_run", side_effect=observe):
                 start = time.monotonic()
-                blocked = asyncio.create_task(app.prepare_turn_run("A", scope=self.scope, thread_id="blocked"))
+                blocked = asyncio.create_task(app.prepare_turn_run(scope=self.scope, thread_id="blocked"))
                 self.assertTrue(await asyncio.to_thread(entered.wait, 3))
-                _, independent = await app.prepare_turn_run("B", scope=self.scope, thread_id="independent")
+                _, independent = await app.prepare_turn_run(scope=self.scope, thread_id="independent")
                 aborted = await app.abort_run(scope=self.scope, run_id=independent.run_id)
                 self.assertEqual(aborted.status, "cancelled")
                 self.assertFalse(blocked.done())

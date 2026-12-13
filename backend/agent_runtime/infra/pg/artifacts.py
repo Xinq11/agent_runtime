@@ -9,14 +9,14 @@ from contextlib import contextmanager
 from datetime import datetime
 import hashlib
 import time
-from typing import Any, List, Optional, Tuple, TYPE_CHECKING
+from typing import List, Optional, Tuple
+
+from psycopg.rows import dict_row
 
 from agent_runtime.framework.core.config import env_int, uid
 from agent_runtime.framework.core.contracts import ToolOutputBlob, WorkspaceFileRecord
-from agent_runtime.framework.core.contracts.artifacts import MAX_FILES_PER_THREAD, StorageQuotaExceeded
-
-if TYPE_CHECKING:
-    from agent_runtime.framework.core.storage import ObjectStoreProtocol
+from agent_runtime.framework.core.contracts.artifacts import MAX_FILES_PER_THREAD, StorageQuotaExceeded, WorkspaceVersionConflict
+from agent_runtime.infra.pg.gc import PgBlobQueue
 
 _REFERENCED_UPLOAD = """EXISTS (
     SELECT 1 FROM session_messages m WHERE m.thread_id=v.thread_id AND (
@@ -27,13 +27,19 @@ _REFERENCED_UPLOAD = """EXISTS (
     )
 )"""
 
-_ACTIVE_RUN_EXISTS = """EXISTS (
-    SELECT 1 FROM agent_runs r
-    WHERE r.thread_id = %s AND r.status IN ('running', 'paused')
-)"""
+_FILE_FIELDS = """thread_id,logical_path,version,oss_key,sha256,size_bytes,
+    content_type,updated_by,extracted_oss_key,extracted_chars,expires_at"""
+_WORKSPACE_COLUMNS = _FILE_FIELDS + ",updated_at,extracted_size_bytes"
+_READ_FIELDS = _FILE_FIELDS + """,
+    (expires_at IS NOT NULL AND expires_at <= now() AND NOT EXISTS (
+        SELECT 1 FROM agent_runs r WHERE r.thread_id=f.thread_id AND r.status IN ('running', 'paused')
+    )) AS expired"""
 
-_WORKSPACE_COLUMNS = """thread_id,logical_path,version,oss_key,sha256,size_bytes,
-    content_type,updated_by,extracted_oss_key,extracted_chars,updated_at,expires_at,extracted_size_bytes"""
+
+def _file_record(row) -> WorkspaceFileRecord:
+    if row["expires_at"] is not None:
+        row["expires_at"] = row["expires_at"].isoformat()
+    return WorkspaceFileRecord(**row)
 
 
 def _default_output_ttl_sec() -> int:
@@ -52,29 +58,13 @@ def _max_total_storage_bytes() -> int:
     return env_int("AGENT_MAX_TOTAL_STORAGE_BYTES", 2 * 1024 * 1024 * 1024, min_value=0)
 
 
-def _iso_or_none(value) -> Optional[str]:
-    if value is None:
-        return None
-    return value.isoformat() if hasattr(value, "isoformat") else str(value)
-
-
-class PgArtifactsMixin:
+class PgArtifactsMixin(PgBlobQueue):
     """Tool output spills and versioned workspace files with quota & TTL enforcement."""
-
-    if TYPE_CHECKING:
-        oss: ObjectStoreProtocol
-        transaction: Any
-        rows: Any
-        _enqueue_pending_blobs: Any
-        _flush_pending_blobs: Any
-        _rollback_uncommitted_blobs: Any
 
     def save_tool_output(self, ctx, tool_name, full_text, preview, ttl_sec: Optional[int] = None) -> ToolOutputBlob:
         effective_ttl = _default_output_ttl_sec() if ttl_sec is None else max(1, int(ttl_sec))
         raw_len = len(full_text.encode("utf-8"))
-        check_disk = getattr(self.oss, "check_disk_space", None)
-        if check_disk is not None:
-            check_disk(raw_len)
+        self.oss.check_disk_space(raw_len)
         ref = uid("out")
         obj = f"outputs/{ref}.txt"
         self.oss.put_text(obj, full_text)
@@ -199,6 +189,7 @@ class PgArtifactsMixin:
         content_type: str = "text/plain; charset=utf-8",
         run_id: Optional[str] = None,
         ttl_sec: Optional[int] = None,
+        expected_sha256: Optional[str] = None,
     ) -> WorkspaceFileRecord:
         raw = content.encode("utf-8")
         return self.write_workspace_binary(
@@ -211,6 +202,7 @@ class PgArtifactsMixin:
             actor_id=actor_id,
             content_type=content_type,
             ttl_sec=ttl_sec,
+            expected_sha256=expected_sha256,
         )
 
     def write_workspace_binary(
@@ -227,6 +219,7 @@ class PgArtifactsMixin:
         expected_thread_created_at: Optional[datetime] = None,
         run_id: Optional[str] = None,
         ttl_sec: Optional[int] = None,
+        expected_sha256: Optional[str] = None,
     ) -> WorkspaceFileRecord:
         extracted_size_bytes = len(extracted_text.encode("utf-8")) if is_binary else 0
         incoming_disk_bytes = len(raw_bytes) + extracted_size_bytes
@@ -237,9 +230,7 @@ class PgArtifactsMixin:
                     code="quota_exceeded",
                     status_code=507,
                 )
-        check_disk = getattr(self.oss, "check_disk_space", None)
-        if check_disk is not None:
-            check_disk(incoming_disk_bytes)
+        self.oss.check_disk_space(incoming_disk_bytes)
 
         digest = hashlib.sha256(raw_bytes).hexdigest()
         effective_ttl_sec = _default_file_ttl_sec() if ttl_sec is None else max(0, int(ttl_sec))
@@ -270,6 +261,8 @@ class PgArtifactsMixin:
                     (thread_id, logical_path),
                 )
                 prev = cur.fetchone()
+                if expected_sha256 is not None and (prev is None or prev[2] != expected_sha256):
+                    raise WorkspaceVersionConflict(logical_path)
                 replaced_bytes = 0
                 if prev is None:
                     cur.execute(
@@ -301,6 +294,7 @@ class PgArtifactsMixin:
                         )
                         superseded_keys.update(key for row in cur.fetchall() for key in row if key)
                 self._check_storage_quotas(cur, actor_id, incoming_disk_bytes, replaced_bytes=replaced_bytes)
+                cur.row_factory = dict_row
                 cur.execute(
                     """INSERT INTO workspace_files
                        (thread_id,logical_path,version,oss_key,sha256,size_bytes,
@@ -317,7 +311,7 @@ class PgArtifactsMixin:
                        extracted_size_bytes=EXCLUDED.extracted_size_bytes,
                        updated_at=now(),
                        expires_at=EXCLUDED.expires_at
-                       RETURNING version, expires_at""",
+                       RETURNING """ + _FILE_FIELDS + ", false AS expired",
                     (
                         thread_id,
                         logical_path,
@@ -333,9 +327,7 @@ class PgArtifactsMixin:
                         effective_ttl_sec,
                     ),
                 )
-                row_ret = cur.fetchone()
-                version = int(row_ret[0])
-                expires_at = _iso_or_none(row_ret[1])
+                record = _file_record(cur.fetchone())
                 superseded_keys.difference_update({oss_key, extracted_oss_key})
                 if superseded_keys:
                     self._enqueue_pending_blobs(cur, superseded_keys)
@@ -346,68 +338,29 @@ class PgArtifactsMixin:
         if superseded_keys:
             self._flush_pending_blobs(superseded_keys)
 
-        return WorkspaceFileRecord(
-            thread_id=thread_id,
-            logical_path=logical_path,
-            version=version,
-            oss_key=oss_key,
-            sha256=digest,
-            size_bytes=len(raw_bytes),
-            content_type=content_type,
-            updated_by=actor_id,
-            extracted_oss_key=extracted_oss_key,
-            extracted_chars=extracted_chars,
-            expires_at=expires_at,
-            expired=False,
-        )
+        return record
 
     @contextmanager
     def _workspace_record(self, thread_id: str, logical_path: str, sha256: Optional[str]):
-        columns = """thread_id,logical_path,version,oss_key,sha256,size_bytes,
-                     content_type,updated_by,extracted_oss_key,extracted_chars,
-                     expires_at,(expires_at IS NOT NULL AND expires_at <= now()) AS raw_expired"""
         with self.transaction() as cur:
-            # Overwrite, deletion, and GC all lock these rows before retiring any blob keys.
+            cur.row_factory = dict_row
             cur.execute(
-                f"""SELECT {columns} FROM workspace_files
-                    WHERE thread_id=%s AND logical_path=%s FOR SHARE""",
+                f"""SELECT {_READ_FIELDS} FROM workspace_files f
+                    WHERE thread_id=%s AND logical_path=%s FOR SHARE OF f""",
                 (thread_id, logical_path),
             )
             row = cur.fetchone()
-            if row and sha256 and row[4] != sha256:
+            if row and sha256 and row["sha256"] != sha256:
                 cur.execute(
-                    f"""SELECT {columns} FROM workspace_upload_versions
-                        WHERE thread_id=%s AND logical_path=%s AND sha256=%s
-                        FOR SHARE""",
+                    f"""SELECT {_READ_FIELDS} FROM workspace_upload_versions f
+                        WHERE thread_id=%s AND logical_path=%s AND sha256=%s FOR SHARE OF f""",
                     (thread_id, logical_path, sha256),
                 )
                 row = cur.fetchone()
             if not row:
                 yield None, "file_not_found"
                 return
-            raw_expired = bool(row[11])
-            is_expired = False
-            if raw_expired:
-                cur.execute(f"SELECT 1 WHERE {_ACTIVE_RUN_EXISTS}", (thread_id,))
-                is_expired = cur.fetchone() is None
-            record = WorkspaceFileRecord(
-                thread_id=row[0],
-                logical_path=row[1],
-                version=row[2],
-                oss_key=row[3],
-                sha256=row[4],
-                size_bytes=row[5],
-                content_type=row[6],
-                updated_by=row[7],
-                extracted_oss_key=row[8],
-                extracted_chars=row[9],
-                expires_at=_iso_or_none(row[10]),
-                expired=is_expired,
-            )
-            if is_expired:
-                yield record, "file_expired"
-                return
-            yield record, None
+            yield _file_record(row), "file_expired" if row["expired"] else None
 
     def read_workspace_file(
         self, thread_id: str, logical_path: str, *, sha256: Optional[str] = None
@@ -436,36 +389,10 @@ class PgArtifactsMixin:
 
     def list_workspace_files(self, thread_id: str) -> List[WorkspaceFileRecord]:
         rows = self.rows(
-            """SELECT wf.thread_id,wf.logical_path,wf.version,wf.oss_key,wf.sha256,wf.size_bytes,
-                      wf.content_type,wf.updated_by,wf.extracted_oss_key,wf.extracted_chars,
-                      wf.expires_at,
-                      (wf.expires_at IS NOT NULL AND wf.expires_at <= now()
-                       AND NOT EXISTS (
-                           SELECT 1 FROM agent_runs r
-                           WHERE r.thread_id = wf.thread_id AND r.status IN ('running', 'paused')
-                       )) AS expired
-               FROM workspace_files wf
-               WHERE wf.thread_id=%s
-               ORDER BY wf.logical_path""",
+            f"SELECT {_READ_FIELDS} FROM workspace_files f WHERE thread_id=%s ORDER BY logical_path",
             (thread_id,),
         )
-        return [
-            WorkspaceFileRecord(
-                thread_id=r["thread_id"],
-                logical_path=r["logical_path"],
-                version=r["version"],
-                oss_key=r["oss_key"],
-                sha256=r["sha256"],
-                size_bytes=r["size_bytes"],
-                content_type=r["content_type"],
-                updated_by=r["updated_by"],
-                extracted_oss_key=r["extracted_oss_key"],
-                extracted_chars=r["extracted_chars"],
-                expires_at=_iso_or_none(r["expires_at"]),
-                expired=bool(r["expired"]),
-            )
-            for r in rows
-        ]
+        return [_file_record(row) for row in rows]
 
     def delete_workspace_file(
         self, thread_id: str, logical_path: str, *, draft_sha256: Optional[str] = None

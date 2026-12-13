@@ -8,7 +8,6 @@ import os
 from typing import Any, List, Optional, Sequence
 
 from agent_runtime.framework.agent.approvals import ApprovalHandoffMixin
-from agent_runtime.framework.agent.runner import RunLifecycleMixin
 from agent_runtime.framework.context.compaction import SessionCompactor
 from agent_runtime.framework.context.memory import ContextBudget
 from agent_runtime.framework.core.capacity import WorkCapacity
@@ -44,7 +43,7 @@ def load_extension(spec: str) -> AgentPlugin:
     return import_symbol(spec)
 
 
-class AgentRuntimeApp(RunLifecycleMixin, ApprovalHandoffMixin):
+class AgentRuntimeApp(ApprovalHandoffMixin):
     """Unified runtime container backing both Python SDK and FastAPI HTTP/SSE server."""
 
     def __init__(
@@ -89,7 +88,7 @@ class AgentRuntimeApp(RunLifecycleMixin, ApprovalHandoffMixin):
         self.store = store
         self.obs = obs
         self.model = model
-        self.access_controller: AccessController = (
+        self.access_controller = (
             access_controller if access_controller is not None else NoopAccessController()
         )
         self.run_capacity = WorkCapacity("AGENT_MAX_CONCURRENT_RUNS", 8, "运行名额")
@@ -247,9 +246,6 @@ class AgentRuntimeApp(RunLifecycleMixin, ApprovalHandoffMixin):
 
     def metadata(self) -> AppMetadata:
         return self._metadata
-
-    def default_identity(self) -> AuthScope:
-        return self._default_identity
 
     async def shutdown(self) -> None:
         self._stopping = True

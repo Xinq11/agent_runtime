@@ -29,6 +29,7 @@ from agent_runtime.framework.core.contracts import (
     WriteReconciliationRequired,
     WorkspaceFileRecord,
 )
+from agent_runtime.framework.core.contracts.artifacts import WorkspaceVersionConflict
 from agent_runtime.framework.core.middleware import MiddlewareChain
 from agent_runtime.framework.core.protocols import (
     AgentMiddleware,
@@ -117,6 +118,7 @@ __all__ = [
     "WriteReceiptError",
     "WriteReconciliationRequired",
     "WorkspaceFileRecord",
+    "WorkspaceVersionConflict",
     "load_access_controller",
     "load_extension",
     "load_identity_resolver",

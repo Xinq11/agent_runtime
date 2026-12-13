@@ -12,10 +12,9 @@ from typing import Any, List, Optional
 
 import httpx
 
-from agent_runtime.framework.core.contracts import ApprovalTicket
-
 from agent_runtime.framework.core.config import SyncToolCalls, log_event, open_span_async
 from agent_runtime.framework.core.contracts import (
+    ApprovalTicket,
     ExecutionContext,
     RiskLevel,
     ToolCall,
@@ -71,7 +70,7 @@ def _schema_error(value: Any, schema: dict, path: str) -> Optional[str]:
     alternatives = schema.get("anyOf")
     if alternatives and all(_schema_error(value, option, path) for option in alternatives):
         return f"arg '{path}' does not match any allowed type"
-    expected = schema.get("type")
+    expected = schema.get("type", "")
     types = expected if isinstance(expected, list) else [expected]
     if expected and not any(_matches_json_type(value, typ) for typ in types):
         return f"arg '{path}' expected {expected}, got {type(value).__name__}"
@@ -269,7 +268,7 @@ class ToolGateway:
         if spec.risk_level != RiskLevel.READ:
             op_key = compute_op_key(ctx, call)
             if spec.risk_level == RiskLevel.HIGH_RISK:
-                summary = {
+                summary: dict[str, Any] = {
                     "kind": "clarification" if call.name == "ask_user" else "approval",
                     "tool_name": call.name,
                     "args": args,
@@ -412,14 +411,15 @@ class ToolGateway:
         loop_counts=None,
         max_parallel=4,
         *,
-        completed_sink: Optional[List[ToolResult]] = None,
+        completed: Optional[dict[str, bool]] = None,
         on_result=None,
     ) -> List[ToolResult]:
         if max_parallel < 1:
             raise ValueError("max_parallel must be positive")
         counts = loop_counts if loop_counts is not None else {}
-        results = completed_sink if completed_sink is not None else []
-        pending = []
+        results: List[ToolResult] = []
+        completed = completed or {}
+        pending: list[ToolCall] = []
 
         async def record(result):
             results.append(result)
@@ -442,18 +442,41 @@ class ToolGateway:
                 if isinstance(outcome, BaseException):
                     raise outcome
 
+        # Only clarification can move ahead of a write. All other calls retain model order.
+        calls = list(calls)
+        clarifying = any(c.name == "ask_user" for c in calls)
+        defer_remaining = False
+        blocked = False
+        deferred: list[ToolCall] = []
         for call in calls:
             spec = self.registry.get(call.name)
-            if spec and spec.risk_level != RiskLevel.READ:
+            risk = spec.risk_level if spec else RiskLevel.READ
+            if clarifying and risk != RiskLevel.READ:
+                defer_remaining = True
+            if call.id in completed:
+                if risk == RiskLevel.HIGH_RISK and not completed[call.id]:
+                    blocked = True
+                continue
+            if defer_remaining and call.name != "ask_user":
+                deferred.append(call)
+                continue
+            if risk != RiskLevel.READ:
                 await drain_reads()
+                if blocked and risk == RiskLevel.WRITE:
+                    await record(_error(call, "previous_write_failed", "前序写入未成功，请重新判断后续操作。"))
+                    continue
                 result = await self.execute_one(call, ctx, counts)
                 await record(result)
                 result.raise_for_write_failure()
+                if risk == RiskLevel.HIGH_RISK and not result.ok:
+                    blocked = True
             else:
                 pending.append(call)
                 if len(pending) == max_parallel:
                     await drain_reads()
         await drain_reads()
+        for call in deferred:
+            await record(_error(call, "deferred_until_clarification", "请结合用户的澄清回答重新决策后再发起调用。"))
         return results
 
 

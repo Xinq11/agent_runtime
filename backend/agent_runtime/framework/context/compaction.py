@@ -203,8 +203,9 @@ class SessionCompactor:
         self._draining = True
         self._pending.clear()
         try:
-            while self.tasks:
-                await asyncio.gather(*tuple(self.tasks.values()), return_exceptions=True)
+            if self.tasks:
+                # wait yields to the removal callbacks even if all tasks have already finished.
+                await asyncio.wait(tuple(self.tasks.values()))
         finally:
             self._draining = False
 

@@ -2,20 +2,21 @@
 
 from __future__ import annotations
 
-import os
 import json
 from typing import Optional
 from uuid import uuid4
 
+from agent_runtime.framework.core.config import env_int
 from agent_runtime.framework.core.contracts import (
     ApprovalDecision,
     ApprovalTicket,
     RunRecord,
 )
 from agent_runtime.framework.core.runs import ApprovalExpiredError, RunStateError
+from agent_runtime.infra.pg.runs import PgRunsMixin, cancel_expired_approval
 
 
-class PgApprovalsMixin:
+class PgApprovalsMixin(PgRunsMixin):
     """Transactional approval ticket consumption and run transitions."""
 
     _TICKET = """review_id,thread_id,actor_id,op_key,tool_name,args_hash,summary,
@@ -29,7 +30,7 @@ class PgApprovalsMixin:
         self, ctx, op_key, tool_name, args_hash, summary, ttl_sec=None
     ) -> ApprovalTicket:
         if ttl_sec is None:
-            ttl_sec = int(os.getenv("AGENT_APPROVAL_TTL_SEC", "3600"))
+            ttl_sec = env_int("AGENT_APPROVAL_TTL_SEC", 3600)
         actor = ctx.auth_scope.user_id
         fields = (ctx.thread_id, actor, op_key, tool_name, args_hash)
         with self.transaction() as cur:
@@ -68,11 +69,13 @@ class PgApprovalsMixin:
     def begin_approval_resume(self, run_id, decision: ApprovalDecision):
         """Persist an immutable decision while the run is still available for handoff."""
         with self.transaction() as cur:
-            cur.execute("SELECT status,resume_review_id,actor_scope FROM agent_runs WHERE run_id=%s FOR UPDATE",
+            cur.execute("SELECT status,resume_review_id,actor_scope,error_detail FROM agent_runs WHERE run_id=%s FOR UPDATE",
                         (run_id,))
             run = cur.fetchone()
             if not run:
                 raise RunStateError("运行不存在")
+            if run[3] == "approval_expired" and run[1] == decision.review_id:
+                raise ApprovalExpiredError("审批已过期，本次任务已取消")
             if run[0] != "paused":
                 raise RunStateError("审批单未处于暂停状态")
             if run[1] is not None and run[1] != decision.review_id:
@@ -94,7 +97,7 @@ class PgApprovalsMixin:
                 cur.execute("UPDATE agent_runs SET resume_review_id=%s WHERE run_id=%s",
                             (decision.review_id, run_id))
                 return
-            if not self._cancel_expired_approval(cur, run_id, decision.review_id):
+            if not cancel_expired_approval(cur, run_id, decision.review_id):
                 raise RunStateError("该审批已处理或与运行不匹配")
         # Commit cancellation and the tool history before reporting the expired ticket.
         raise ApprovalExpiredError("审批已过期，本次任务已取消")

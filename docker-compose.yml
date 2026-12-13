@@ -8,7 +8,7 @@ x-logging: &default-logging
 
 services:
   postgres:
-    image: pgvector/pgvector:0.8.0-pg16
+    image: postgres:16
     logging: *default-logging
     environment:
       POSTGRES_USER: agent
@@ -49,6 +49,7 @@ services:
       AGENT_MAX_TOTAL_STORAGE_BYTES: ${AGENT_MAX_TOTAL_STORAGE_BYTES:-2147483648}
       AGENT_MIN_FREE_DISK_BYTES: ${AGENT_MIN_FREE_DISK_BYTES:-104857600}
       AGENT_FILE_TTL_DAYS: ${AGENT_FILE_TTL_DAYS:-30}
+      AGENT_APPROVAL_TTL_SEC: ${AGENT_APPROVAL_TTL_SEC:-3600}
       AGENT_TOOL_OUTPUT_TTL_SEC: ${AGENT_TOOL_OUTPUT_TTL_SEC:-86400}
       AGENT_TRACE_TTL_DAYS: ${AGENT_TRACE_TTL_DAYS:-30}
       AGENT_RUN_TTL_DAYS: ${AGENT_RUN_TTL_DAYS:-0}

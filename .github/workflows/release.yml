@@ -10,7 +10,11 @@ permissions:
   packages: write
 
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
   sdk-release:
+    needs: checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -33,6 +37,7 @@ jobs:
             backend/dist/*.tar.gz
 
   docker-images:
+    needs: checks
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false

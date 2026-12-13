@@ -8,20 +8,18 @@ from dataclasses import asdict
 import time
 from typing import Any, Optional
 
-
 from agent_runtime.framework.context.compaction import SessionCompactor
 from agent_runtime.framework.context.memory import ContextBudget
 from agent_runtime.framework.context.session_request import prepare_session_request
 from agent_runtime.framework.core.config import log_event, open_span_async, persist_span, read_spans, uid
 from agent_runtime.framework.core.contracts import (
     ExecutionContext,
-    RiskLevel,
     SpanRecord,
-    ToolResult,
     WriteReceiptError,
     estimate_tokens,
 )
 from agent_runtime.framework.core.middleware import MiddlewareChain
+from agent_runtime.framework.core.storage import StorageProtocol
 from agent_runtime.framework.core.model_step import run_bounded_model_step, run_model_tool_loop, tool_result_to_message
 from agent_runtime.framework.tools.gateway import ApprovalRequired
 
@@ -37,13 +35,20 @@ _FINAL_STEP_CONVERGENCE_NOTICE = (
 )
 
 
+def _remember_file(ctx, receipt):
+    if receipt.role == "tool" and receipt.name in ("read", "write") and receipt.metadata.get("ok"):
+        ref = receipt.metadata.get("read_file") or receipt.metadata.get("written_file")
+        if ref:
+            ctx.edit_hashes[ref["path"]] = ref["sha256"]
+
+
 class AgentTurnExecutor:
     """Storage-agnostic turn executor driving model generation, tool dispatch, and compaction."""
 
     def __init__(
         self,
         *,
-        store: Any,
+        store: StorageProtocol,
         obs: Any,
         model: Any,
         gateway: Any,
@@ -66,15 +71,20 @@ class AgentTurnExecutor:
 
     async def _load_resume_state(self, ctx: ExecutionContext):
         turn = await asyncio.to_thread(self.store.list_turn_messages, ctx.thread_id, ctx.trace_id)
-        user = next((m for m in turn if m.role == "user"), None)
-        if user is not None:
-            ctx.attachment_hashes.update(user.metadata.get("attachment_hashes", {}))
-        assistants = [m for m in turn if m.role == "assistant"]
-        if not assistants:
+        message = None
+        completed: dict[str, bool] = {}
+        for item in turn:
+            if item.role == "assistant":
+                message = item
+                completed.clear()
+            elif item.role == "tool" and item.tool_call_id:
+                _remember_file(ctx, item)
+                completed[item.tool_call_id] = item.metadata.get("ok", False)
+        if message is None:
             raise ValueError("找不到已持久化的待审批工具调用")
-        message = assistants[-1]
-        step = int(message.metadata.get("model_step", len(assistants)))
-        completed = {m.tool_call_id for m in turn if m.role == "tool" and m.msg_id > message.msg_id}
+        step = int(message.metadata["model_step"])
+        ctx.run_token_budget = message.metadata.get("run_token_budget", ctx.run_token_budget)
+        ctx.record_run_tokens(turn[-1].metadata.get("run_tokens_used", 0))
         return message, step, completed
 
     async def _generate_step(self, ctx: ExecutionContext, step_num: int, retry: bool, already_retried: bool, messages: list):
@@ -88,7 +98,6 @@ class AgentTurnExecutor:
             is_final_step = step_num >= self.max_steps or budget_hit
             inputs, options, bm_stats, fixed_tokens = await prepare_session_request(
                 ctx,
-                [],
                 registry=self.gateway.registry,
                 access_controller=self.access_controller,
                 model=self.model,
@@ -170,49 +179,25 @@ class AgentTurnExecutor:
             tool_calls=[c.name for c in msg.tool_calls],
         )
         msg.metadata["model_step"] = step_num
+        if msg.tool_calls:
+            msg.metadata.update(run_tokens_used=ctx.run_tokens_used, run_token_budget=ctx.run_token_budget)
         await asyncio.to_thread(
             self.store.save_turn_messages, ctx.thread_id, ctx.trace_id, [msg], step_key=f"model:{step_num}"
         )
         messages.append(asdict(msg))
         return msg, fixed_tokens
 
-    async def _dispatch_step(self, ctx: ExecutionContext, message, step: int, completed: set, counts: dict):
-        pre_reads, clarifications, deferred_ordinary, high_risk = [], [], [], []
-        seen_write = False
-        has_clarification = any(
-            call.id not in completed
-            and call.name == "ask_user"
-            and (spec := self.gateway.registry.get(call.name)) is not None
-            and spec.risk_level == RiskLevel.HIGH_RISK
-            for call in message.tool_calls
-        )
-        for call in message.tool_calls:
-            if call.id in completed:
-                continue
-            spec = self.gateway.registry.get(call.name)
-            if spec and spec.risk_level == RiskLevel.HIGH_RISK:
-                if call.name == "ask_user":
-                    clarifications.append(call)
-                else:
-                    high_risk.append(call)
-            elif has_clarification:
-                if spec and spec.risk_level != RiskLevel.READ:
-                    seen_write = True
-                    deferred_ordinary.append(call)
-                elif seen_write:
-                    deferred_ordinary.append(call)
-                else:
-                    pre_reads.append(call)
-            else:
-                deferred_ordinary.append(call)
-
+    async def _dispatch_step(self, ctx: ExecutionContext, message, step: int, completed: dict, counts: dict):
         async def save_result(result):
             try:
+                receipt = tool_result_to_message(result)
+                _remember_file(ctx, receipt)
+                receipt.metadata["run_tokens_used"] = ctx.run_tokens_used
                 await asyncio.to_thread(
                     self.store.save_turn_messages,
                     ctx.thread_id,
                     ctx.trace_id,
-                    [tool_result_to_message(result)],
+                    [receipt],
                     step_key=f"tool:{step}:{result.tool_call_id}",
                 )
             except Exception as exc:
@@ -222,38 +207,10 @@ class AgentTurnExecutor:
                     raise WriteReceiptError(f"写入回执未能保存，请核对操作 ID {key}。", key) from exc
                 raise
 
-        if pre_reads:
-            await self.gateway.execute_batch(pre_reads, ctx, counts, on_result=save_result)
-        for call in clarifications:
-            try:
-                result = await self.gateway.execute_one(call, ctx, counts)
-            except ApprovalRequired as pause:
-                return [asdict(pause.ticket)]
-            await save_result(result)
-            result.raise_for_write_failure()
-        if has_clarification:
-            # Never execute pre-clarification writes with stale args after the user answers ask_user;
-            # persist explicit tool results so every tool_call_id stays paired and the model re-decides.
-            for call in (*deferred_ordinary, *high_risk):
-                skipped = ToolResult(
-                    call.id,
-                    call.name,
-                    "[deferred_until_clarification] 该调用在 ask_user 澄清前生成，已跳过执行；请结合用户的澄清回答重新决策后再发起调用。",
-                    ok=False,
-                    error_code="deferred_until_clarification",
-                )
-                await save_result(skipped)
-            completed.clear()
-            return []
-        if deferred_ordinary:
-            await self.gateway.execute_batch(deferred_ordinary, ctx, counts, on_result=save_result)
-        for call in high_risk:
-            try:
-                result = await self.gateway.execute_one(call, ctx, counts)
-            except ApprovalRequired as pause:
-                return [asdict(pause.ticket)]
-            await save_result(result)
-            result.raise_for_write_failure()
+        try:
+            await self.gateway.execute_batch(message.tool_calls, ctx, counts, completed=completed, on_result=save_result)
+        except ApprovalRequired as pause:
+            return [asdict(pause.ticket)]
         completed.clear()
         return []
 
@@ -268,7 +225,7 @@ class AgentTurnExecutor:
             if not message.tool_calls:
                 return {"messages": messages, "step": step, "final_answer": message.content}
         else:
-            message, completed = None, set()
+            message, completed = None, {}
 
         async def generate(step_num, retry, already_retried):
             nonlocal fixed_tokens

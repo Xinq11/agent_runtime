@@ -31,7 +31,7 @@ DEFAULT_EXTENSIONS = ""
 
 
 def _load_configured_extensions() -> list[AgentPlugin]:
-    raw = os.getenv("AGENT_EXTENSIONS", os.getenv("AGENT_PLUGIN", DEFAULT_EXTENSIONS)).strip()
+    raw = os.getenv("AGENT_EXTENSIONS", DEFAULT_EXTENSIONS).strip()
     if not raw or raw.lower() in ("none", "off"):
         return []
     return [load_extension(item.strip()) for item in raw.split(",") if item.strip()]

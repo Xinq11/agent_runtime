@@ -19,6 +19,7 @@ from typing import Any, Dict, Optional
 
 from agent_runtime.framework.core.config import log_event, uid
 from agent_runtime.framework.core.contracts import AuthScope, RunRecord
+from agent_runtime.framework.core.storage import RunStorageProtocol
 
 
 class RunConflictError(RuntimeError):
@@ -46,7 +47,7 @@ class RunService:
 
     def __init__(
         self,
-        store: Any,
+        store: RunStorageProtocol,
         *,
         db_poll_interval_sec: float = 0.5,
         stale_run_timeout_sec: Optional[float] = None,
@@ -260,13 +261,12 @@ class RunService:
         status: str,
         error_detail: Optional[str] = None,
     ) -> Optional[RunRecord]:
-        transition = self.store.transition_run_status(
+        return self.store.transition_run_status(
             run_id,
             expected=("running",),
             new_status=status,
             error_detail=error_detail,
         )
-        return transition
 
     async def shutdown(self, *, timeout_sec: float = 2.0) -> None:
         """Cancel in-flight run tasks and heartbeats on process shutdown."""

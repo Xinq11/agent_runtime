@@ -152,7 +152,7 @@ class TestCapacity(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(calls.pending)
                 (await self.client.get("/threads")).raise_for_status()
                 self.store.create_thread(self.runtime.default_identity(), "control", "control")
-                ctx, run = await self.runtime.prepare_turn_run("hello", thread_id="control")
+                ctx, run = await self.runtime.prepare_turn_run(thread_id="control")
                 (await self.client.get("/runs/" + run.run_id)).raise_for_status()
                 (await self.client.post("/chat/abort", json={"run_id": run.run_id})).raise_for_status()
 
@@ -163,7 +163,7 @@ class TestCapacity(unittest.IsolatedAsyncioTestCase):
 
     async def test_old_run_cannot_write_into_recreated_thread(self):
         scope = self.runtime.default_identity()
-        ctx, run = await self.runtime.prepare_turn_run("hello", thread_id="recreated")
+        ctx, run = await self.runtime.prepare_turn_run(thread_id="recreated")
         self.store.delete_thread(scope, ctx.thread_id)
         self.store.create_thread(scope, ctx.thread_id, "new")
         with self.assertRaises(LookupError):

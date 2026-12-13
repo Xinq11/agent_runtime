@@ -140,7 +140,7 @@
 {"answer": "方案 B", "thread_id": "th_xxx"}
 ```
 
-同一批高危调用按执行顺序逐笔建票，每张票从创建时开始计时。提交决定时当前票据已过期，服务端返回 `410` 并取消本轮剩余调用。已完成的调用保留回执。票据的 `decision` 表示审批决定，`consumed_at` 表示实际消费时间，业务结果见工具回执。
+同一批高危调用按执行顺序逐笔建票，每张票从创建时开始计时。拒绝一笔审批后，同批后续普通写入返回 `previous_write_failed`，其他高风险操作仍需逐笔审批。未答复的过期票据由后台回收任务取消对应运行，再提交决定返回 `410`。已完成的调用保留回执。票据的 `decision` 表示审批决定，`consumed_at` 表示实际消费时间，业务结果见工具回执。
 
 已有执行者、重复决定或运行已取消时，服务端在打开事件流前返回 `409`。收到 `approval_required` 时，用下一张票据的 `review_id` 再次审批。收到 `done` 时从 `payload.answer` 读取结果。跨人审批由客户的 `AccessController` 决定。审批人查看创建者的会话可能收到 `404`，应以审批流返回的结果更新卡片。
 
@@ -156,6 +156,7 @@
 - 上传成功后会话即出现在历史列表。上传响应包含 `file.sha256`。HTTP 客户端可直接发送 `{"message":"请核对这张收据","thread_id":"会话 ID","attachment_hashes":{"uploads/receipt.png":"上传返回的 64 位摘要"}}`。Python 调用方通过 `ExecutionContext.attachment_hashes` 传入相同映射。历史消息的 `metadata.attachment_hashes` 保留发送时引用的内容。下载时传 `path` 和 `sha256` 可取指定内容，只传 `path` 则取当前版本。显式删除文件或整个会话会同时删除归档版本。
 - 同名文件覆盖时保留被消息引用的版本，并额外保留刚被覆盖的版本供草稿发送。更早且未被引用的草稿随下次覆盖回收。提交已回收版本时，SSE 错误事件和运行查询返回 `error_code=attachment_version_unavailable`。工作台在当前标签页保留正文，刷新后可重新选文件发送。
 - 对话内置工具 `read` 按路径默认读取最近一次在消息中发送的版本。传 `version=latest` 读取工作区当前内容，传历史消息中的完整 SHA-256 读取指定版本。
+- 内置 `write` 以本次运行最近成功读写的版本为准，尚未读写时沿用消息关联的附件版本。若文件已被替换或删除，工具返回 `version_conflict`。请先用 `read(version="latest")` 核对现有内容。
 - `DELETE /api/v1/threads/{thread_id}/files?path={logical_path}` 删除指定工作区文件的所有版本及提取文本。输入框移除草稿时传入 `draft_sha256`，仅清理摘要匹配、未被消息引用且只有一个版本的文件。
 - `GET /api/v1/threads/{thread_id}/files/download?path={logical_path}` → 校验会话归属与路径安全后原样下载文件（强制 `Content-Disposition: attachment` + RFC 5987 UTF-8 文件名、`nosniff` 与 `CSP sandbox` 防 Stored XSS）；若文件已超过保留期（且会话无活跃运行）返回 `410`。
 - `DELETE /api/v1/threads/{thread_id}` → 若存在活跃 Run 先尝试中止，再级联删除该会话在 PG 中的全部记录（并同步清理工作区的本地原件与提取文本）。

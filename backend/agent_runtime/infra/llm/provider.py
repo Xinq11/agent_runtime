@@ -211,7 +211,8 @@ class OpenAICompatibleProvider:
             if ctx.check_cancelled():
                 raise asyncio.CancelledError("Run cancelled before LLM request")
             start = time.monotonic()
-            content, reasoning, fragments = [], [], {}
+            content, reasoning = [], []
+            fragments: dict[int, dict[str, str]] = {}
             first, emitted_any = True, False
             finish_reason = None
             try:

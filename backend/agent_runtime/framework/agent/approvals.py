@@ -7,6 +7,7 @@ from dataclasses import replace
 import logging
 from typing import Any, Dict, Optional
 
+from agent_runtime.framework.agent.runner import RunLifecycleMixin
 from agent_runtime.framework.core.capacity import CapacityExceeded
 from agent_runtime.framework.core.contracts import (
     ApprovalDecision,
@@ -15,11 +16,13 @@ from agent_runtime.framework.core.contracts import (
     ExecutionContext,
 )
 from agent_runtime.framework.core.runs import RunNotFoundError, RunStateError
-from agent_runtime.framework.core.security import ResourceRef, enforce_check
+from agent_runtime.framework.core.security import AccessController, ResourceRef, enforce_check
 
 
-class ApprovalHandoffMixin:
+class ApprovalHandoffMixin(RunLifecycleMixin):
     """High-risk approval authorization, shielded handoff, and restart recovery."""
+
+    access_controller: AccessController
 
     async def resume_approval(
         self,

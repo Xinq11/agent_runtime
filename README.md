@@ -24,13 +24,15 @@ docker compose up -d --build
 - **日志排障**：`docker compose logs -f backend`；按 Trace 过滤执行 `docker compose logs --no-log-prefix backend | grep -F '<trace_id>'`，或调用 `GET /api/v1/state?trace_id=...`
 - **数据备份**：PostgreSQL 保存会话/审批/反馈/Trace，`agent-data` 卷保存附件与超长工具输出，备份时需同时保留两者。
 
+> 默认服务直接信任 `X-User-Id`，未传时共用 `default` 身份，适合本地试用。多人部署前请接入身份验证，配置 `AGENT_IDENTITY_RESOLVER` 和业务授权策略。若由网关注入身份，请覆盖客户端传入的身份头，并限制后端仅接受网关请求。
+
 ## 执行链路与审批机制
 
 ![对话执行流程：接收请求、调用模型、执行工具与人工审批](docs/assets/ar-request-flow.png)
 
 1. 收到消息后，后端校验身份、单会话并发约束与运行名额，按模型上下文窗口组装历史消息、附件与工具列表。
-2. 模型可多步调用工具并将结果回写上下文，直到生成最终答复或达到步数上限自动收敛。
-3. 标记为 `RiskLevel.HIGH_RISK` 的写工具会生成审批单并暂停 Run（等待期间释放并发名额）；同意后继续执行，拒绝则将原因反馈给模型。所有状态持久化在 PG 中，刷新页面或重启服务均可恢复。
+2. 连续的只读调用可以并行。遇到写操作，先等前面的读取完成，再按模型给出的顺序执行。
+3. 高风险操作逐笔审批，等待时释放并发名额。拒绝后跳过同批后续普通写入。遇到 `ask_user` 时先提问，收到答复后由模型重新决定要做什么。
 4. 前端通过统一 SSE v1 协议接收正文与状态事件，自有门户可直接对接同一套接口（见 [API.md](docs/API.md)）。
 
 ## 示例插件
@@ -146,7 +148,7 @@ AGENT_EXTENSIONS=off uvicorn agent_runtime.api.main:app --port 8000
 | `AGENT_MAX_CONCURRENT_RUNS` | `8` | 单实例并发执行 Run 上限（对话与审批恢复共用，超限返回 `503` + `Retry-After`） |
 | `AGENT_MAX_CONCURRENT_UPLOADS` | `2` | 单实例并发附件解析上限 |
 | `AGENT_MAX_SYNC_CALLS` | `16` | 单进程同步工具线程池并发上限（同步业务工具请务必设底层网络超时） |
-| `AGENT_MAX_TOKENS_PER_RUN` | `200000` | 单次 Run（含子 Agent）累计 Token 预算上限，超限自动收敛输出（设 `0` 可关闭） |
+| `AGENT_MAX_TOKENS_PER_RUN` | `200000` | 主、子 Agent 共用的单次运行预算，审批恢复后继续累计。达到预算后要求模型直接给出答复，设 `0` 关闭 |
 | `AGENT_LLM_CIRCUIT_FAILURES` | `5` | 上游 LLM 连续 429/5xx/超时失败达到阈值后触发熔断快速失败（设 `0` 可关闭） |
 | `AGENT_LLM_CIRCUIT_COOLDOWN_SEC` | `15` | 上游熔断冷却时间（秒），到期后放行探测，成功后自动恢复 |
 | `AGENT_MAX_CONCURRENT_COMPACTIONS` | `2` | 后台会话摘要任务全局并发上限 |
@@ -154,6 +156,7 @@ AGENT_EXTENSIONS=off uvicorn agent_runtime.api.main:app --port 8000
 | `AGENT_MAX_USER_STORAGE_BYTES` | `209715200` (200 MiB) | 单用户工作区文件配额（原件、提取文本及历史版本的字节数，设 `0` 不限；超限返回 `507` / `quota_exceeded`） |
 | `AGENT_MAX_TOTAL_STORAGE_BYTES` | `2147483648` (2 GiB) | 全局工作区文件配额（原件、提取文本及历史版本的字节数，设 `0` 不限） |
 | `AGENT_MIN_FREE_DISK_BYTES` | `104857600` (100 MiB) | 磁盘低水位保护阈值（字节，剩余空间低于阈值拒绝写入并返回 `507` / `disk_low_water`，设 `0` 关闭） |
+| `AGENT_APPROVAL_TTL_SEC` | `3600` | 每张审批或澄清单的有效秒数。到期仍未答复时，后台回收任务会取消暂停的运行 |
 | `AGENT_FILE_TTL_DAYS` | `30` | 工作区附件、生成报告及历史版本默认保留天数（到期后对空闲会话标记过期并由后台 GC 回收；**运行中或待恢复会话的文件受保护**；设 `0` 永不过期） |
 | `AGENT_TOOL_OUTPUT_TTL_SEC` | `86400` | 临时大工具输出外溢文件保留秒数 |
 | `AGENT_TRACE_TTL_DAYS` | `30` | `runtime_traces` / `agent_spans` 轨迹记录保留天数（设 `0` 不清理） |
@@ -175,4 +178,4 @@ docker compose exec -T backend python -m unittest discover -s /app/backend/tests
 docker compose -f docker-compose.yml -f examples/enterprise_expense/compose.yml run --rm --no-deps -v ./examples/enterprise_expense/tests:/opt/expense-tests:ro backend python -m unittest discover -s /opt/expense-tests -v
 ```
 
-前端在 `frontend/` 目录下执行 `npm test` 和 `npm run build`。
+前端在 `frontend/` 目录下执行 `npm test` 和 `npm run build`。[自动检查](.github/workflows/ci.yml)覆盖后端、费用示例及前端，发布 SDK 和镜像前也会运行。

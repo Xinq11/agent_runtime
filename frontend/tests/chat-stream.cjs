@@ -360,3 +360,15 @@ test('stale attachment rejection is identifiable on the live stream and on recon
     assert.equal(events.at(-1)[1].error_code,error.error_code);
   }
 });
+
+test('reloading a completed turn shows the same final answer as live SSE', () => {
+  const messages = [
+    {role: 'assistant', content: 'checking', tool_calls: [{id: 't', name: 'read'}]},
+    {role: 'tool', tool_call_id: 't', content: 'ok'},
+    {role: 'assistant', content: 'final'},
+  ];
+  const [live] = applyStreamEventToItem([{id: 'a', content: 'checking'}], 'a', 'done', {answer: 'final'});
+  const [history] = restoreChatHistory(messages, {});
+  assert.equal(history.content, live.content);
+  assert.equal(history.activities.length, 1);
+});

@@ -48,11 +48,8 @@ export function restoreChatHistory(msgs: Array<Record<string, unknown>>, snap: R
       }
     }
 
-    const stepTexts = assistantMsgs
-      .map((m) => String(m.content || "").trim())
-      .filter(Boolean);
     const primaryMsg = assistantMsgs[assistantMsgs.length - 1];
-    const content = stepTexts.join("\n\n");
+    const content = String(primaryMsg?.content ?? "");
 
     // A persisted result wins if the run resumed between reading state and messages.
     const callId = ticket?.summary.tool_call_id;

@@ -143,9 +143,11 @@ class ModelLoopTests(unittest.IsolatedAsyncioTestCase):
 
         app = AgentRuntimeApp(store=reset_test_db(), middlewares=[CustomerContext()])
         ctx = ExecutionContext("trace", "preview", AuthScope("owner", allowed_tools=("read",)), "req")
-        user = Message("user", "secret")
+        app.store.create_thread(ctx.auth_scope, ctx.thread_id, "preview")
+        transformed = await app.middlewares.run_transform_user_input("secret", ctx)
+        app.store.record_turn_start(ctx.thread_id, ctx.trace_id, "secret", model_text=transformed)
         messages, options, stats, fixed = await prepare_session_request(
-            ctx, [user], registry=app.registry, access_controller=app.access_controller,
+            ctx, registry=app.registry, access_controller=app.access_controller,
             model=app.model, compactor=app.compactor, mw=app.middlewares, system_prompt="instructions",
             final_notice="final step",
         )
@@ -156,7 +158,7 @@ class ModelLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("policy for redacted", messages[1].content)
         self.assertFalse(stats["emergency"])
         self.assertGreater(fixed, options.wire_overhead())
-        self.assertEqual(user.content, "secret")
+        self.assertEqual(app.store.list_messages(ctx.thread_id)[0].content, "secret")
 
     async def test_truncated_batch_never_executes_and_regeneration_is_bounded(self):
         store = reset_test_db()

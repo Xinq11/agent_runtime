@@ -7,11 +7,12 @@ import json
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from agent_runtime.framework.core.contracts.messages import AttachmentVersionUnavailable
-from agent_runtime.framework.core.config import read_spans, uid
+from agent_runtime.framework.core.config import uid
 from agent_runtime.framework.core.contracts import AuthScope, Message, ToolCall
+from agent_runtime.infra.pg.gc import PgBlobQueue
 
 
-class PgSessionsMixin:
+class PgSessionsMixin(PgBlobQueue):
     """Thread metadata, message history, trace records, compaction summaries, and core state."""
 
     def own_thread(self, scope: AuthScope, tid: str) -> Dict[str, Any]:
@@ -77,8 +78,17 @@ class PgSessionsMixin:
             )
             return dict(cur.fetchall())
 
-    def record_turn_start(self, thread_id: str, trace_id: str, user_text: str, attachment_hashes=None) -> None:
-        metadata = {"trace_id": trace_id}
+    def has_user_message(self, thread_id: str, trace_id: str) -> bool:
+        return bool(self.rows(
+            """SELECT 1 FROM session_messages WHERE thread_id=%s AND role='user'
+               AND metadata->>'trace_id'=%s LIMIT 1""", (thread_id, trace_id),
+        ))
+
+    def record_turn_start(self, thread_id: str, trace_id: str, user_text: str, attachment_hashes=None,
+                          *, model_text: Optional[str] = None) -> None:
+        metadata: dict[str, Any] = {"trace_id": trace_id}
+        if model_text is not None and model_text != user_text:
+            metadata["model_text"] = model_text
         requested = attachment_hashes or {}
         if any(not p.startswith("uploads/") for p in requested):
             raise AttachmentVersionUnavailable("附件必须来自此会话的 uploads 目录。")
@@ -181,14 +191,15 @@ class PgSessionsMixin:
             SELECT trace_id FROM agent_runs WHERE thread_id=%(thread)s
             AND status='cancelled' AND cancel_requested_at IS NOT NULL
         ) THEN '{"user_aborted_run":true}'::jsonb ELSE '{}'::jsonb END"""
-        return self._read_messages(thread_id, after_msg_id, metadata_sql)
+        return self._read_messages(thread_id, after_msg_id, metadata_sql, for_model=True)
 
     def _read_messages(self, thread_id: str, after_msg_id: int, metadata_sql: str,
-                       trace_id: Optional[str] = None) -> List[Message]:
+                       trace_id: Optional[str] = None, *, for_model: bool = False) -> List[Message]:
+        body = "COALESCE(metadata->>'model_text', content)" if for_model else "content"
         turn_filter = "AND metadata->>'trace_id'=%(trace)s" if trace_id is not None else ""
         with self.transaction() as cur:
             cur.execute(
-                f"""SELECT role,content,tool_calls,tool_call_id,name,msg_id,{metadata_sql}
+                f"""SELECT role,{body},tool_calls,tool_call_id,name,msg_id,({metadata_sql}) - 'model_text'
                     FROM session_messages WHERE thread_id=%(thread)s AND msg_id>%(after)s
                     {turn_filter} ORDER BY msg_id""",
                 {"thread": thread_id, "after": after_msg_id, "trace": trace_id},
@@ -271,66 +282,6 @@ class PgSessionsMixin:
         if oss_keys:
             self._flush_pending_blobs(oss_keys)
         return True
-
-    def get_thread_state_snapshot(
-        self,
-        scope: AuthScope,
-        thread_id: str = "",
-        trace_id: str = "",
-    ) -> Dict[str, Any]:
-        """Core execution state snapshot for a caller-owned thread/trace (ZERO RAG/Skills queries)."""
-        resolved_tid = (thread_id or "").strip()
-        clean_trace = (trace_id or "").strip()
-
-        if clean_trace:
-            trace_tid = self.resolve_trace_thread(scope, clean_trace)
-            if resolved_tid and resolved_tid != trace_tid:
-                raise LookupError("轨迹不存在")
-            resolved_tid = trace_tid
-        elif resolved_tid:
-            self.own_thread(scope, resolved_tid)
-
-        if not resolved_tid:
-            return {
-                "thread_id": "",
-                "trace_id": None,
-                "recent_traces": [],
-                "spans": [],
-                "summary": {"covered_up_to_msg_id": 0, "text": ""},
-                "approvals": [],
-                "workspace_files": [],
-            }
-
-        traces = self.rows(
-            "SELECT trace_id FROM runtime_traces WHERE thread_id=%s ORDER BY created_at DESC LIMIT 20",
-            (resolved_tid,),
-        )
-        recent = [r["trace_id"] for r in traces]
-        target = clean_trace or next(iter(recent), None)
-        summary, cursor = self.get_summary(resolved_tid)
-        args = (scope.user_id, resolved_tid)
-        approvals = self.rows(
-            """SELECT review_id,thread_id,actor_id,run_id,op_key,tool_name,args_hash,
-               summary,EXTRACT(EPOCH FROM expires_at)::float8 AS expires_at,decision,approver_id,reason,
-               EXTRACT(EPOCH FROM consumed_at)::float8 AS consumed_at FROM tool_approvals
-               WHERE actor_id=%s AND thread_id=%s
-                 AND (decision <> 'pending' OR EXISTS (
-                     SELECT 1 FROM agent_runs r WHERE r.run_id=tool_approvals.run_id
-                       AND r.status='paused' AND (r.resume_review_id IS NULL OR r.resume_review_id=tool_approvals.review_id)
-                 ))
-               ORDER BY (decision='pending') DESC, expires_at DESC LIMIT 50""",
-            args,
-        )
-        workspace_files = [f.public() for f in self.list_workspace_files(resolved_tid)]
-        return {
-            "thread_id": resolved_tid,
-            "trace_id": target,
-            "recent_traces": recent,
-            "spans": [asdict(s) for s in read_spans(self, target) or ()] if target else [],
-            "summary": {"covered_up_to_msg_id": cursor, "text": summary},
-            "approvals": approvals,
-            "workspace_files": workspace_files,
-        }
 
     def save_message_feedback(
         self,

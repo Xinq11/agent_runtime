@@ -1,5 +1,7 @@
 """Regression coverage for the two compaction thresholds and user-turn boundaries."""
 import asyncio
+import subprocess
+import sys
 from dataclasses import replace
 import unittest
 from unittest.mock import AsyncMock, Mock
@@ -44,6 +46,27 @@ class TestContextCompaction(unittest.IsolatedAsyncioTestCase):
             summary=self.store.summary[0], cursor=self.store.summary[1],
             recent=self.store.list_messages("thread", self.store.summary[1]), extras=extras,
         )
+
+    def test_drain_yields_to_queued_cleanup_for_finished_tasks(self):
+        # A spinning event loop also prevents asyncio timeouts from firing.
+        subprocess.run([sys.executable, "-c", """
+import asyncio
+from types import SimpleNamespace
+from agent_runtime.framework.context.compaction import SessionCompactor
+
+async def finished():
+    pass
+
+async def main():
+    compactor = SessionCompactor(None, None, None)
+    task = compactor._start(SimpleNamespace(thread_id="t"), finished())
+    await asyncio.sleep(0)
+    assert task.done() and compactor.tasks
+    await compactor.drain()
+    assert not compactor.tasks
+
+asyncio.run(main())
+"""], check=True, timeout=5)
 
     async def test_only_current_visuals_count_toward_the_model_window(self):
         refs = [{"path": "uploads/page.png"}] * 2

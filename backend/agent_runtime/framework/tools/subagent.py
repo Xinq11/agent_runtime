@@ -99,7 +99,8 @@ async def run_readonly_subagent(
         loop_counts: Dict[str, int] = {}
         extra_contexts = []
         if mw is not None:
-            private_msgs, extra_contexts = await mw.prepare_turn_messages(private_msgs, sub_ctx)
+            private_msgs[0].content = await mw.run_transform_user_input(goal, sub_ctx)
+            extra_contexts = await mw.run_extra_context(private_msgs[0].content.strip(), sub_ctx)
 
         async def generate(step, retry, already_retried):
             visible_specs = await filter_visible_tools(

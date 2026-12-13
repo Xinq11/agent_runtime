@@ -9,7 +9,7 @@ import time
 from typing import Any, Dict, Optional, Tuple
 from uuid import NAMESPACE_URL, uuid5
 
-from agent_runtime.framework.core.capacity import CapacityExceeded
+from agent_runtime.framework.core.capacity import CapacityExceeded, WorkCapacity
 from agent_runtime.framework.core.config import uid
 from agent_runtime.framework.core.contracts import (
     AuthScope,
@@ -18,16 +18,24 @@ from agent_runtime.framework.core.contracts import (
     WriteReconciliationRequired,
 )
 from agent_runtime.framework.core.contracts.messages import AttachmentVersionUnavailable
-from agent_runtime.framework.core.runs import RunStateError
+from agent_runtime.framework.core.runs import RunService, RunStateError
+from agent_runtime.framework.core.storage import StorageProtocol
 from agent_runtime.framework.core.workflow import trace_phase
 
 
 class RunLifecycleMixin:
     """Turn preparation, durable Run state transitions, and abort handling."""
 
+    store: StorageProtocol
+    run_service: RunService
+    run_capacity: WorkCapacity
+    _default_identity: AuthScope
+
+    def default_identity(self) -> AuthScope:
+        return self._default_identity
+
     async def prepare_turn_run(
         self,
-        user_text: str,
         *,
         ctx: Optional[ExecutionContext] = None,
         thread_id: Optional[str] = None,
@@ -118,12 +126,14 @@ class RunLifecycleMixin:
                     raise RunStateError(f"运行当前状态为 {rec.status}")
             try:
                 if user_text is not None:
+                    model_text = await self.middlewares.run_transform_user_input(user_text, ctx)
                     await asyncio.to_thread(
                         self.store.record_turn_start,
                         ctx.thread_id,
                         trace_id,
                         user_text,
                         attachment_hashes=ctx.attachment_hashes,
+                        model_text=model_text,
                     )
                     await ctx.emit("message_saved", {"trace_id": trace_id})
                 async with trace_phase(self.store, ctx, start_ms, obs=self.obs, is_resume=bool(review_id)) as phase:
@@ -216,7 +226,7 @@ class RunLifecycleMixin:
         """Execute a new turn under the single-active-run constraint."""
         async with self.run_capacity.slot():
             ctx, _ = await self.prepare_turn_run(
-                user_text, ctx=ctx, thread_id=thread_id, scope=scope, request_id=request_id,
+                ctx=ctx, thread_id=thread_id, scope=scope, request_id=request_id,
             )
             return await self.execute_run_state(ctx, user_text=user_text)
 

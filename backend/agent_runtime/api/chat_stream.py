@@ -161,13 +161,9 @@ async def get_run(run_id: str, req: Request):
     except RunNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
     result = asdict(rec)
-    try:
-        result["message_saved"] = (
-            await asyncio.to_thread(req.app.state.runtime.store.resolve_trace_thread, scope, rec.trace_id)
-            == rec.thread_id
-        )
-    except LookupError:
-        result["message_saved"] = False
+    result["message_saved"] = await asyncio.to_thread(
+        req.app.state.runtime.store.has_user_message, rec.thread_id, rec.trace_id
+    )
     prefix = AttachmentVersionUnavailable.code + ": "
     if (rec.error_detail or "").startswith(prefix):
         result.update(error_code=AttachmentVersionUnavailable.code, error_detail=rec.error_detail[len(prefix):])
@@ -217,7 +213,6 @@ async def _start_chat(runtime, body, scope, hold):
     try:
         # 封装运行时输入
         ctx, run_rec = await runtime.prepare_turn_run(
-            text,
             scope=scope,
             thread_id=body.thread_id or None,
             request_id=body.request_id or None,

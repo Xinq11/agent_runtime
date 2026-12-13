@@ -8,7 +8,6 @@ from agent_runtime.framework.core.model_step import filter_visible_tools, model_
 
 async def prepare_session_request(
     ctx,
-    pending,
     *,
     registry,
     access_controller,
@@ -19,7 +18,7 @@ async def prepare_session_request(
     final_notice="",
     retry=False,
 ):
-    """Assemble the exact model input from scoped tools, stored history and pending messages."""
+    """Assemble the exact model input from scoped tools, stored model-visible history."""
     specs = await filter_visible_tools(
         registry,
         ctx,
@@ -30,18 +29,17 @@ async def prepare_session_request(
     options = model_step_options(model, specs, final_notice=final_notice, retry=retry)
     wire_overhead = options.wire_overhead()
     summary, cursor, history = await compactor.load(ctx.thread_id)
-    for message in history:
-        if message.role == "user":
-            ctx.attachment_hashes.update(message.metadata.get("attachment_hashes", {}))
-    recent, extra_contexts = await mw.prepare_turn_messages(list(history) + list(pending), ctx)
+    if ctx.extra_contexts is None:
+        text = next((m.content.strip() for m in reversed(history) if m.role == "user"), "")
+        ctx.extra_contexts = await mw.run_extra_context(text, ctx) if text else []
     inputs, bm_stats = await compactor.prepare(
         ctx,
         system_prompt=system_prompt,
         wire_overhead=wire_overhead,
         summary=summary,
         cursor=cursor,
-        recent=recent,
-        extras=extra_contexts,
+        recent=history,
+        extras=ctx.extra_contexts,
     )
     await mw.run_on_before_model(inputs, ctx)
     return options.apply_notice(inputs), options, bm_stats, estimate_tokens(system_prompt) + 4 + wire_overhead

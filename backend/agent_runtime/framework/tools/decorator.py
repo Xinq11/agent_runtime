@@ -111,11 +111,9 @@ def _python_argument(value: Any, annotation: Any) -> Any:
                 except (ValueError, TypeError):
                     continue
         raise ValueError(f"argument cannot be bound to {annotation}")
-    if not isinstance(value, (list, dict)):
-        return value
-    if origin is dict and types:
+    if isinstance(value, dict) and origin is dict and types:
         return {key: _python_argument(item, types[1]) for key, item in value.items()}
-    if origin in (list, tuple, set):
+    if isinstance(value, list) and origin in (list, tuple, set):
         if origin is tuple and types and types[-1] is not Ellipsis:
             return tuple(_python_argument(item, tp) for item, tp in zip(value, types, strict=True))
         item_type = types[0] if types else Any

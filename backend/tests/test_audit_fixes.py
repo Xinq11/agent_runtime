@@ -342,7 +342,7 @@ class AuditFixUnitTests(unittest.TestCase):
         read_spec = registry.get("read")
         ctx = ExecutionContext(trace_id="t1", thread_id="th1", auth_scope=AuthScope("u1"), request_id="r1")
 
-        out = asyncio.run(read_spec.handler({"path": "uploads/contract.pdf", "query": "违约"}, ctx))
+        out = asyncio.run(read_spec.handler({"path": "uploads/contract.pdf", "query": "违约"}, ctx)).content
         self.assertIn("matches=2", out)
         self.assertIn("page=1", out)
         self.assertIn("page=18", out)
@@ -350,7 +350,7 @@ class AuditFixUnitTests(unittest.TestCase):
         self.assertIn("万分之五", out)
         self.assertIn("单方解约", out)
 
-        miss = asyncio.run(read_spec.handler({"path": "uploads/contract.pdf", "query": "不存在的词"}, ctx))
+        miss = asyncio.run(read_spec.handler({"path": "uploads/contract.pdf", "query": "不存在的词"}, ctx)).content
         self.assertIn("matches=0", miss)
 
     def test_micro_compaction_clears_old_large_tool_outputs_but_keeps_recent(self):

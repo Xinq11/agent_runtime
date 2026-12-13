@@ -7,9 +7,48 @@ import json
 from typing import Optional, Tuple
 
 from agent_runtime.framework.core.contracts import RunRecord
+from agent_runtime.infra.pg.base import PgBase
 
 
-class PgRunsMixin:
+def _close_missing_tools(cur, thread_id, trace_id, reason):
+    cur.execute(
+        """INSERT INTO session_messages(thread_id, role, content, tool_call_id, name, metadata)
+           SELECT m.thread_id, 'tool',
+                  CASE WHEN w.op_key IS NULL THEN %s ELSE
+                      concat('[write_outcome_unknown] 写入结果待核对，请用操作 ID ', w.op_key, ' 查询业务系统后再决定是否重试。')
+                  END, c->>'id', c->>'name',
+                  jsonb_build_object('trace_id', m.metadata->>'trace_id', 'ok', false, 'cancelled', true,
+                        'step_key', concat('tool:', m.metadata->>'model_step', ':', c->>'id'))
+                  || jsonb_strip_nulls(jsonb_build_object('op_key', w.op_key))
+           FROM session_messages m CROSS JOIN LATERAL jsonb_array_elements(m.tool_calls) AS c
+           CROSS JOIN LATERAL (SELECT m.metadata->'dispatched_writes'->>(c->>'id') AS op_key) w
+           WHERE m.thread_id=%s AND m.metadata->>'trace_id'=%s AND m.role='assistant'
+             AND NOT EXISTS (
+               SELECT 1 FROM session_messages t WHERE t.thread_id=m.thread_id AND t.msg_id>m.msg_id
+               AND t.role='tool' AND t.tool_call_id=c->>'id' AND t.metadata->>'trace_id'=%s)
+           ORDER BY m.msg_id""",
+        (reason, thread_id, trace_id, trace_id),
+    )
+
+
+def cancel_expired_approval(cur, run_id, review_id) -> bool:
+    """Caller holds the run lock, so a concurrent decision is visible to this statement."""
+    cur.execute(
+        """UPDATE agent_runs r SET status='cancelled', cancel_requested_at=now(), updated_at=now(),
+                  error_detail='approval_expired'
+           FROM tool_approvals a
+           WHERE r.run_id=%s AND r.status='paused' AND a.run_id=r.run_id
+             AND a.review_id=r.resume_review_id AND a.review_id=%s AND a.decision='pending'
+             AND a.expires_at<=clock_timestamp()
+           RETURNING r.thread_id, r.trace_id""", (run_id, review_id),
+    )
+    row = cur.fetchone()
+    if row:
+        _close_missing_tools(cur, row[0], row[1], "[cancelled] 审批已过期")
+    return row is not None
+
+
+class PgRunsMixin(PgBase):
     """Short-transaction durable run state machine replacing long-lived advisory locks."""
 
     _RUN_COLS = """run_id,thread_id,actor_id,trace_id,request_id,status,
@@ -35,42 +74,6 @@ class PgRunsMixin:
                 raise LookupError("找不到写入工具对应的调用记录")
             return True
 
-    @staticmethod
-    def _close_missing_tools(cur, thread_id, trace_id, reason):
-        cur.execute(
-            """INSERT INTO session_messages(thread_id, role, content, tool_call_id, name, metadata)
-               SELECT m.thread_id, 'tool',
-                      CASE WHEN w.op_key IS NULL THEN %s ELSE
-                          concat('[write_outcome_unknown] 写入结果待核对，请用操作 ID ', w.op_key, ' 查询业务系统后再决定是否重试。')
-                      END, c->>'id', c->>'name',
-                      jsonb_build_object('trace_id', m.metadata->>'trace_id', 'ok', false, 'cancelled', true,
-                            'step_key', concat('tool:', m.metadata->>'model_step', ':', c->>'id'))
-                      || jsonb_strip_nulls(jsonb_build_object('op_key', w.op_key))
-               FROM session_messages m CROSS JOIN LATERAL jsonb_array_elements(m.tool_calls) AS c
-               CROSS JOIN LATERAL (SELECT m.metadata->'dispatched_writes'->>(c->>'id') AS op_key) w
-               WHERE m.thread_id=%s AND m.metadata->>'trace_id'=%s AND m.role='assistant'
-                 AND NOT EXISTS (
-                   SELECT 1 FROM session_messages t WHERE t.thread_id=m.thread_id AND t.msg_id>m.msg_id
-                   AND t.role='tool' AND t.tool_call_id=c->>'id' AND t.metadata->>'trace_id'=%s)
-               ORDER BY m.msg_id""",
-            (reason, thread_id, trace_id, trace_id),
-        )
-
-    def _cancel_expired_approval(self, cur, run_id, review_id):
-        """Caller holds the run lock, so a concurrent decision is visible to this statement."""
-        cur.execute(
-            """UPDATE agent_runs r SET status='cancelled', cancel_requested_at=now(), updated_at=now()
-               FROM tool_approvals a
-               WHERE r.run_id=%s AND r.status='paused' AND a.run_id=r.run_id
-                 AND a.review_id=r.resume_review_id AND a.review_id=%s AND a.decision='pending'
-                 AND a.expires_at<=clock_timestamp()
-               RETURNING r.thread_id, r.trace_id""", (run_id, review_id),
-        )
-        row = cur.fetchone()
-        if row:
-            self._close_missing_tools(cur, row[0], row[1], "[cancelled] 审批已过期")
-        return row is not None
-
     def create_run(self, rec: RunRecord, *, scope=None) -> Tuple[bool, Optional[str]]:
         import psycopg
 
@@ -91,7 +94,7 @@ class PgRunsMixin:
                                WHERE thread_id=%s AND status='paused' FOR UPDATE""", (rec.thread_id,))
                 paused = cur.fetchone()
                 if paused:
-                    self._cancel_expired_approval(cur, *paused)
+                    cancel_expired_approval(cur, *paused)
                 cur.execute(
                     """INSERT INTO agent_runs
                        (run_id,thread_id,actor_id,trace_id,request_id,status,actor_scope,model_name,depth,max_depth)
@@ -151,7 +154,7 @@ class PgRunsMixin:
             )
             row = cur.fetchone()
             if row:
-                self._close_missing_tools(cur, row[1], row[3], "[cancelled] 工具执行已中止")
+                _close_missing_tools(cur, row[1], row[3], "[cancelled] 工具执行已中止")
                 return RunRecord(*row)
             cur.execute(f"SELECT {self._RUN_COLS} FROM agent_runs WHERE run_id=%s", (run_id,))
             row = cur.fetchone()
@@ -177,9 +180,9 @@ class PgRunsMixin:
             )
             row = cur.fetchone()
             if row and new_status == "failed":
-                self._close_missing_tools(cur, row[1], row[3], "[interrupted] 运行失败，工具未返回结果")
+                _close_missing_tools(cur, row[1], row[3], "[interrupted] 运行失败，工具未返回结果")
             if row and new_status == "cancelled":
-                self._close_missing_tools(cur, row[1], row[3], "[cancelled] 工具执行已中止")
+                _close_missing_tools(cur, row[1], row[3], "[cancelled] 工具执行已中止")
             return RunRecord(*row) if row else None
 
     def heartbeat_run(self, run_id: str) -> bool:
@@ -229,5 +232,5 @@ class PgRunsMixin:
                 )
             stale = cur.fetchall()
             for tid, trace in stale:
-                self._close_missing_tools(cur, tid, trace, "[interrupted] 执行进程已退出")
+                _close_missing_tools(cur, tid, trace, "[interrupted] 执行进程已退出")
             return len(stale)
