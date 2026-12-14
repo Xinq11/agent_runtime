@@ -1,4 +1,4 @@
-"""Identity, execution context, risk classification, and SSE v1 envelope contracts."""
+"""Identity, execution context, risk classification, and SSE envelope contracts."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import json
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
-PROTOCOL_VERSION = "1.0"
+PROTOCOL_VERSION = "1.1"
 
 
 class RiskLevel(str, Enum):
@@ -68,9 +68,9 @@ class AuthScope:
 
 @dataclass
 class SSEEvent:
-    """Standard v1 Server-Sent Event envelope pushed to pluggable frontend clients."""
+    """Standard Server-Sent Event envelope pushed to pluggable frontend clients."""
 
-    event: str  # meta | token | subagent_status | tool_status | approval_required | done | cancelled | error
+    event: str  # meta | message_saved | token | step_saved | subagent_status | tool_status | approval_required | done | cancelled | error
     data: Dict[str, Any]
     ts_ms: int = field(default_factory=lambda: int(time.time() * 1000))
     run_id: str = ""

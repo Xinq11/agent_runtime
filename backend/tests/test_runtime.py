@@ -453,7 +453,7 @@ class TestAgentRuntimeSDK(unittest.TestCase):
             self.assertIn("event: token\n", wire)
             data_line = [l for l in wire.splitlines() if l.startswith("data:")][0]
             env = json.loads(data_line[5:].strip())
-            self.assertEqual(env["schema_version"], "1.0")
+            self.assertEqual(env["schema_version"], "1.1")
             self.assertEqual(env["run_id"], "run_abc")
             self.assertEqual(env["seq"], 7)
             self.assertEqual(env["type"], "token")

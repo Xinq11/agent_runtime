@@ -31,6 +31,7 @@ class ServerStoreTests(unittest.TestCase):
             self.assertEqual(health["storage"], "ok")
             self.assertNotIn("postgres", health)
             self.assertNotIn("file_store", health)
+            self.assertEqual(health["protocol_version"], "1.1")
             store.check_health.assert_called_once_with()
             runtime.model.generate = AsyncMock(return_value=Message("assistant", "world"))
             response = client.post("/api/v1/chat/sse", json={"message": "hello"})

@@ -41,12 +41,13 @@ class ModelLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["final_answer"], "reviewed")
         self.assertEqual(store.list_messages("review")[-1].content, "reviewed")
         self.assertEqual(request_events, app_events)
-        self.assertEqual([e.data["text"] for e in request_events if e.event == "token"], ["reviewed"])
+        self.assertEqual([e.data for e in request_events if e.event == "token"], [{"text": "reviewed", "model_step": 1}])
         self.assertEqual(request_events[0].event, "message_saved")
 
     async def test_same_provider_id_yields_separate_writes_receipts_and_events(self):
         store = reset_test_db()
-        writes, events, requests = [], [], []
+        writes, events, requests, steps = [], [], [], []
+        plans = []
 
         @tool(risk_level=RiskLevel.WRITE)
         def record(value: str, ctx):
@@ -54,21 +55,28 @@ class ModelLoopTests(unittest.IsolatedAsyncioTestCase):
             return value
 
         class Model:
-            async def generate(self, *, messages, **kwargs):
+            async def generate(self, *, messages, ctx, **kwargs):
+                await ctx.emit("token", {"text": "draft"})
                 requests.append([wire_message(m) for m in messages])
                 values = {1: ["A", "B"], 2: ["C"]}.get(len(requests), [])
                 calls = [ToolCall("same", "record", {"value": v}) for v in values]
                 return Message("assistant", "" if calls else "done", calls)
 
         async def on_event(event):
+            if event.event == "step_saved":
+                plans.append(event.data["tool_calls"])
+            if event.event in ("step_saved", "token"):
+                steps.append((event.event, event.data["model_step"]))
             if event.event == "tool_status":
                 events.append((event.data["phase"], event.data["tool_call_id"]))
 
         app = AgentRuntimeApp(store=store, model=Model(), tools=[record], on_event=on_event)
         result = await app.run_turn("record A, B, C", thread_id="writes")
         self.assertEqual(result["status"], "completed")
+        self.assertEqual(steps, [("token", 1), ("step_saved", 1), ("token", 2), ("step_saved", 2), ("token", 3)])
         self.assertEqual([v for v, _, _ in writes], ["A", "B", "C"])
         ids = [cid for _, cid, _ in writes]
+        self.assertEqual(plans, [[{"id": cid, "name": "record"} for cid in batch] for batch in (ids[:2], ids[2:])])
         self.assertEqual(len(set(ids)), 3)
         self.assertEqual(len({key for _, _, key in writes}), 3)
         for phase in ("started", "done"):

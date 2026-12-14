@@ -69,6 +69,15 @@ class TestArchitectureAcceptance(unittest.TestCase):
     def setUp(self) -> None:
         reset_test_db()
 
+    def test_postgres_health_keeps_probe_fields_and_advertises_stream_version(self):
+        with TestClient(create_app(extensions=[])) as client:
+            health = client.get("/api/v1/health").json()
+            self.assertEqual([health[k] for k in ("postgres", "file_store", "storage")], ["ok"] * 3)
+            meta = client.get("/api/v1/meta").json()
+            self.assertEqual(health["protocol_version"], "1.1")
+            self.assertEqual(meta["protocol_version"], health["protocol_version"])
+            self.assertIn("step_saved", meta["sse_events"])
+
     def test_01_sdk_contains_no_builtin_rag_skills_storage_or_admin_routes(self):
         pkg_root = Path(__file__).resolve().parents[1] / "agent_runtime"
         self.assertFalse((pkg_root / "extensions").exists())

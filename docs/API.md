@@ -1,12 +1,14 @@
-# Agent Runtime HTTP & SSE 接口契约文档（v1）
+# Agent Runtime HTTP & SSE 接口契约文档（v1.1）
 
-> 本文档面向**前端工程师与二次开发团队**：本框架的 React 前端仅为官方参考实现，任意自定义前端（React / Vue / 门户 / 小程序 / CLI）均只需对接本文档的 **HTTP + SSE v1 协议**，无需阅读后端代码。
+> 本文档面向**前端工程师与二次开发团队**：本框架的 React 前端仅为官方参考实现，任意自定义前端（React / Vue / 门户 / 小程序 / CLI）均只需对接本文档的 **HTTP + SSE 1.1 协议**，无需阅读后端代码。
 >
 > 在线交互式 OpenAPI / Swagger 文档：`http://<host>:8000/docs`（JSON Schema：`http://<host>:8000/openapi.json`）。
 
 ---
 
 ## 1. 基础约定与身份认证
+
+协议 1.1 沿用 `/api/v1`。HTTP 的 `protocol_version` 和 SSE 信封的 `schema_version` 均为 `1.1`。相对 1.0，新增 `token.model_step`、`step_saved` 事件和 `tool_status.phase=skipped`。客户端应忽略不认识的事件，按 `model_step` 关联步骤，并将 `skipped` 视为未执行。SDK 包版本单独管理。
 
 - **标准前缀**：`/api/v1`。
 - **身份隔离 Header**（SDK 不内置角色门槛，不传 Header 时默认归属 `default` 用户；二开客户可通过网关或自定义 `IdentityResolver` 接入自有登录态）：
@@ -32,13 +34,15 @@
 
 ### 2.1 健康检查
 - `GET /api/v1/health`
-- 响应示例：
+- 所有存储均检查 `storage`。默认 PostgreSQL 服务还返回原有的 `postgres` 和 `file_store`，自定义存储不报告未检查的组件。
+- 默认服务的响应示例
 ```json
 {
   "ok": true,
   "status": "ok",
-  "sdk_version": "1.0.0",
-  "protocol_version": "1.0",
+  "sdk_version": "2.0.0",
+  "protocol_version": "1.1",
+  "storage": "ok",
   "postgres": "ok",
   "file_store": "ok",
   "mode": "qwen",
@@ -53,10 +57,10 @@
 - 返回协议版本、已启用客户插件、SSE 事件类型、工具、当前用户可见的 Skills（仅当挂载了 `SkillProvider` 时非空）及工作台文案。以下响应示例来自启用了费用插件的部署。
 ```json
 {
-  "sdk_version": "1.0.0",
-  "protocol_version": "1.0",
+  "sdk_version": "2.0.0",
+  "protocol_version": "1.1",
   "extensions": ["enterprise_expense"],
-  "sse_events": ["meta", "message_saved", "token", "tool_status", "subagent_status", "approval_required", "done", "cancelled", "error"],
+  "sse_events": ["meta", "message_saved", "token", "step_saved", "tool_status", "subagent_status", "approval_required", "done", "cancelled", "error"],
   "app_name": "Agent Runtime",
   "subtitle": "Workspace",
   "plugin_name": "enterprise_expense",
@@ -89,7 +93,7 @@
 
 新对话、审批恢复和附件上传在各自并发名额用尽时返回 HTTP `503`，响应头 `Retry-After` 使用秒数。客户端可在该时间后重试原请求。此次拒绝发生在创建运行、保存审批决定或接收附件正文之前。
 
-#### SSE v1 事件
+#### SSE 1.1 事件
 
 按空行分隔事件，解析 `data` 中的 JSON 信封，通过 `type` 和 `payload` 驱动界面。运行状态和最终消息可以从 PostgreSQL 对应的查询接口恢复。
 
@@ -97,15 +101,20 @@
 |---|---|---|---|
 | `meta` | Run 登记成功后首帧 | `run_id`, `thread_id`, `trace_id`, `mode`, `model` | 否 |
 | `message_saved` | 用户消息和所选附件版本已保存，客户端可以清除本次草稿 | `trace_id` | 否 |
-| `token` | LLM 流式增量文本 | `text` | 否 |
-| `tool_status` | 工具开始/结束/暂停 | `tool`, `tool_call_id`, `phase` (`started`/`done`/`paused`), `status`, `args`, `ok`, `truncated`, `ref_id`, `oss_key`, `preview` | 否 |
+| `token` | 当前模型步骤的草稿增量 | `model_step`, `text` | 否 |
+| `step_saved` | 带工具调用的模型消息已保存，用完整说明替换该步草稿 | `model_step`, `text`, `tool_calls`（仅含 `id`、`name`） | 否 |
+| `tool_status` | 工具开始/结束/暂停/跳过 | `tool`, `tool_call_id`, `phase` (`started`/`done`/`paused`/`skipped`), `status`, `args`, `ok`, `truncated`, `ref_id`, `oss_key`, `preview` | 否 |
 | `subagent_status` | 只读子 Agent 启动/完成 | `role`, `phase` (`started`/`done`), `goal` / `chars` | 否 |
 | `approval_required` | 命中 `HIGH_RISK` 写工具或 `ask_user` 澄清暂停 | `run_id`, `thread_id`, `trace_id`, `interrupts`（票据数组，含 `review_id`, `tool_name`, `summary`；澄清卡片带 `summary.kind="clarification"`, `question`, `options`） | **暂停态**（流关闭，等人工回复/审批或 Abort） |
 | `done` | 正常完成 | `run_id`, `thread_id`, `trace_id`, `answer` | **终态** |
 | `cancelled` | 收到 Abort 中止并收敛 | `run_id`, `thread_id`, `trace_id` | **终态** |
 | `error` | 执行异常 | `error`, `trace_id`, `run_id` | **终态** |
 
-运行时为每次模型工具调用分配独立的 `tool_call_id`。客户端用它关联 SSE 进度、审批票据和历史回执。审批恢复沿用已保存的编号。
+同一 `trace_id` 下，`model_step` 与历史消息的 `metadata.model_step` 对应。重连后按步骤编号合并已保存的说明，保留尚未保存的后续草稿。`done.answer` 仅替换最终草稿。错误和取消提示独立显示。
+
+运行时为每次模型工具调用分配独立的 `tool_call_id`。客户端用它关联 SSE 进度、审批票据和历史回执。审批恢复沿用已保存的编号。若自定义票据没有编号，参考前端只匹配当前步骤中唯一同名且无编号的待确认工具。
+
+工作台按 `step_saved.tool_calls` 建立当前步骤的工具列表，刷新时从历史消息的 `tool_calls` 重建。运行中缺少回执的调用可能还在排队，显示“等待回执”。收到 `started` 后才显示执行中。整批工具都有结果或已跳过后，等待下一步模型输出时显示“生成中”。
 
 ### 3.2 主动中止正在执行或待审批的 Run（Abort）
 - `POST /api/v1/chat/abort` → `202 Accepted`
@@ -140,7 +149,11 @@
 {"answer": "方案 B", "thread_id": "th_xxx"}
 ```
 
-同一批高危调用按执行顺序逐笔建票，每张票从创建时开始计时。拒绝一笔审批后，同批后续普通写入返回 `previous_write_failed`，其他高风险操作仍需逐笔审批。未答复的过期票据由后台回收任务取消对应运行，再提交决定返回 `410`。已完成的调用保留回执。票据的 `decision` 表示审批决定，`consumed_at` 表示实际消费时间，业务结果见工具回执。
+同一批高危调用按执行顺序逐笔建票，每张票从创建时开始计时。审批被拒或任一写入明确失败后，同批后续普通写入和高风险操作均返回 `previous_write_failed`，不执行也不再建票。只读调用仍可继续，下一次模型返回的调用按新批次处理。写入结果不确定时按 3.3 节终止本轮运行。
+
+同批只处理首个澄清问题。从第一项写入或澄清开始，其余调用延后，由模型根据澄清结果重新决定。跳过的工具只发送一次 `phase=skipped`，`status` 为 `previous_write_failed` 或 `deferred_until_clarification`，历史回执带 `metadata.skipped=true`。
+
+未答复的过期票据由后台回收任务取消对应运行，再提交决定返回 `410`。已完成的调用保留回执。票据的 `decision` 表示审批决定，`consumed_at` 表示实际消费时间，业务结果见工具回执。
 
 已有执行者、重复决定或运行已取消时，服务端在打开事件流前返回 `409`。收到 `approval_required` 时，用下一张票据的 `review_id` 再次审批。收到 `done` 时从 `payload.answer` 读取结果。跨人审批由客户的 `AccessController` 决定。审批人查看创建者的会话可能收到 `404`，应以审批流返回的结果更新卡片。
 

@@ -184,6 +184,12 @@ class AgentTurnExecutor:
         await asyncio.to_thread(
             self.store.save_turn_messages, ctx.thread_id, ctx.trace_id, [msg], step_key=f"model:{step_num}"
         )
+        if msg.tool_calls:
+            await ctx.emit("step_saved", {
+                "model_step": step_num, "text": msg.content,
+                "tool_calls": [{"id": c.id, "name": c.name} for c in msg.tool_calls]
+                if self.gateway.emit_events else [],
+            })
         messages.append(asdict(msg))
         return msg, fixed_tokens
 

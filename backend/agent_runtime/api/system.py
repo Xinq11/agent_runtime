@@ -64,6 +64,7 @@ async def app_meta(req: Request):
             "meta",
             "message_saved",
             "token",
+            "step_saved",
             "tool_status",
             "subagent_status",
             "approval_required",

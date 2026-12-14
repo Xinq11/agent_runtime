@@ -210,11 +210,14 @@ async def run_bounded_model_step(
         raise asyncio.CancelledError("Run cancelled by user")
     listener = ctx.on_event
     review_output = mw is not None and mw.reviews_model_output
-    if review_output and listener is not None:
-        async def before_review(event):
-            if event.event != "token":
-                await listener(event)
-        ctx.on_event = before_review
+    if listener is not None:
+        async def model_event(event):
+            if event.event == "token":
+                if review_output or ctx.depth:
+                    return
+                event.data = {**event.data, "model_step": step}
+            await listener(event)
+        ctx.on_event = model_event
     try:
         kwargs = {"tool_choice": options.tool_choice} if options.tool_choice else {}
         msg = await model.generate(messages=messages, tool_specs=options.tool_specs, ctx=ctx, **kwargs)
@@ -240,7 +243,7 @@ async def run_bounded_model_step(
             replace(call, id=f"{batch_id}_{index}") for index, call in enumerate(msg.tool_calls)
         ])
     if review_output and ctx.depth == 0 and msg.content:
-        await ctx.emit("token", {"text": msg.content})
+        await ctx.emit("token", {"text": msg.content, "model_step": step})
     return msg
 
 async def run_model_tool_loop(ctx, generate, dispatch, *, step=0, pending=None):
