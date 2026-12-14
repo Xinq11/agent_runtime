@@ -5,6 +5,19 @@ All notable changes to `agent-runtime` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] — 2.0.0
+
+### Breaking change
+- PostgreSQL is now optional. Hosts using the default store must install `agent-runtime[postgres]` or `agent-runtime[postgres,server]`. The Docker image includes both extras. Hosts with a custom store can pass it to `AgentRuntimeApp` or `create_app` without PostgreSQL.
+
+### Changed
+- HTTP/SSE 1.1 keeps the `/api/v1` routes and adds step numbers, `step_saved` with tool identities, and the `skipped` tool status.
+- An explicit write failure or a rejected approval skips later writes in that batch. Reads can continue. Clarification defers writes for a new model decision.
+- Model observers receive isolated snapshots of the prepared request. Their time is recorded before inference.
+
+### Fixed
+- The workbench preserves step order, tool receipts and pending approvals across stream recovery. It distinguishes calls waiting for receipts from calls known to be running.
+
 ## [1.0.0] - 2026-12-07
 
 First production-ready release of **Agent Runtime** — a lean, storage-pluggable Python Agent Harness SDK + HTTP/SSE v1 server + reference React workbench.
