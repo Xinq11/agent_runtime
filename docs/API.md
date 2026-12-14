@@ -102,8 +102,8 @@
 | `meta` | Run 登记成功后首帧 | `run_id`, `thread_id`, `trace_id`, `mode`, `model` | 否 |
 | `message_saved` | 用户消息和所选附件版本已保存，客户端可以清除本次草稿 | `trace_id` | 否 |
 | `token` | 当前模型步骤的草稿增量 | `model_step`, `text` | 否 |
-| `step_saved` | 带工具调用的模型消息已保存，用完整说明替换该步草稿 | `model_step`, `text`, `tool_calls`（仅含 `id`、`name`） | 否 |
-| `tool_status` | 工具开始/结束/暂停/跳过 | `tool`, `tool_call_id`, `phase` (`started`/`done`/`paused`/`skipped`), `status`, `args`, `ok`, `truncated`, `ref_id`, `oss_key`, `preview` | 否 |
+| `step_saved` | 带工具调用的模型消息已保存，用完整说明替换该步草稿 | `model_step`, `text`, `tool_calls`（含 `id`、`name`、`is_subagent`） | 否 |
+| `tool_status` | 工具开始/结束/暂停/跳过 | `tool`, `tool_call_id`, `is_subagent`, `phase` (`started`/`done`/`paused`/`skipped`), `status`, `args`, `ok`, `truncated`, `ref_id`, `oss_key`, `preview` | 否 |
 | `subagent_status` | 只读子 Agent 启动/完成 | `role`, `phase` (`started`/`done`), `goal` / `chars` | 否 |
 | `approval_required` | 命中 `HIGH_RISK` 写工具或 `ask_user` 澄清暂停 | `run_id`, `thread_id`, `trace_id`, `interrupts`（票据数组，含 `review_id`, `tool_name`, `summary`；澄清卡片带 `summary.kind="clarification"`, `question`, `options`） | **暂停态**（流关闭，等人工回复/审批或 Abort） |
 | `done` | 正常完成 | `run_id`, `thread_id`, `trace_id`, `answer` | **终态** |
@@ -115,6 +115,8 @@
 运行时为每次模型工具调用分配独立的 `tool_call_id`。客户端用它关联 SSE 进度、审批票据和历史回执。审批恢复沿用已保存的编号。若自定义票据没有编号，参考前端只匹配当前步骤中唯一同名且无编号的待确认工具。
 
 工作台按 `step_saved.tool_calls` 建立当前步骤的工具列表，刷新时从历史消息的 `tool_calls` 重建。运行中缺少回执的调用可能还在排队，显示“等待回执”。收到 `started` 后才显示执行中。整批工具都有结果或已跳过后，等待下一步模型输出时显示“生成中”。
+
+实时事件用 `is_subagent` 标识子 Agent。恢复历史时，只有调用 ID 在该条 assistant 消息的 `metadata.subagent_calls` 中才显示为子 Agent。缺少标记的旧消息按普通工具显示，保留原名。
 
 ### 3.2 主动中止正在执行或待审批的 Run（Abort）
 - `POST /api/v1/chat/abort` → `202 Accepted`

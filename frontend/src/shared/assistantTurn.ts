@@ -39,16 +39,19 @@ export function waitingForModel(item: ChatTurnItem): boolean {
     card.phase === "done" || card.phase === "error" || card.phase === "skipped");
 }
 
+export function toolDisplay(rawName: unknown, isSubagent: boolean): Pick<ActivityBlock, "kind" | "name"> {
+  const name = String(rawName || "tool");
+  return isSubagent ? {kind: "subagent", name: name.replace(/^call_/, "")} : {kind: "tool", name};
+}
+
 /** A planned call may still be queued. Only a started event confirms execution. */
-export function plannedTools(step: number, calls: unknown): Array<ActivityBlock & {toolCallId: string}> {
+export function plannedTools(step: number, calls: unknown, subagentIds?: ReadonlySet<string>): Array<ActivityBlock & {toolCallId: string}> {
   if (!Array.isArray(calls)) return [];
   return calls.flatMap(call => {
     if (typeof call?.id !== "string" || !call.id) return [];
-    const name = String(call.name || "tool");
-    const subagent = name.startsWith("call_");
     return [{
       step, id: `tool_${step}_${call.id}`, toolCallId: call.id,
-      kind: subagent ? "subagent" : "tool", name: subagent ? name.slice(5) : name,
+      ...toolDisplay(call.name, subagentIds ? subagentIds.has(call.id) : call.is_subagent === true),
       phase: "waiting", args: call.args,
     }];
   });
@@ -78,7 +81,7 @@ export function restoreAssistantTurn(
   for (const [index, am] of group.entries()) {
     if (am.role !== "assistant") continue;
     primaryMsg = am;
-    const meta = am.metadata as {trace_id?: string; model_step?: number} | undefined;
+    const meta = am.metadata as {trace_id?: string; model_step?: number; subagent_calls?: unknown} | undefined;
     traceId = meta?.trace_id || traceId;
     const feedback = am.feedback as {rating?: string; reason?: string} | undefined;
     if (feedback?.rating === "up" || feedback?.rating === "down") {
@@ -97,7 +100,8 @@ export function restoreAssistantTurn(
     for (let i = index + 1; i < group.length && group[i].role === "tool"; i++) {
       toolResultsById.set(String(group[i].tool_call_id), group[i]);
     }
-    const batch = plannedTools(step, am.tool_calls);
+    const subagentIds = new Set<string>(Array.isArray(meta?.subagent_calls) ? meta.subagent_calls : []);
+    const batch = plannedTools(step, am.tool_calls, subagentIds);
     const running = runningTraceId && (!traceId || traceId === runningTraceId);
     const paused = batch.some(card => card.toolCallId === callId && !toolResultsById.has(card.toolCallId));
     for (const card of batch) {

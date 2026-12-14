@@ -1,4 +1,4 @@
-import { answerText, plannedTools, writtenFileRef, type SavedTurn } from "../../shared/assistantTurn";
+import { answerText, plannedTools, toolDisplay, writtenFileRef, type SavedTurn } from "../../shared/assistantTurn";
 import { ActivityBlock, ApprovalTicket, ChatTurnItem } from "../../shared/types/runtime";
 
 function shortId(prefix: string) {
@@ -82,10 +82,7 @@ export function applyStreamEventToItem(
   }
 
   if (event === "tool_status") {
-    const rawName = String(data.tool || "tool");
-    const isSubagent = Boolean(data.is_subagent) || rawName.startsWith("call_");
-    const name = isSubagent && rawName.startsWith("call_") ? rawName.slice(5) : rawName;
-    const kind: ActivityBlock["kind"] = isSubagent ? "subagent" : "tool";
+    const {kind, name} = toolDisplay(data.tool, data.is_subagent === true);
     const toolCallId =
       typeof data.tool_call_id === "string" ? data.tool_call_id || undefined : undefined;
     const phase: ActivityBlock["phase"] =

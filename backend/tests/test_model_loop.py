@@ -76,12 +76,15 @@ class ModelLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(steps, [("token", 1), ("step_saved", 1), ("token", 2), ("step_saved", 2), ("token", 3)])
         self.assertEqual([v for v, _, _ in writes], ["A", "B", "C"])
         ids = [cid for _, cid, _ in writes]
-        self.assertEqual(plans, [[{"id": cid, "name": "record"} for cid in batch] for batch in (ids[:2], ids[2:])])
+        self.assertEqual(plans, [[{"id": cid, "name": "record", "is_subagent": False} for cid in batch]
+                                 for batch in (ids[:2], ids[2:])])
         self.assertEqual(len(set(ids)), 3)
         self.assertEqual(len({key for _, _, key in writes}), 3)
         for phase in ("started", "done"):
             self.assertEqual([cid for p, cid in events if p == phase], ids)
-        stored = [wire_message(m) for m in store.list_messages("writes")]
+        messages = store.list_messages("writes")
+        self.assertEqual([m.metadata["subagent_calls"] for m in messages if m.tool_calls], [[], []])
+        stored = [wire_message(m) for m in messages]
         for history in (stored, requests[-1]):
             self.assertEqual([c["id"] for m in history for c in m.get("tool_calls", [])], ids)
             self.assertEqual([(m["tool_call_id"], m["content"]) for m in history if m["role"] == "tool"],
@@ -267,11 +270,17 @@ class ModelLoopTests(unittest.IsolatedAsyncioTestCase):
                     return Message("assistant", "", [ToolCall("read", "lookup", {})])
                 return Message("assistant", "checked")
 
+        store, events = reset_test_db(), []
         app = AgentRuntimeApp(
-            store=reset_test_db(), model=Model(), tools=[lookup],
+            store=store, model=Model(), tools=[lookup], on_event=events.append,
             subagents=[SubAgentProfile("analyst", "Verify a record", "Check it", ("lookup",), max_steps=3)],
         )
-        result = await app.run_turn("lookup")
+        result = await app.run_turn("lookup", thread_id="delegate")
+        saved = next(m for m in store.list_messages("delegate") if m.tool_calls)
+        call_id = saved.tool_calls[0].id
+        self.assertEqual(saved.metadata["subagent_calls"], [call_id])
+        plan = next(e.data["tool_calls"] for e in events if e.event == "step_saved")
+        self.assertEqual(plan, [{"id": call_id, "name": "call_analyst", "is_subagent": True}])
         self.assertEqual(result["final_answer"], "checked")
         self.assertEqual(executions, ["read"])
         self.assertEqual([tools for _, tools in attempts], [["lookup"], ["lookup"], []])

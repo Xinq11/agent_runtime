@@ -766,11 +766,21 @@ test('reopening the active trace restores only missing receipts as waiting cards
   const run = {status:'running', run_id:'r', trace_id:'tr'};
   const messages = [
     {role:'user',content:'查资料'},
-    {role:'assistant',content:'我派调研子 Agent 查一下。',metadata:{trace_id:'tr',model_step:1},
-     tool_calls:[{id:'a',name:'call_research'}]},
+    {role:'assistant',content:'我派调研子 Agent 查一下。',metadata:{trace_id:'tr',model_step:1,subagent_calls:['a']},
+     tool_calls:[{id:'a',name:'call_research'},{id:'b',name:'call_feishu_api'}]},
   ];
   const [,active] = restoreChatHistory(messages,{active_run:run});
-  assert.deepEqual(active.activities.map(a=>[a.toolCallId,a.phase,a.kind]),[['a','waiting','subagent']]);
+  const calls = messages[1].tool_calls.map(c=>({...c,is_subagent:c.id==='a'}));
+  const events = [['step_saved',{model_step:1,tool_calls:calls}]];
+  const display = item => item.activities.map(a=>[a.toolCallId,a.kind,a.name]);
+  const expected = [['a','subagent','research'],['b','tool','call_feishu_api']];
+  assert.deepEqual(active.activities.map(a=>a.phase),['waiting','waiting']);
+  assert.deepEqual(display(active),expected);
+  assert.deepEqual(display(replay(events)),expected);
+  for (const c of calls) events.push(['tool_status',{tool:c.name,tool_call_id:c.id,is_subagent:c.is_subagent,phase:'started'}]);
+  assert.deepEqual(display(replay(events)),expected);
+  const legacy = {...messages[1],metadata:{trace_id:'tr',model_step:1}};
+  assert.deepEqual(display(restoreChatHistory([legacy],{active_run:run})[0]),[['a','tool','call_research'],expected[1]]);
   assert.match(renderChat([active],true),/等待回执/);
   assert.doesNotMatch(renderChat([active],true),/生成中/);
   for (const active_run of [null,{...run,trace_id:'other'}]) {

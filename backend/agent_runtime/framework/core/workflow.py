@@ -179,7 +179,12 @@ class AgentTurnExecutor:
             tool_calls=[c.name for c in msg.tool_calls],
         )
         msg.metadata["model_step"] = step_num
+        planned = []
         if msg.tool_calls:
+            for call in msg.tool_calls:
+                spec = self.gateway.registry.get(call.name)
+                planned.append({"id": call.id, "name": call.name, "is_subagent": bool(spec and spec.is_subagent)})
+            msg.metadata["subagent_calls"] = [c["id"] for c in planned if c["is_subagent"]]
             msg.metadata.update(run_tokens_used=ctx.run_tokens_used, run_token_budget=ctx.run_token_budget)
         await asyncio.to_thread(
             self.store.save_turn_messages, ctx.thread_id, ctx.trace_id, [msg], step_key=f"model:{step_num}"
@@ -187,8 +192,7 @@ class AgentTurnExecutor:
         if msg.tool_calls:
             await ctx.emit("step_saved", {
                 "model_step": step_num, "text": msg.content,
-                "tool_calls": [{"id": c.id, "name": c.name} for c in msg.tool_calls]
-                if self.gateway.emit_events else [],
+                "tool_calls": planned if self.gateway.emit_events else [],
             })
         messages.append(asdict(msg))
         return msg, fixed_tokens
