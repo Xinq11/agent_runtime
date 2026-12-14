@@ -159,7 +159,7 @@ class AgentMiddleware:
     async def on_before_model(
         self, messages: Tuple[Message, ...], ctx: ExecutionContext
     ) -> None:
-        """Observe an isolated copy. Changes do not affect other hooks or the model."""
+        """Observe the assembled request and a private context without live callbacks."""
         return None
 
     async def after_model(

@@ -170,8 +170,16 @@ class ModelStepOptions:
             overhead = estimate_tokens(json.dumps(schemas, ensure_ascii=False))
         return overhead + (estimate_tokens(self.notice) + 4 if self.notice else 0)
 
-    def apply_notice(self, messages: Sequence[Message]) -> Sequence[Message]:
-        return _append_step_notice(messages, self.notice) if self.notice else messages
+    async def prepare_messages(self, messages: Sequence[Message], ctx: ExecutionContext, mw) -> Sequence[Message]:
+        """Observe the complete request before opening the model span."""
+        if ctx.check_cancelled():
+            raise asyncio.CancelledError("Run cancelled before model preparation")
+        ctx.prompt_tokens = None
+        if self.notice:
+            messages = _append_step_notice(messages, self.notice)
+        if mw is not None:
+            await mw.run_on_before_model(messages, ctx)
+        return messages
 
 
 def model_step_options(model, specs, *, final_notice="", retry=False) -> ModelStepOptions:
@@ -200,7 +208,6 @@ async def run_bounded_model_step(
     """
     if ctx.check_cancelled():
         raise asyncio.CancelledError("Run cancelled by user")
-    ctx.prompt_tokens = None
     listener = ctx.on_event
     review_output = mw is not None and mw.reviews_model_output
     if review_output and listener is not None:

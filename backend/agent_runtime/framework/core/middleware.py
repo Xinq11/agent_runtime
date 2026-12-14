@@ -8,10 +8,22 @@ being able to corrupt system prompts or atomic tool-call message pairs.
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 from typing import Awaitable, Callable, List, Sequence
 
 from agent_runtime.framework.core.contracts import ExecutionContext, Message, ToolCall, ToolResult
 from agent_runtime.framework.core.protocols import AgentMiddleware
+
+
+def _observer_snapshot(messages: Sequence[Message]) -> tuple[Message, ...]:
+    return tuple(
+        replace(
+            msg,
+            metadata=deepcopy(msg.metadata) if msg.metadata else {},
+            tool_calls=[replace(call, args=deepcopy(call.args)) for call in msg.tool_calls],
+        )
+        for msg in messages
+    )
 
 
 class MiddlewareChain:
@@ -54,7 +66,15 @@ class MiddlewareChain:
     ) -> None:
         for mw in self._items:
             if getattr(mw.on_before_model, "__func__", None) is not AgentMiddleware.on_before_model:
-                await mw.on_before_model(deepcopy(tuple(messages)), ctx)
+                snapshot = replace(
+                    ctx, on_event=None, is_cancelled=None,
+                    auth_scope=deepcopy(ctx.auth_scope) if ctx.auth_scope.attrs else ctx.auth_scope,
+                    attachment_hashes=ctx.attachment_hashes.copy(), edit_hashes=ctx.edit_hashes.copy(),
+                    _run_tokens_used=ctx._run_tokens_used.copy(),
+                )
+                if ctx.extra_contexts is not None:
+                    snapshot.extra_contexts = ctx.extra_contexts.copy()
+                await mw.on_before_model(_observer_snapshot(messages), snapshot)
 
     async def run_after_model(
         self, response: Message, ctx: ExecutionContext

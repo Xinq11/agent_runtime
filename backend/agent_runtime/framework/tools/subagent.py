@@ -125,12 +125,10 @@ async def run_readonly_subagent(
                 budget=active_budget,
                 wire_overhead=options.wire_overhead(),
             )
-            if mw is not None:
-                await mw.run_on_before_model(assembled, sub_ctx)
 
             msg = await run_bounded_model_step(
                 model=model_client,
-                messages=options.apply_notice(assembled),
+                messages=await options.prepare_messages(assembled, sub_ctx, mw),
                 options=options,
                 ctx=sub_ctx,
                 step=step,

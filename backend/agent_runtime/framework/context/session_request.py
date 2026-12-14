@@ -41,5 +41,5 @@ async def prepare_session_request(
         recent=history,
         extras=ctx.extra_contexts,
     )
-    await mw.run_on_before_model(inputs, ctx)
-    return options.apply_notice(inputs), options, bm_stats, estimate_tokens(system_prompt) + 4 + wire_overhead
+    inputs = await options.prepare_messages(inputs, ctx, mw)
+    return inputs, options, bm_stats, estimate_tokens(system_prompt) + 4 + wire_overhead

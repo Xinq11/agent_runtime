@@ -68,6 +68,19 @@ class TurnConsistencyTests(unittest.IsolatedAsyncioTestCase):
         await self.app(SimpleNamespace(generate=generate), middlewares=[Observe(), Observe()]).run_turn("original")
         self.assertEqual(seen, ["original"] * 3)
 
+    async def test_observer_failure_is_traced_before_inference(self):
+        class Reject(AgentMiddleware):
+            async def on_before_model(self, messages, ctx):
+                raise ValueError("audit denied")
+
+        app = self.app(EchoTestModel(), middlewares=[Reject()])
+        ctx = ExecutionContext("audit-trace", "audit-thread", self.scope, "audit-request")
+        with self.assertRaisesRegex(ValueError, "audit denied"):
+            await app.run_turn("hello", ctx=ctx)
+        spans = {s.operation_name: s.status for s in self.store.list_spans(ctx.trace_id)}
+        self.assertEqual(spans["before_model"], "error")
+        self.assertNotIn("model#1", spans)
+
     async def test_mixed_writes_pause_in_order_and_rejection_stops_later_writes(self):
         effects = []
 
