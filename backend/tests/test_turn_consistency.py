@@ -5,7 +5,7 @@ import unittest
 
 from agent_runtime import (
     AgentMiddleware, AgentRuntimeApp, ApprovalDecision, AuthScope, ExecutionContext,
-    Message, RiskLevel, ToolCall, tool,
+    Message, RiskLevel, ToolCall, ToolResult, tool,
 )
 from agent_runtime.api.chat_stream import get_run
 from agent_runtime.framework.context.compaction import _summarize
@@ -106,6 +106,45 @@ class TurnConsistencyTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(effects, [])
             await self.resume(app, paused, approve)
             self.assertEqual(effects, ["submit", "publish"] if approve else [])
+
+    async def test_failed_approved_call_blocks_both_write_levels_only_in_its_batch(self):
+        effects = []
+
+        @tool(risk_level=RiskLevel.HIGH_RISK)
+        def submit():
+            effects.append("submit")
+            return ToolResult("", "submit", "已明确拒绝", ok=False, error_code="denied")
+
+        @tool
+        def inspect_status():
+            effects.append("inspect")
+            return "checked"
+
+        @tool(risk_level=RiskLevel.WRITE)
+        def publish():
+            effects.append("publish")
+            return "published"
+
+        def route(ctx, text, results, names):
+            if not results:
+                return Message("assistant", "", [
+                    ToolCall("1", "submit"), ToolCall("2", "inspect_status"),
+                    ToolCall("3", "submit"), ToolCall("4", "publish"),
+                ])
+            if len(results) == 4:
+                self.assertEqual([r.metadata["ok"] for r in results], [False, True, False, False])
+                for result in results[2:]:
+                    self.assertIn("previous_write_failed", result.content)
+                return Message("assistant", "", [ToolCall("5", "publish")])
+            return Message("assistant", "done")
+
+        def new_app():
+            return self.app(EchoTestModel(route), tools=[submit, inspect_status, publish])
+
+        paused = await new_app().run_turn("submit", scope=self.scope)
+        done = await self.resume(new_app(), paused)
+        self.assertEqual(done["status"], "completed")
+        self.assertEqual(effects, ["submit", "inspect", "publish"])
 
     async def test_restart_keeps_per_run_budget_and_cumulative_usage(self):
         seen = []

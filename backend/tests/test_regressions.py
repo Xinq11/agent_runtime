@@ -865,8 +865,8 @@ class TestProductionRegressions(unittest.TestCase):
             rev1 = p1["__interrupt__"][0]["review_id"]
             self.assertEqual(p1["__interrupt__"][0]["summary"]["args"]["vendor"], "供应商A")
 
-            # 2. Reject 1st high-risk tool -> pauses on 2nd high-risk tool WITHOUT re-running `expensive_read`!
-            p2 = await app.resume_approval(
+            # Rejecting the first payout must not create another ticket or replay the read.
+            done = await app.resume_approval(
                 thread_id="th_batch_hr",
                 decision=ApprovalDecision(review_id=rev1, approved=False, approver_id=scope.user_id,
                                           reason="缺少凭证"),
@@ -874,25 +874,17 @@ class TestProductionRegressions(unittest.TestCase):
             )
             self.assertEqual(read_executions, ["华东"])
             self.assertEqual(payout_executions, [])
-            self.assertEqual(len(p2["__interrupt__"]), 1)
-            rev2 = p2["__interrupt__"][0]["review_id"]
             self.assertEqual(store.get_approval_ticket(rev1).reason, "缺少凭证")
-            self.assertEqual(p2["__interrupt__"][0]["summary"]["args"]["vendor"], "供应商B")
-
-            # 3. Approve 2nd high-risk tool -> executes `供应商B` cleanly with ZERO `approval_mismatch`!
-            done = await app.resume_approval(
-                thread_id="th_batch_hr",
-                decision=ApprovalDecision(review_id=rev2, approved=True, approver_id=scope.user_id),
-                scope=scope,
-            )
+            self.assertEqual(store.rows("SELECT review_id FROM tool_approvals WHERE run_id=%s", (p1["run_id"],)),
+                             [{"review_id": rev1}])
             self.assertNotIn("__interrupt__", done)
-            self.assertEqual(read_executions, ["华东"])
-            self.assertEqual(payout_executions, [("供应商B", 2000)])
-            read_call, first, second = next(m.tool_calls for m in store.list_messages("th_batch_hr") if m.tool_calls)
+            messages = store.list_messages("th_batch_hr")
+            _assert_valid_tool_call_pairing(self, messages)
+            read_call, first, second = next(m.tool_calls for m in messages if m.tool_calls)
             self.assertEqual(len({read_call.id, first.id, second.id}), 3)
             self.assertIn(f"{read_call.id}=READ_OK:华东", done["final_answer"])
             self.assertIn("approval_rejected", done["final_answer"])
-            self.assertIn(f"{second.id}=PAID:供应商B:2000", done["final_answer"])
+            self.assertIn(f"{second.id}=[previous_write_failed]", done["final_answer"])
 
             # Verify root `chat` span status updated to `ok` and `approval_wait` / `approval_resume` spans recorded
             spans = store.list_spans(done["trace_id"])
@@ -900,7 +892,7 @@ class TestProductionRegressions(unittest.TestCase):
             self.assertEqual(root_sp.status, "ok")
             self.assertTrue(any(s.operation_name == "approval_resume" for s in spans))
 
-            # 4. Also verify approving BOTH high-risk tools in one batch works end-to-end
+            # Approving both high-risk tools in order still works end-to-end.
             read_executions.clear()
             payout_executions.clear()
             pa = await app.run_turn("批量付款全批", thread_id="th_batch_hr_both", scope=scope)

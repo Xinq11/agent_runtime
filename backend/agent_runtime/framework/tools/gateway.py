@@ -152,15 +152,8 @@ class ToolGateway:
         if not self.emit_events:
             return await self._run_one(call, ctx, loop_counts)
 
-        spec = self.registry.get(call.name)
-        fields = {
-            "tool": call.name,
-            "tool_call_id": call.id,
-            "agent": ctx.agent_name,
-            "is_subagent": bool(spec and spec.is_subagent),
-            "args": call.args,
-        }
-        await ctx.emit("tool_status", {**fields, "phase": "started", "status": "running"})
+        await self._tool_status(call, ctx, "started", "running")
+        fields: dict[str, Any] = {}
         status = "error"
         try:
             result = await self._run_one(call, ctx, loop_counts)
@@ -182,12 +175,19 @@ class ToolGateway:
             status = "cancelled"
             raise
         finally:
+            phase = "paused" if status == "approval_required" else "done"
+            await self._tool_status(call, ctx, phase, status, **fields)
+
+    async def _tool_status(self, call, ctx, phase, status, **fields):
+        spec = self.registry.get(call.name)
+        if phase != "started":
             log_event(self.tracer, "tool_status", ctx.trace_id, ctx.thread_id,
                       tool=call.name, known_tool=spec is not None, status=status)
-            await ctx.emit(
-                "tool_status",
-                {**fields, "phase": "paused" if status == "approval_required" else "done", "status": status},
-            )
+        await ctx.emit("tool_status", {
+            "tool": call.name, "tool_call_id": call.id, "args": call.args,
+            "agent": ctx.agent_name, "is_subagent": bool(spec and spec.is_subagent),
+            "phase": phase, "status": status, **fields,
+        })
 
     async def _run_one(
         self, call: ToolCall, ctx: ExecutionContext, loop_counts=None
@@ -426,6 +426,13 @@ class ToolGateway:
             if on_result is not None:
                 await on_result(result)
 
+        async def skip(call, reason, detail):
+            result = _error(call, reason, detail)
+            result.metadata["skipped"] = True
+            await record(result)
+            if self.emit_events:
+                await self._tool_status(call, ctx, "skipped", reason, ok=False, preview=result.content)
+
         async def drain_reads():
             if not pending:
                 return
@@ -444,31 +451,33 @@ class ToolGateway:
 
         # Only clarification can move ahead of a write. All other calls retain model order.
         calls = list(calls)
-        clarifying = any(c.name == "ask_user" for c in calls)
+        # Only the first question is valid before the model has seen its answer.
+        question = next((c for c in calls if c.name == "ask_user"), None)
         defer_remaining = False
         blocked = False
         deferred: list[ToolCall] = []
         for call in calls:
             spec = self.registry.get(call.name)
             risk = spec.risk_level if spec else RiskLevel.READ
-            if clarifying and risk != RiskLevel.READ:
+            is_write = risk != RiskLevel.READ and call.name != "ask_user"
+            if question is not None and risk != RiskLevel.READ:
                 defer_remaining = True
             if call.id in completed:
-                if risk == RiskLevel.HIGH_RISK and not completed[call.id]:
+                if is_write and not completed[call.id]:
                     blocked = True
                 continue
-            if defer_remaining and call.name != "ask_user":
+            if defer_remaining and call is not question:
                 deferred.append(call)
                 continue
             if risk != RiskLevel.READ:
                 await drain_reads()
-                if blocked and risk == RiskLevel.WRITE:
-                    await record(_error(call, "previous_write_failed", "前序写入未成功，请重新判断后续操作。"))
+                if blocked and is_write:
+                    await skip(call, "previous_write_failed", "前序写入未成功，请重新判断后续操作。")
                     continue
                 result = await self.execute_one(call, ctx, counts)
                 await record(result)
                 result.raise_for_write_failure()
-                if risk == RiskLevel.HIGH_RISK and not result.ok:
+                if is_write and not result.ok:
                     blocked = True
             else:
                 pending.append(call)
@@ -476,7 +485,7 @@ class ToolGateway:
                     await drain_reads()
         await drain_reads()
         for call in deferred:
-            await record(_error(call, "deferred_until_clarification", "请结合用户的澄清回答重新决策后再发起调用。"))
+            await skip(call, "deferred_until_clarification", "请先确认澄清结果，再重新判断后续操作。")
         return results
 
 
