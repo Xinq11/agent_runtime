@@ -52,8 +52,6 @@ docker compose -f docker-compose.yml -f examples/enterprise_expense/compose.yml 
 
 ## 嵌入已有 Python 服务（SDK）
 
-**从 1.x 升级到 2.0**　使用默认 PostgreSQL 存储时，依赖改为 `agent-runtime[postgres]>=2,<3`。同时运行 HTTP 服务时用 `agent-runtime[postgres,server]>=2,<3`。
-
 Python 3.10+。核心包只直接依赖 `httpx`。已有存储实现时，安装 `agent-runtime`，通过 `AgentRuntimeApp(store=my_store)` 注入 [StorageProtocol](docs/STORAGE_CONTRACT.md) 实现即可。无需安装 PostgreSQL 驱动或设置 `PG_DSN`。
 
 | 使用方式 | 安装命令 |

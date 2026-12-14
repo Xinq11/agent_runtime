@@ -40,7 +40,7 @@
 {
   "ok": true,
   "status": "ok",
-  "sdk_version": "2.0.0",
+  "sdk_version": "1.0.0",
   "protocol_version": "1.1",
   "storage": "ok",
   "postgres": "ok",
@@ -57,7 +57,7 @@
 - 返回协议版本、已启用客户插件、SSE 事件类型、工具、当前用户可见的 Skills（仅当挂载了 `SkillProvider` 时非空）及工作台文案。以下响应示例来自启用了费用插件的部署。
 ```json
 {
-  "sdk_version": "2.0.0",
+  "sdk_version": "1.0.0",
   "protocol_version": "1.1",
   "extensions": ["enterprise_expense"],
   "sse_events": ["meta", "message_saved", "token", "step_saved", "tool_status", "subagent_status", "approval_required", "done", "cancelled", "error"],

@@ -1,6 +1,6 @@
 # 可插拔存储契约接入指南（`StorageProtocol` & `ObjectStoreProtocol`）
 
-从 2.0 起，核心包 `agent-runtime` 只直接依赖 `httpx`。传入自定义 `StorageProtocol` 时无需安装数据库驱动或配置 `PG_DSN`。省略 `store=` 时，SDK 使用官方参考实现 `PgOssStore`（PostgreSQL + 本地文件目录 `LocalFileStore`）。
+核心包 `agent-runtime` 只直接依赖 `httpx`。传入自定义 `StorageProtocol` 时无需安装数据库驱动或配置 `PG_DSN`。省略 `store=` 时，SDK 使用官方参考实现 `PgOssStore`（PostgreSQL + 本地文件目录 `LocalFileStore`）。
 
 使用 `PgOssStore` 或只替换文件存储时，请安装 `python -m pip install "agent-runtime[postgres]"`。HTTP 服务使用默认存储时安装 `agent-runtime[postgres,server]`。注入自定义存储时只需 `agent-runtime[server]`，按需增加 `docs`。
 
