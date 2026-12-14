@@ -20,7 +20,7 @@ export interface ApprovalTicket {
   op_key: string;
   tool_name: string;
   args_hash: string;
-  summary: Record<string, unknown>;
+  summary?: Record<string, unknown>;
   expires_at: number;
   decision: "pending" | "approved" | "rejected";
   approver_id?: string | null;
@@ -29,11 +29,12 @@ export interface ApprovalTicket {
 }
 
 export interface ActivityBlock {
+  step?: number;
   id: string;
   toolCallId?: string;
   kind: "subagent" | "tool";
   name: string;
-  phase: "started" | "paused" | "done" | "error";
+  phase: "waiting" | "started" | "paused" | "skipped" | "unconfirmed" | "done" | "error";
   detail?: string;
   args?: Record<string, unknown>;
   ok?: boolean;
@@ -44,11 +45,20 @@ export interface ActivityBlock {
   preview?: string;
 }
 
+export interface AssistantStep {
+  step: number;
+  text: string;
+}
+
 export interface ChatTurnItem {
   requestId?: string;
   id: string;
   role: "user" | "assistant" | "system";
+  /** User text or the accepted final answer. Partial output is kept separately. */
   content: string;
+  steps?: AssistantStep[];
+  draft?: AssistantStep;
+  error?: string;
   activities?: ActivityBlock[];
   approval?: ApprovalTicket;
   approvalStatus?: "pending" | "unknown" | "submitting";
@@ -107,7 +117,7 @@ export interface WorkspaceFileSummary {
 }
 
 export type SendChatMessage = (
-  text: string, attachmentHashes?: Record<string, string>, onSaved?: () => void, requestId?: string
+  text: string, attachmentHashes?: Record<string, string>, onSettled?: (status: "saved" | "rejected") => void, requestId?: string
 ) => Promise<"attachment_expired" | "rejected" | void>;
 
 interface ContextBudgetSnapshot {

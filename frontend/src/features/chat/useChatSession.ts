@@ -9,7 +9,7 @@ import {
   fetchRuntimeState,
   fetchThreadMessages,
   fetchThreads,
-  recoverFromHistory,
+  waitForRun,
   streamApprovalResumeSSE,
   streamChatSSE,
   StreamHttpError,
@@ -26,8 +26,9 @@ import {
   SendChatMessage,
   ThreadSummary,
 } from "../../shared/types/runtime";
+import { replyText } from "../../shared/assistantTurn";
 import { restoreChatHistory } from "./chatHistory";
-import { applyStreamEventToItem } from "./sseReducer";
+import { applyStreamEventToItem, withPendingApproval } from "./sseReducer";
 
 function uid(prefix: string) {
   return `${prefix}_${Math.random().toString(16).slice(2, 10)}`;
@@ -126,24 +127,22 @@ export function useChatSession() {
     setStateSnap(null);
     setItems([]);
     try {
-      const snap = await loadSnapshot(threadId, null, ctrl.signal);
-      const msgs = await fetchThreadMessages(threadId);
-      if (ctrl.signal.aborted) return;
-
-      const rebuilt = restoreChatHistory(msgs, snap);
-      if (snap.active_run?.status === "paused" && rebuilt[rebuilt.length - 1]?.approval) {
-        setActiveRunId(snap.active_run.run_id);
-      }
-      setItems(rebuilt);
-      if (snap.active_run?.status === "running") {
-        setActiveRunId(snap.active_run.run_id);
-        await recoverFromHistory(snap.active_run.run_id, threadId, () => {}, ctrl.signal);
-        if (!ctrl.signal.aborted) await selectThread(threadId);
+      while (!ctrl.signal.aborted) {
+        // Read state first so messages include any decision already reflected in it.
+        const snap = await loadSnapshot(threadId, selectedTrace.current, ctrl.signal);
+        const msgs = await fetchThreadMessages(threadId, ctrl.signal);
+        if (ctrl.signal.aborted) return;
+        const rebuilt = restoreChatHistory(msgs, snap);
+        setItems(rebuilt);
+        const run = snap.active_run;
+        setActiveRunId(run?.run_id ?? null);
+        if (run?.status !== "running") break;
+        await waitForRun(run.run_id, ctrl.signal);
       }
     } catch (error) {
       if (!ctrl.signal.aborted) {
         setItems(prev => [...prev, {id: uid("notice"), role: "assistant",
-          content: error instanceof Error ? error.message : "加载会话失败", ts: Date.now()}]);
+          content: "", error: error instanceof Error ? error.message : "加载会话失败", ts: Date.now()}]);
       }
     } finally {
       if (!ctrl.signal.aborted) setLoading(false);
@@ -188,7 +187,7 @@ export function useChatSession() {
     if (activeThreadIdRef.current === threadId) newThread();
   };
 
-  const sendMessage: SendChatMessage = async (text, attachmentHashes, onSaved, requestId) => {
+  const sendMessage: SendChatMessage = async (text, attachmentHashes, onSettled, requestId) => {
     const targetThreadId = activeThreadId;
     const wasDraft = isDraftThread;
     rememberThread(targetThreadId);
@@ -240,7 +239,7 @@ export function useChatSession() {
           if (!saved && (["message_saved", "done", "approval_required"].includes(event) ||
                          (event === "meta" && data.message_saved === true))) {
             saved = true;
-            onSaved?.();
+            onSettled?.("saved");
           }
           if (event === "meta") {
             if (typeof data.run_id === "string" && data.run_id) setActiveRunId(data.run_id);
@@ -250,7 +249,10 @@ export function useChatSession() {
             }
           }
           if (event === "error" && data.error_code === "attachment_version_unavailable") attachmentRejected = true;
-          if (!saved && (event === "error" || event === "cancelled")) rejected = true;
+          if (!saved && (event === "error" || event === "cancelled")) {
+            rejected = true;
+            onSettled?.("rejected");
+          }
           if (event === "approval_required") {
             pausedOnApproval = true;
           }
@@ -259,8 +261,10 @@ export function useChatSession() {
       });
     } catch (err) {
       if (!ctrl.signal.aborted && activeThreadIdRef.current === targetThreadId) {
-        const msg = `发送失败：${err instanceof Error ? err.message : String(err)}`;
-        setItems((prev) => prev.map((it) => (it.id === asstId ? { ...it, content: msg } : it)));
+        rejected = !saved;
+        setItems(prev => applyStreamEventToItem(prev, asstId, "connection_error", {
+          error: err instanceof Error ? err.message : String(err),
+        }));
       }
     } finally {
       if (!ctrl.signal.aborted && activeThreadIdRef.current === targetThreadId) {
@@ -296,7 +300,7 @@ export function useChatSession() {
     const ctrl = new AbortController();
     streamAbortRef.current = ctrl;
     setItems((prev) =>
-      prev.map((it) => (it.id === itemId ? { ...it, approvalStatus: "submitting" } : it))
+      prev.map((it) => (it.id === itemId ? { ...it, error: undefined, approvalStatus: "submitting" } : it))
     );
     setLoading(true);
     if (ticket.run_id) setActiveRunId(ticket.run_id);
@@ -319,7 +323,7 @@ export function useChatSession() {
             resumedTraceId = data.trace_id;
             selectTrace(data.trace_id);
           }
-          if (!decisionConfirmed && event !== "error" && event !== "approval_required") {
+          if (!decisionConfirmed && !["error", "cancelled", "approval_required"].includes(event) && data.status !== "paused") {
             decisionConfirmed = true;
             setItems((prev) =>
               prev.map((it) =>
@@ -350,7 +354,7 @@ export function useChatSession() {
         await selectThread(ticket.thread_id);
         return;
       }
-      setItems(prev => applyStreamEventToItem(prev, itemId, "error", {
+      setItems(prev => applyStreamEventToItem(prev, itemId, "connection_error", {
         error: err instanceof Error ? err.message : "审批恢复失败",
       }));
     }
@@ -359,9 +363,11 @@ export function useChatSession() {
     if (ctrl.signal.aborted || activeThreadIdRef.current !== ticket.thread_id) return;
     if (!nextInterrupted) {
       const receipt = snap?.approvals.find(a => a.review_id === ticket.review_id);
-      setItems(prev => prev.map(it => it.id === itemId ? {
-        ...it, approval: receipt ?? ticket, approvalStatus: receipt ? undefined : "unknown",
-      } : it));
+      setItems(prev => prev.map(it => {
+        if (it.id !== itemId) return it;
+        if (receipt?.decision === "pending") return withPendingApproval(it, receipt);
+        return { ...it, approval: receipt ?? ticket, approvalStatus: receipt ? undefined : "unknown" };
+      }));
     }
     setLoading(false);
     setActiveRunId(snap?.active_run?.run_id ?? (nextInterrupted ? ticket.run_id ?? null : null));
@@ -388,7 +394,7 @@ export function useChatSession() {
         rating,
         reason,
         msg_id: target.msgId,
-        answer_excerpt: target.content.slice(0, 400),
+        answer_excerpt: replyText(target).slice(0, 400),
       });
       setItems((prev) =>
         prev.map((it) =>

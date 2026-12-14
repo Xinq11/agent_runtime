@@ -1,3 +1,4 @@
+import { restoreAssistantTurn } from "../assistantTurn";
 import {
   AppMeta,
   ApprovalTicket,
@@ -34,10 +35,12 @@ export async function deleteThread(threadId: string): Promise<void> {
 }
 
 export async function fetchThreadMessages(
-  threadId: string
+  threadId: string,
+  signal?: AbortSignal
 ): Promise<Array<Record<string, unknown>>> {
   const res = await fetch(`${API_BASE}/threads/${encodeURIComponent(threadId)}/messages`, {
     headers: JSON_HEADERS,
+    signal,
   });
   await requireOk(res);
   const data = await res.json();
@@ -224,52 +227,34 @@ async function readFrames(res: Response, emit: StreamListener) {
   }
 }
 
-export async function recoverFromHistory(
-  runId: string,
-  threadId: string,
-  emit: StreamListener,
-  signal?: AbortSignal
+type RunStatus = {
+  status: string;
+  trace_id: string;
+  message_saved: boolean;
+  error_detail?: string;
+  error_code?: string;
+};
+
+/** Stop polling once the caller has consumed a consistent terminal state. */
+export async function waitForRun(
+  runId: string, signal?: AbortSignal,
+  onStatus: (run: RunStatus) => Promise<boolean> | boolean = run => run.status !== "running",
 ) {
-  // Another worker (or a restarted server) may have no event buffer for this run.
   let failedPolls = 0;
+  let missingTickets = 0;
   while (!signal?.aborted) {
     try {
       const res = await fetch(`${API_BASE}/runs/${encodeURIComponent(runId)}`, {
-        headers: JSON_HEADERS,
-        ...(signal ? { signal } : {}),
+        headers: JSON_HEADERS, signal,
       });
       await requireOk(res);
       const run = await res.json();
-      emit("meta", run);
-      if (run.status === "completed") {
-        const messages = await fetchThreadMessages(threadId);
-        const answer = messages
-          .filter(
-            (m) =>
-              m.role === "assistant" &&
-              (m.metadata as Record<string, unknown> | undefined)?.trace_id === run.trace_id &&
-              !(m.tool_calls as unknown[] | undefined)?.length
-          )
-          .pop();
-        if (!answer) throw new Error("未读取到该运行的最终消息");
-        emit("done", { answer: answer.content, recovered: true });
-        return;
-      }
+      if (signal?.aborted) return;
+      if (await onStatus(run)) return;
       if (run.status === "paused") {
-        const state = await fetchRuntimeState(threadId, run.trace_id);
-        const tickets = state.approvals.filter(
-          (a: ApprovalTicket) => a.run_id === runId && a.decision === "pending"
-        );
-        if (tickets.length) {
-          emit("approval_required", { interrupts: tickets });
-          return;
-        }
-      } else if (run.status === "failed" || run.status === "cancelled") {
-        emit(run.status === "failed" ? "error" : "cancelled", {
-          error: run.error_detail || "执行失败",
-          error_code: run.error_code,
-        });
-        return;
+        if (++missingTickets >= 3) throw new Error("运行已暂停，但未查到待处理的审批或澄清，请刷新会话");
+      } else {
+        missingTickets = 0;
       }
       failedPolls = 0;
     } catch (error) {
@@ -277,8 +262,47 @@ export async function recoverFromHistory(
       const transient = error instanceof TypeError || (error instanceof StreamHttpError && error.status >= 500);
       if (!transient || ++failedPolls >= 10) throw error;
     }
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+    await new Promise(resolve => setTimeout(resolve, 1000));
   }
+}
+
+export async function recoverFromHistory(
+  runId: string, threadId: string, emit: StreamListener, signal?: AbortSignal
+) {
+  await waitForRun(runId, signal, async run => {
+    emit("meta", run);
+    if (run.status === "running") return false;
+    let ticket: ApprovalTicket | undefined;
+    if (run.status === "paused") {
+      const state = await fetchRuntimeState(threadId, run.trace_id, undefined, signal);
+      ticket = state.approvals.find(a => a.run_id === runId && a.decision === "pending");
+      if (!ticket) return false;
+    }
+    let messages: Record<string, unknown>[] = [];
+    if (run.trace_id && (run.message_saved || run.status === "completed")) {
+      try {
+        const history = await fetchThreadMessages(threadId, signal);
+        messages = history.filter(m => (m.metadata as {trace_id?: string})?.trace_id === run.trace_id);
+      } catch (error) {
+        // A missing history must not hide a pending ticket or terminal error.
+        if (run.status === "completed" && !signal?.aborted) throw error;
+      }
+    }
+    if (signal?.aborted) return true;
+    const turn = restoreAssistantTurn(messages, ticket);
+    if (ticket) {
+      if (!turn?.approval) return false; // Already decided during the history read.
+      emit("approval_required", { interrupts: [ticket], turn });
+    } else if (run.status === "completed") {
+      if (!turn) throw new Error("未读取到该运行的最终消息");
+      emit("done", { answer: turn.content, turn });
+    } else {
+      emit(run.status === "cancelled" ? "cancelled" : "error", {
+        turn, error: run.error_detail || "执行失败", error_code: run.error_code,
+      });
+    }
+    return true;
+  });
 }
 
 async function consumeSSE(params: {
@@ -304,7 +328,7 @@ async function consumeSSE(params: {
     if (response.status === 409 && params.requestId && response.headers.has("Location")) {
       const state = await fetchRuntimeState(params.threadId, null, params.requestId, params.signal);
       if (state.requested_run_id) {
-        return await recoverFromHistory(state.requested_run_id, params.threadId, emit, params.signal);
+        return recoverFromHistory(state.requested_run_id, params.threadId, emit, params.signal);
       }
     }
     await requireOk(response);

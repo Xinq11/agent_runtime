@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Activity, Check, Copy, Download, FileText, Layers, ThumbsDown, ThumbsUp, X } from "lucide-react";
+import { replyText, replyTimeline, waitingForModel } from "../../shared/assistantTurn";
 import { MarkdownContent } from "../../shared/components/MarkdownContent";
 import {
   AppMeta,
@@ -93,9 +94,10 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
   const [downloadError, setDownloadError] = useState<{itemId: string; text: string} | null>(null);
 
   const handleCopy = async (item: ChatTurnItem) => {
-    if (!item.content) return;
+    const text = replyText(item);
+    if (!text) return;
     try {
-      await copyTextToClipboard(item.content);
+      await copyTextToClipboard(text);
       setCopiedId(item.id);
       window.setTimeout(() => {
         setCopiedId((cur) => (cur === item.id ? null : cur));
@@ -281,17 +283,19 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
               }
 
               const isStreamingCurrent = loading && idx === items.length - 1;
-              const showActions = !isStreamingCurrent && Boolean(item.content || item.traceId);
+              const timeline = replyTimeline(item);
+              const hasReply = timeline.some(part => "text" in part);
+              const showActions = !isStreamingCurrent && (hasReply || Boolean(item.traceId));
 
               return (
                 <div key={item.id} className="space-y-2.5">
-                  {item.activities && item.activities.length > 0 && (
-                    <div className="space-y-1.5">
-                      {item.activities.map((act) => (
-                        <ActivityAccordion key={act.id} block={act} />
-                      ))}
+                  {timeline.map(part => "text" in part ? (
+                    <div key={`step_${part.step}`} className="px-0.5">
+                      <MarkdownContent content={part.text} />
                     </div>
-                  )}
+                  ) : (
+                    <ActivityAccordion key={part.id} block={part} />
+                  ))}
 
                   {item.approval && (
                     <ApprovalCard
@@ -303,7 +307,7 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
                     />
                   )}
 
-                  {isStreamingCurrent && !item.content.trim() && !item.approval && (
+                  {isStreamingCurrent && waitingForModel(item) && (
                     <p
                       role="status"
                       className="px-0.5 text-[14px] inline-flex items-center"
@@ -318,9 +322,9 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
                     </p>
                   )}
 
-                  {item.content && (
-                    <div className="px-0.5">
-                      <MarkdownContent content={item.content} />
+                  {item.error && (
+                    <div role="alert" className="px-0.5 text-sm" style={{ color: "var(--danger)" }}>
+                      {item.error}
                     </div>
                   )}
 
@@ -371,7 +375,7 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
                   {showActions && (
                     <div className="pt-0.5 space-y-2">
                       <div className="flex items-center flex-wrap gap-1.5">
-                        {item.content && (
+                        {hasReply && (
                           <button
                             type="button"
                             onClick={() => handleCopy(item)}

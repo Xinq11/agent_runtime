@@ -107,12 +107,14 @@ export const Composer: React.FC<ComposerProps> = ({
     const sameSubmission = pending?.input === input && JSON.stringify(pending.hashes) === JSON.stringify(hashes);
     const id = sameSubmission ? pending.id : newChatRequestId();
     setPending({id, input, hashes});
-    const outcome = await onSend(finalPrompt, hashes, () => {
-      setInput(current => current === input ? "" : current);
-      setAttachments([]);
+    // Only a server acknowledgement retires the ID. A lost response can hide a committed run.
+    const outcome = await onSend(finalPrompt, hashes, status => {
       setPending(null);
+      if (status === "saved") {
+        setInput(current => current === input ? "" : current);
+        setAttachments([]);
+      }
     }, id);
-    if (outcome) setPending(null);
     if (outcome === "attachment_expired") {
       setAttachments([]);
       setUploadError("附件版本已失效，请重新选择文件后发送。");

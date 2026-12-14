@@ -4,12 +4,15 @@ import { ActivityBlock } from "../../shared/types/runtime";
 
 export const ActivityAccordion: React.FC<{ block: ActivityBlock }> = ({ block }) => {
   const [open, setOpen] = useState(false);
-  const dotColor =
-    block.phase === "started" || block.phase === "paused"
-      ? "var(--warn)"
-      : block.ok === false || block.phase === "error"
-      ? "var(--danger)"
-      : "var(--ok)";
+  const [label, dotColor] = {
+    waiting: ["等待回执", "var(--warn)"],
+    started: ["running", "var(--warn)"],
+    paused: ["paused", "var(--warn)"],
+    unconfirmed: ["结果未确认", "var(--ink-muted)"],
+    skipped: ["已跳过", "var(--ink-muted)"],
+    error: ["failed", "var(--danger)"],
+    done: ["done", "var(--ok)"],
+  }[block.phase];
 
   return (
     <div
@@ -28,7 +31,7 @@ export const ActivityAccordion: React.FC<{ block: ActivityBlock }> = ({ block })
           ) : (
             <ChevronRight size={13} style={{ color: "var(--ink-muted)" }} />
           )}
-          <span className="w-2 h-2 rounded-full shrink-0" style={{ background: dotColor }} />
+          <span className={`w-2 h-2 rounded-full shrink-0 ${block.phase === "waiting" ? "motion-safe:animate-pulse" : ""}`} style={{ background: dotColor }} />
           {block.kind === "subagent" ? (
             <Cpu size={13} style={{ color: "var(--accent)" }} />
           ) : (
@@ -54,13 +57,7 @@ export const ActivityAccordion: React.FC<{ block: ActivityBlock }> = ({ block })
             </span>
           )}
           <span className="font-mono text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
-            {block.phase === "started"
-              ? "running"
-              : block.phase === "paused"
-              ? "paused"
-              : block.ok === false || block.phase === "error"
-              ? "failed"
-              : "done"}
+            {label}
           </span>
         </div>
       </button>
