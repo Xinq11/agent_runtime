@@ -1,6 +1,16 @@
 # 可插拔存储契约接入指南（`StorageProtocol` & `ObjectStoreProtocol`）
 
-`agent-runtime` 默认内置 `PgOssStore`（PostgreSQL + 本地文件目录 `LocalFileStore`），满足单机与中小规模部署。当客户需要对接企业对象存储（S3 / 阿里云 OSS / MinIO）或替换为自有数据库（MySQL / 达梦 / OceanBase / MongoDB 等）时，支持两种零侵入接入方式。
+从 2.0 起，核心包 `agent-runtime` 只直接依赖 `httpx`。传入自定义 `StorageProtocol` 时无需安装数据库驱动或配置 `PG_DSN`。省略 `store=` 时，SDK 使用官方参考实现 `PgOssStore`（PostgreSQL + 本地文件目录 `LocalFileStore`）。
+
+使用 `PgOssStore` 或只替换文件存储时，请安装 `python -m pip install "agent-runtime[postgres]"`。HTTP 服务使用默认存储时安装 `agent-runtime[postgres,server]`。注入自定义存储时只需 `agent-runtime[server]`，按需增加 `docs`。
+
+```python
+from agent_runtime.api.main import create_app
+
+app = create_app(store=my_store)
+```
+
+服务启动时会调用接口中的 `bootstrap()`，并负责运行恢复和周期清理。注入存储的连接池由宿主打开和关闭。默认 PostgreSQL 连接池由服务管理。
 
 ---
 
@@ -60,7 +70,7 @@ runtime = AgentRuntimeApp(store=store)
 
 ```sh
 cd backend
-python -m pip install -e ".[server,docs,dev]"
+python -m pip install -e ".[postgres,server,docs,dev]"
 python -m mypy agent_runtime
 ```
 

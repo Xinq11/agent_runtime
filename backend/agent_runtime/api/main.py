@@ -21,7 +21,7 @@ from agent_runtime import __version__ as SDK_VERSION
 from agent_runtime.api import approvals, chat_stream, state, system, threads
 from agent_runtime.framework.agent.app import AgentRuntimeApp, load_extension
 from agent_runtime.framework.core.config import env_int, log_event
-from agent_runtime.framework.core.protocols import AgentPlugin
+from agent_runtime.framework.core.protocols import AgentPlugin, StorageProtocol
 from agent_runtime.framework.core.security import load_access_controller, load_identity_resolver
 from agent_runtime.infra.llm.provider import OpenAICompatibleProvider
 from agent_runtime.infra.pg.postgres import PgOssStore
@@ -61,70 +61,75 @@ async def _periodic_gc_loop(store, obs, *, interval_sec: int, batch_size: int) -
 
 def create_app(
     *,
+    store: Optional[StorageProtocol] = None,
     observability=None,
     extensions: Optional[Sequence[AgentPlugin]] = None,
 ) -> FastAPI:
+    """Bootstrap the selected store. The caller owns any injected connection pool."""
     configured_extensions = list(extensions) if extensions is not None else _load_configured_extensions()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        dsn = os.environ["PG_DSN"]
-        store = PgOssStore(dsn)
-        await asyncio.to_thread(store.open_pool)
-        try:
-            await asyncio.to_thread(store.bootstrap)
+        async with AsyncExitStack() as resources:
+            storage = store
+            if storage is None:
+                pg = PgOssStore(os.environ["PG_DSN"])
+                await asyncio.to_thread(pg.open_pool)
+                resources.push_async_callback(asyncio.to_thread, pg.close_pool)
+                storage = pg
+            await asyncio.to_thread(storage.bootstrap)
 
-            async with httpx.AsyncClient(follow_redirects=False) as client, AsyncExitStack() as resources:
-                obs = (await resources.enter_async_context(observability(store, client))
-                       if observability else ObservabilityHub(store))
-                access_controller = load_access_controller()
-                model = OpenAICompatibleProvider(client, obs, store=store, access_controller=access_controller)
-                runtime = AgentRuntimeApp(
-                    model=model,
-                    store=store,
-                    obs=obs,
-                    extensions=configured_extensions,
-                    access_controller=access_controller,
-                )
-                await asyncio.to_thread(runtime.bootstrap_extensions)
-                await asyncio.to_thread(runtime.run_service.reap_stale_runs, reason="startup_recovery")
-                await runtime.recover_approval_handoffs()
-                identity_resolver = load_identity_resolver(default_scope=runtime.default_identity())
+            client = await resources.enter_async_context(httpx.AsyncClient(follow_redirects=False))
+            obs = (await resources.enter_async_context(observability(storage, client))
+                   if observability else ObservabilityHub(storage))
+            access_controller = load_access_controller()
+            model = OpenAICompatibleProvider(client, obs, store=storage, access_controller=access_controller)
+            runtime = AgentRuntimeApp(
+                model=model,
+                store=storage,
+                obs=obs,
+                extensions=configured_extensions,
+                access_controller=access_controller,
+            )
+            await asyncio.to_thread(runtime.bootstrap_extensions)
+            await asyncio.to_thread(runtime.run_service.reap_stale_runs, reason="startup_recovery")
+            await runtime.recover_approval_handoffs()
+            identity_resolver = load_identity_resolver(default_scope=runtime.default_identity())
 
-                app.state.runtime = runtime
-                app.state.identity_resolver = identity_resolver
+            # The PG adapter checks both components. Other stores only promise aggregate health.
+            app.state.storage_components = ("postgres", "file_store") if isinstance(storage, PgOssStore) else ()
+            app.state.runtime = runtime
+            app.state.identity_resolver = identity_resolver
 
-                log_event(
-                    obs, "server_started",
-                    "system",
-                    "system",
-                    model=model.config.model,
-                    mode=model.config.effective,
-                    extensions=[e.name for e in configured_extensions],
+            log_event(
+                obs, "server_started",
+                "system",
+                "system",
+                model=model.config.model,
+                mode=model.config.effective,
+                extensions=[e.name for e in configured_extensions],
+            )
+            gc_interval = _gc_interval_sec()
+            gc_task = (
+                asyncio.create_task(
+                    _periodic_gc_loop(storage, obs, interval_sec=gc_interval, batch_size=_gc_batch_size())
                 )
-                gc_interval = _gc_interval_sec()
-                gc_task = (
-                    asyncio.create_task(
-                        _periodic_gc_loop(store, obs, interval_sec=gc_interval, batch_size=_gc_batch_size())
-                    )
-                    if gc_interval > 0
-                    else None
-                )
-                try:
-                    yield
-                finally:
-                    if gc_task is not None:
-                        gc_task.cancel()
-                        await asyncio.gather(gc_task, return_exceptions=True)
-                    await runtime.shutdown()
-        finally:
-            await asyncio.to_thread(store.close_pool)
+                if gc_interval > 0
+                else None
+            )
+            try:
+                yield
+            finally:
+                if gc_task is not None:
+                    gc_task.cancel()
+                    await asyncio.gather(gc_task, return_exceptions=True)
+                await runtime.shutdown()
 
     app = FastAPI(
         title="Agent Runtime SDK API",
         version=SDK_VERSION,
         description=(
-            "通用企业级 Agent Runtime 后端协议层（HTTP + SSE v1）。"
+            "Agent Runtime 提供 HTTP 和 SSE 接口。"
             "任何自定义前端（React / Vue / 门户 / 小程序 / CLI）均可通过本接口独立接入。"
         ),
         lifespan=lifespan,

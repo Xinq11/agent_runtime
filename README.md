@@ -52,10 +52,23 @@ docker compose -f docker-compose.yml -f examples/enterprise_expense/compose.yml 
 
 ## 嵌入已有 Python 服务（SDK）
 
-需 Python 3.10+ 与 PostgreSQL（导出 `PG_DSN`、`LLM_API_KEY`，文件目录默认 `.agent_data/`，可用 `AGENT_DATA_DIR` 指定）。需要办公文档/图片/PDF 视觉解析时安装 `"[docs]"` 扩展（见 [pyproject.toml](backend/pyproject.toml)）：
+**从 1.x 升级到 2.0**　使用默认 PostgreSQL 存储时，依赖改为 `agent-runtime[postgres]>=2,<3`。同时运行 HTTP 服务时用 `agent-runtime[postgres,server]>=2,<3`。
+
+Python 3.10+。核心包只直接依赖 `httpx`。已有存储实现时，安装 `agent-runtime`，通过 `AgentRuntimeApp(store=my_store)` 注入 [StorageProtocol](docs/STORAGE_CONTRACT.md) 实现即可。无需安装 PostgreSQL 驱动或设置 `PG_DSN`。
+
+| 使用方式 | 安装命令 |
+| --- | --- |
+| 嵌入已有服务，自定义存储 | `python -m pip install -e ./backend` |
+| 使用官方 PostgreSQL 存储 | `python -m pip install -e "./backend[postgres]"` |
+| HTTP/SSE 服务使用自定义存储，调用 `create_app(store=my_store)` | `python -m pip install -e "./backend[server]"` |
+| 运行自带 HTTP/SSE 服务，支持文档和图片解析 | `python -m pip install -e "./backend[postgres,server,docs]"` |
+
+`server` 提供 HTTP 服务端依赖，`docs` 提供文档解析依赖。自带服务默认使用 PostgreSQL，Docker 镜像已包含这三组依赖。
+
+以下示例使用 PostgreSQL 和文档解析扩展。请设置 `PG_DSN` 和 `LLM_API_KEY`。文件默认存放在 `.agent_data/`，可用 `AGENT_DATA_DIR` 指定目录。
 
 ```sh
-python -m pip install -e "./backend[docs]"
+python -m pip install -e "./backend[postgres,docs]"
 ```
 
 ```python
@@ -119,7 +132,7 @@ app = AgentRuntimeApp(store=store, tools=[calculate_total])
 
 ```sh
 # 1. 安装插件包（任选 minimal_plugin 或 enterprise_expense）
-python -m pip install -e "./backend[server,docs]" -e ./examples/minimal_plugin
+python -m pip install -e "./backend[postgres,server,docs]" -e ./examples/minimal_plugin
 
 # 2. 通过环境变量加载插件（逗号分隔 module:Symbol）
 AGENT_EXTENSIONS=minimal_plugin:MinimalPlugin uvicorn agent_runtime.api.main:app --port 8000
@@ -137,7 +150,7 @@ AGENT_EXTENSIONS=off uvicorn agent_runtime.api.main:app --port 8000
 | 模型 | 兼容 OpenAI 协议改 `LLM_BASE_URL` / `LLM_MODEL` / `LLM_API_KEY`；自定义协议实现 `LLMProvider` 传 `model=` | 百炼 Qwen 兼容端点（`qwen3.7-plus`） |
 | 身份与授权 | `AGENT_IDENTITY_RESOLVER` / `AGENT_ACCESS_CONTROLLER`（`module:Symbol`）；SDK 传 `access_controller=` | 读取 `X-User-Id`（缺省 `"default"`），审批限创建者 |
 | 观测（PLG） | Python 传 `obs=`；HTTP 通过 `create_app(observability=...)` 挂接 | PG Trace + stdout JSON 日志 |
-| 存储 | SDK 传自定义 `store=`（见 [STORAGE_CONTRACT.md](docs/STORAGE_CONTRACT.md)）；支持仅替换 `ObjectStoreProtocol` 或全量替换 `StorageProtocol` | `PgOssStore`（PostgreSQL + 本地文件） |
+| 存储 | `AgentRuntimeApp` 或 `create_app` 传入 `store=`（见 [STORAGE_CONTRACT.md](docs/STORAGE_CONTRACT.md)）；支持仅替换 `ObjectStoreProtocol` 或全量替换 `StorageProtocol` | `PgOssStore`（PostgreSQL + 本地文件） |
 
 ## 负载控制与故障保护
 

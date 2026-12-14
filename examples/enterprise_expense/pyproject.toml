@@ -4,9 +4,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-runtime-enterprise-expense"
-version = "1.0.0"
+version = "2.0.0"
 requires-python = ">=3.10"
-dependencies = ["agent-runtime[server]>=1,<2", "prometheus-client>=0.21,<1"]
+dependencies = ["agent-runtime[postgres,server]>=2,<3", "prometheus-client>=0.21,<1"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

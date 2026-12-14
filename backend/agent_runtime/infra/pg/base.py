@@ -7,8 +7,6 @@ from importlib.resources import files
 import json
 from typing import Any, List, Optional
 
-from psycopg.rows import dict_row
-
 from agent_runtime.framework.core.contracts import SpanRecord
 from agent_runtime.framework.core.storage import ObjectStoreProtocol
 
@@ -19,15 +17,22 @@ class PgBase:
     oss: ObjectStoreProtocol
 
     def __init__(self, dsn: str):
+        try:
+            from psycopg.rows import dict_row
+            from psycopg_pool import ConnectionPool
+        except ModuleNotFoundError as exc:
+            if exc.name not in ("psycopg", "psycopg.rows", "psycopg_pool"):
+                raise
+            raise ImportError('PgOssStore 需要 PostgreSQL 驱动，请安装 "agent-runtime[postgres]"') from exc
+        self._dict_row = dict_row
+        self._pool_type = ConnectionPool
         self.dsn = dsn
         self._pool: Optional[Any] = None
 
     def open_pool(self, *, min_size: int = 2, max_size: int = 16) -> None:
         if self._pool is not None:
             return
-        from psycopg_pool import ConnectionPool
-
-        pool = ConnectionPool(self.dsn, min_size=min_size, max_size=max_size, open=True)
+        pool = self._pool_type(self.dsn, min_size=min_size, max_size=max_size, open=True)
         self._pool = pool
 
     def close_pool(self) -> None:
@@ -52,7 +57,7 @@ class PgBase:
 
     def rows(self, query: str, args=()):
         with self.transaction() as cur:
-            cur.row_factory = dict_row
+            cur.row_factory = self._dict_row
             cur.execute(query, args)
             return cur.fetchall()
 

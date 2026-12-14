@@ -14,7 +14,7 @@ from agent_runtime.framework.core.security import AccessControlError
 router = APIRouter(tags=["System & Metadata"])
 
 
-@router.get("/health", summary="服务健康检查（PG + 本地文件 + LLM 模式）")
+@router.get("/health", summary="服务健康检查（存储 + LLM 模式）")
 def health(req: Request):
     runtime = req.app.state.runtime
     store = runtime.store
@@ -24,8 +24,8 @@ def health(req: Request):
         "status": "ok",
         "sdk_version": SDK_VERSION,
         "protocol_version": PROTOCOL_VERSION,
-        "postgres": "ok",
-        "file_store": "ok",
+        "storage": "ok",
+        **{name: "ok" for name in getattr(req.app.state, "storage_components", ())},
         **runtime.model.config.public(),
     }
 

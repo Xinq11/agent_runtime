@@ -11,8 +11,6 @@ import hashlib
 import time
 from typing import List, Optional, Tuple
 
-from psycopg.rows import dict_row
-
 from agent_runtime.framework.core.config import env_int, uid
 from agent_runtime.framework.core.contracts import ToolOutputBlob, WorkspaceFileRecord
 from agent_runtime.framework.core.contracts.artifacts import MAX_FILES_PER_THREAD, StorageQuotaExceeded, WorkspaceVersionConflict
@@ -294,7 +292,7 @@ class PgArtifactsMixin(PgBlobQueue):
                         )
                         superseded_keys.update(key for row in cur.fetchall() for key in row if key)
                 self._check_storage_quotas(cur, actor_id, incoming_disk_bytes, replaced_bytes=replaced_bytes)
-                cur.row_factory = dict_row
+                cur.row_factory = self._dict_row
                 cur.execute(
                     """INSERT INTO workspace_files
                        (thread_id,logical_path,version,oss_key,sha256,size_bytes,
@@ -343,7 +341,7 @@ class PgArtifactsMixin(PgBlobQueue):
     @contextmanager
     def _workspace_record(self, thread_id: str, logical_path: str, sha256: Optional[str]):
         with self.transaction() as cur:
-            cur.row_factory = dict_row
+            cur.row_factory = self._dict_row
             cur.execute(
                 f"""SELECT {_READ_FIELDS} FROM workspace_files f
                     WHERE thread_id=%s AND logical_path=%s FOR SHARE OF f""",
